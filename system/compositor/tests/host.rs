@@ -2564,7 +2564,9 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
     assert_eq!(b.zc_vig0_rect, Some(SCREEN));
     assert_eq!(b.fb[b.fb_front & 1][(40 * W + 360) as usize], 0x0000_0000, "transparent background restored cleanly after Prompt");
     assert_eq!(b.shown_pixel(360, 40), 0xff11_3355);
-    assert_eq!(b.shown_pixel(360, 2), ui::TRUST_IDLE, "opaque neutral cue on alpha-over-app plane");
+    assert_eq!(b.shown_pixel(360, 2), ui::BAND_BG, "opaque themed cue on alpha-over-app plane");
+    assert_eq!(b.fb[b.fb_front & 1][(2 * W + 360) as usize], ui::BAND_BG,
+        "idle cue stays opaque even when the rest of DMA0 is transparent");
     assert_eq!(b.shown_pixel(360, 800), 0xff11_3355);
 
     // 5. Prompt arrives while a `VIG0` flip (`zc_pending`) is still in-flight: must NOT drop Prompt!

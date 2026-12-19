@@ -550,7 +550,7 @@ fn the_open_runtimes_surface_is_shown_below_the_band_only_on(layer: bool) {
         assert!((0..BAND_H).all(|y| (0..W).all(|x| {
             let px = p.pixel(x, y);
             if y < trusted::TRUST_STRIP_H && (trusted::TRUST_STRIP_X0..trusted::TRUST_STRIP_X1).contains(&x) {
-                px == ui::TRUST_IDLE
+                px == ui::BAND_BG
             } else {
                 px == ui::BAND_BG || px == ui::INK || px == ui::VOICE_REST_COLOR || px == ui::VOICE_REST_DARK
             }
@@ -1417,7 +1417,7 @@ fn a_built_in_app_turns_the_hardware_layer_off_before_it_is_drawn() {
     assert_eq!(p.layer, None);
     let edge = (W * trusted::TRUST_STRIP_H) as usize;
     let panel = p.panel();
-    assert!(panel[..edge].iter().all(|&px| px == ui::TRUST_IDLE), "classic app cannot draw the trust edge");
+    assert!(panel[..edge].iter().all(|&px| px == ui::BAND_BG), "classic app cannot draw the trust edge");
     assert!(panel[edge..].iter().all(|&px| px == 0xff00_ff00), "the built-in app is not what the panel shows");
     // The Open Runtime no longer in front: its live surface is not shown either.
     let (mut d, mut p) = phone_with(None, true);
@@ -1747,7 +1747,7 @@ fn copied_app_damage_still_repaints_header_without_copying_it_bare() {
     p.surface.fill(0xff00_0000);
     show(&mut d, &mut p, Rect::new(0, 0, W, BAND_H));
     assert_eq!(p.put_rows - before, BAND_H as u64);
-    assert_eq!(p.pixel(360, 6), ui::TRUST_IDLE);
+    assert_eq!(p.pixel(360, 6), ui::BAND_BG);
     assert_eq!(p.pixel(200, 6), 0xff00_0000);
     assert!(!d.comp.top_wanted);
     let before = p.put_rows;
@@ -4551,6 +4551,7 @@ fn screen_sync_ground_matches_studio_light_dark_and_elfenbein_with_zero_seam() {
     show(&mut d, &mut p, Rect::new(0, 0, W, H));
     send_sync(&mut d, &mut p, true, Some(0xffff_ffff));
     assert_eq!(p.pixel(2, 2), 0xffff_ffff);
+    assert_eq!(p.pixel(360, 2), 0xffff_ffff, "the idle cue blends into Studio Light");
     assert_eq!(p.pixel(360, 35), 0xffff_ffff);
     assert_eq!(p.pixel(360, BAND_H - 1), 0xffff_ffff);
     assert!(has_ink(&p, |px| ui::luma(px) < 40), "Studio light band prints dark ink");
@@ -4561,6 +4562,7 @@ fn screen_sync_ground_matches_studio_light_dark_and_elfenbein_with_zero_seam() {
         show(&mut d, &mut p, Rect::new(0, 0, W, H));
         send_sync(&mut d, &mut p, true, Some(dark_ground));
         assert_eq!(p.pixel(2, 2), dark_ground);
+        assert_eq!(p.pixel(360, 2), dark_ground, "the idle cue blends into Studio Dark");
         assert_eq!(p.pixel(360, 35), dark_ground);
         assert_eq!(p.pixel(360, BAND_H - 1), dark_ground);
         assert!(has_ink(&p, |px| ui::luma(px) > 200), "Studio dark band prints light ink for {dark_ground:#x}");
@@ -4571,8 +4573,8 @@ fn screen_sync_ground_matches_studio_light_dark_and_elfenbein_with_zero_seam() {
         p.surface.fill(0xffe0_dfd8);
         show(&mut d, &mut p, Rect::new(0, 0, W, H));
         send_sync(&mut d, &mut p, studio, Some(0xffe0_dfd8));
-        assert_eq!(p.pixel(200, 0), 0xffe0_dfd8, "studio={studio}: row 0 stays #E0DFD8 without white wash outside the trust cue");
-        assert_eq!(p.pixel(360, 0), ui::TRUST_IDLE);
+        assert_eq!(p.pixel(200, 0), 0xffe0_dfd8, "studio={studio}: row 0 stays #E0DFD8");
+        assert_eq!(p.pixel(360, 0), 0xffe0_dfd8);
         assert_eq!(p.pixel(360, 35), 0xffe0_dfd8, "studio={studio}: center stays #E0DFD8");
     }
 
@@ -4581,12 +4583,48 @@ fn screen_sync_ground_matches_studio_light_dark_and_elfenbein_with_zero_seam() {
     show(&mut d, &mut p, Rect::new(0, 0, W, H));
     send_sync(&mut d, &mut p, false, Some(0xff1f_1d1c));
     assert_eq!(p.pixel(2, 2), 0xff1f_1d1c);
+    assert_eq!(p.pixel(360, 2), 0xff1f_1d1c);
     assert!(has_ink(&p, |px| ui::luma(px) > 200));
 
     // 5. Omitting SYNC_HAS_GROUND preserves legacy BAND_BG fallback when !band_over_app.
     send_sync(&mut d, &mut p, false, None);
     if !cfg!(band_over_app) {
         assert_eq!(p.pixel(2, 2), ui::BAND_BG);
+    }
+}
+
+#[test]
+fn idle_trust_pixels_follow_only_safe_system_ground_and_cannot_be_spoofed() {
+    for layer in [false, true] {
+        let (mut d, mut p) = phone_with(None, layer);
+        for (ground, expected) in [
+            (0xffff_ffff, 0xffff_ffff),
+            (0xff0f_0f0f, 0xff0f_0f0f),
+            (ui::ACCENT, 0xffff_ffff),
+            (0xffc9_aafe, 0xffff_ffff),
+            (0xffd1_c5fe, 0xffff_ffff),
+        ] {
+            let mut theme = Message::new(EXECUTE, SCREEN_SYNC,
+                SYNC_FOCUSED | SYNC_APP | sync_ground_bits(ground));
+            theme.put_text(b"Notes");
+            theme.tail[7] = 2;
+            assert_eq!(call(&mut d, &mut p, theme).op, OK);
+            // A different badge cannot change the system's selected ground.
+            let mut forged = theme;
+            forged.value = SYNC_FOCUSED | SYNC_APP | sync_ground_bits(ui::ACCENT);
+            assert_eq!(d.call(&mut p, 99, forged).op, DENIED);
+            for damage in [Rect::new(0, 0, W, H), Rect::new(300, 0, 420, 8)] {
+                p.surface.fill(ui::ACCENT);
+                assert_eq!(show(&mut d, &mut p, damage).op, OK);
+                for y in 0..trusted::TRUST_STRIP_H {
+                    for x in trusted::TRUST_STRIP_X0..trusted::TRUST_STRIP_X1 {
+                        assert_eq!(p.pixel(x, y), expected,
+                            "layer={layer}, ground={ground:#x}, protected pixel ({x}, {y})");
+                    }
+                }
+                assert_eq!(p.pixel(360, 800), ui::ACCENT, "the app may still use violet in its own area");
+            }
+        }
     }
 }
 
@@ -4605,12 +4643,15 @@ fn in_studio_dark_a_prompt_keeps_light_band_ink() {
     let mut ask = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_LOCATION).with_arg(321);
     ask.put_text(b"Compass");
     assert_eq!(call(&mut d, &mut p, ask).op, OK);
+    assert_ne!(p.pixel(360, 2), ui::ACCENT, "the cue stays idle as the prompt enters");
     for _ in 0..34 {
         p.now += 16_700_000;
         d.tick(&mut p);
     }
     let bright: usize = (16..48).map(|y| (30..130).filter(|&x| ui::luma(p.pixel(x, y)) > 200).count()).sum();
     assert!(bright > 150, "Studio dark prompt band must keep light ink ({bright})");
+    pass(&mut d, &mut p, 1000);
+    assert_eq!(p.pixel(360, 2), ui::ACCENT, "the settled prompt shows violet");
 }
 
 // Mission #206: exercise the real Display request handler with an app surface that
@@ -4624,10 +4665,11 @@ fn trusted_prompt_cue_and_controls_survive_app_present_floods() {
             m.put_text(b"Notes");
             m.tail[7] = (studio as u8) << 1;
             call(&mut d, &mut p, m);
-            // An app may choose the exact accent color, yet the fixed cue is still neutral.
+            // The app may choose the exact accent color, yet the protected cue
+            // remains the opaque system background.
             p.surface.fill(ui::ACCENT);
             assert_eq!(show(&mut d, &mut p, Rect::new(0, 0, W, H)).op, OK);
-            assert_eq!(p.pixel(360, 2), ui::TRUST_IDLE);
+            assert_eq!(p.pixel(360, 2), if studio { 0xffff_ffff } else { ui::BAND_BG });
             assert_eq!(p.pixel(360, 800), ui::ACCENT);
             let mut ask = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_MIC).with_arg(321);
             ask.put_text(b"Notes");
@@ -4673,7 +4715,7 @@ fn trusted_prompt_cue_and_controls_survive_app_present_floods() {
             assert_eq!(u32::from_le_bytes(answer.data[..4].try_into().unwrap()), 321);
             assert_eq!(sync(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "Notes").arg & EV_ANSWER, 0);
             pass(&mut d, &mut p, 1000);
-            assert_eq!(p.pixel(360, 2), ui::TRUST_IDLE);
+            assert_eq!(p.pixel(360, 2), ui::BAND_BG);
         }
     }
 }

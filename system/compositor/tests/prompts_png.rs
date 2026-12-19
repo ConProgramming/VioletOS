@@ -234,7 +234,7 @@ fn band(word: u32, studio: bool, name: &str) -> Screen {
         let ink = ui::band_ink(|_, _| 0xffff_ffff, 0);
         let mut pen = ui::Pen::new(&mut s, Rect::new(0, 0, W, trusted::BAND_H));
         ui::paint_over(&mut pen, word, 0, &ui::VoiceRender::ZERO, ink, studio);
-        ui::trust_strip(&mut pen, false);
+        ui::trust_strip(&mut pen, false, studio, None);
     }
     s.save(name);
     s
@@ -247,7 +247,7 @@ fn trusted_prompt_illustration() {
     let ask = worded(7, CAP_LOCATION, b"Compass", b"compass", b"It shows the way to water and to places near you.");
     let genuine = draw(&ask, Some(true), "trusted-cue-genuine");
     let reference = (2 * W + 360) as usize;
-    assert_eq!(normal.px[reference], ui::TRUST_IDLE);
+    assert_eq!(normal.px[reference], 0xffff_ffff);
     assert_eq!(genuine.px[reference], ui::ACCENT);
 }
 

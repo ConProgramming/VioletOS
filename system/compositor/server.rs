@@ -1143,7 +1143,8 @@ impl Display {
             Ok(_) => {
                 let strip = Rect::new(0, 0, W, trusted::TRUST_STRIP_H);
                 // Classic apps have a separate opaque edge rather than an alpha band.
-                Pen::new(hw, strip).rect(0, 0, W, trusted::TRUST_STRIP_H, ui::TRUST_IDLE);
+                Pen::new(hw, strip).rect(0, 0, W, trusted::TRUST_STRIP_H,
+                    ui::trust_idle(self.band.studio, self.band.ground));
                 hw.clean(strip.y0, strip.y1);
                 hw.scanout_wrote(strip);
                 hw.scanout_commit();
@@ -3222,6 +3223,10 @@ impl Display {
                 let mut pen = Pen { hw: &mut *hw, clip, row: Some((y, &mut row[..])) };
                 ui::paint_header(&mut pen, self.band.status, self.band.indicators, &j.voice, j.palette, self.band.studio, self.band.ground);
             }
+            if y < trusted::TRUST_STRIP_H {
+                let mut pen = Pen { hw: &mut *hw, clip, row: Some((y, &mut row[..])) };
+                ui::trust_strip(&mut pen, false, self.band.studio, self.band.ground);
+            }
             hw.put_row(y, a, &row[a as usize..b as usize]);
         } else if j.alpha_overlay && self.droplet.lip_p().is_some() && !j.top && y >= j.band_rows && j.now && !self.edge.visible() && j.dn.is_none() {
             // No other ink on this row. Fill each side of the single
@@ -3288,7 +3293,7 @@ impl Display {
             ui::paint_header(pen, self.band.status, self.band.indicators, &j.voice, j.palette, self.band.studio, self.band.ground);
         }
         if y < trusted::TRUST_STRIP_H {
-            ui::trust_strip(pen, false);
+            ui::trust_strip(pen, false, self.band.studio, self.band.ground);
         }
     }
 
@@ -3384,7 +3389,7 @@ impl Display {
                     let mut pen = Pen { hw: &mut *hw, clip: Rect::new(0, r, W, r + 1), row: Some((r, &mut row[..])) };
                     ui::band_system_on(&mut pen, Mode::Prompt, indicators, status, true, self.band.ground);
                     if leaving || !still {
-                        ui::trust_strip(&mut pen, false);
+                        ui::trust_strip(&mut pen, false, true, self.band.ground);
                     }
                 }
                 hw.put_row(r, 0, &row[..]);

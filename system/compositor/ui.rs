@@ -408,12 +408,23 @@ fn lamps<B: Hardware>(p: &mut Pen<B>, indicators: u32, mic_x: u32, cam_x: u32) {
     }
 }
 
-/// The trust cue lives at the top edge, above the status glyphs. Its inactive color
-/// is deliberately opaque and fixed rather than derived from app pixels or their theme.
-pub const TRUST_IDLE: u32 = 0xff27_2727;
-pub fn trust_strip<B: Hardware>(p: &mut Pen<B>, system: bool) {
+/// The protected cue's idle paint comes from the system status band's theme,
+/// never from the app surface. Reserve the violet hue even if a theme ground
+/// happens to resemble the active accent. Keep the idle paint fully opaque.
+pub fn trust_idle(studio: bool, ground: Option<u32>) -> u32 {
+    let bg = status_band::background(studio, ground);
+    let g = (bg >> 8) & 255;
+    let b = bg & 255;
+    let violet = b > g + 20
+        && [0, 8, 16].iter().all(|shift| ((bg >> shift) & 255).abs_diff((ACCENT >> shift) & 255) <= 64);
+    if violet { 0xffff_ffff } else { bg }
+}
+
+/// Paint the exact reserved location on every composition path, including
+/// the transparent hardware overlay. Only a settled genuine prompt uses violet.
+pub fn trust_strip<B: Hardware>(p: &mut Pen<B>, system: bool, studio: bool, ground: Option<u32>) {
     p.rect(trusted::TRUST_STRIP_X0, 0, trusted::TRUST_STRIP_X1 - trusted::TRUST_STRIP_X0,
-        trusted::TRUST_STRIP_H, if system { ACCENT } else { TRUST_IDLE });
+        trusted::TRUST_STRIP_H, if system { ACCENT } else { trust_idle(studio, ground) });
 }
 
 /// The band while system UI is up: the accent colour no app can put there
@@ -428,7 +439,7 @@ pub fn band_system_on<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32, 
     #[cfg(band_over_app)]
     if studio && mode == Mode::Prompt {
         band_studio(p, status, indicators, ground);
-        trust_strip(p, true);
+        trust_strip(p, true, studio, ground);
         return;
     }
     let _ = (studio, status, ground);
@@ -491,19 +502,19 @@ pub fn band_over_app<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32, 
         None => status_band::paint_over(p, status, indicators, voice, ink, studio),
     }
     status_band::island(p, island);
-    trust_strip(p, false);
+    trust_strip(p, false, studio, None);
 }
 
 /// The app's name and origin are also retained for system permission prompts.
 pub fn band_app<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32, voice: &VoiceRender, studio: bool) {
     status_band::paint(p, status, indicators, voice, studio);
-    trust_strip(p, false);
+    trust_strip(p, false, studio, None);
 }
 
 /// Like `band_app`, matching the band's background and adaptive ink to `ground` when supplied.
 pub fn band_app_on<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32, voice: &VoiceRender, studio: bool, ground: Option<u32>) {
     status_band::paint_with(p, status, indicators, voice, studio, ground);
-    trust_strip(p, false);
+    trust_strip(p, false, studio, ground);
 }
 
 /// The lock screen or the passcode pad, below the band. `wait`: seconds of
