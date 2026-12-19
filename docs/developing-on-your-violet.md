@@ -53,6 +53,11 @@ actually needs to expose them. Snapshots are capped at 16 KiB. The runtime
 exposes only the current process while the screen is interactive. The physical
 phone uses the existing app screen-share grant.
 
+For retained Rune UI in Rust, the optional [Violet Rune adapter](../apps/lib/violet-rune/README.md)
+shares this semantic contract and the existing screen and event APIs, with a
+CPU renderer and an explicit acceleration boundary. It is outside the standard
+app workspace because the pinned Rune revision needs a newer Rust toolchain.
+
 Host Python gesture tests support both tap pairs and explicit phases, so
 down/move/up or focus changes can exercise press cancellation. For example,
 `VIOLET_FAKE_EVENTS="down,300,400;move,710,1590;up,710,1590"` simulates

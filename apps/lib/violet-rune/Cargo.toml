@@ -1,0 +1,29 @@
+[package]
+name = "violet-rune"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+description = "Optional retained-mode Rune adapter for the VioletOS SDK"
+
+# Keep the Rune toolchain and dependency graph out of the standard VioletOS
+# open-app workspace. Depend on this crate explicitly from an app.
+[workspace]
+
+[features]
+default = []
+text-edit = ["rune-runtime/text-edit", "rune-runtime-paint/text-edit"]
+
+[dependencies]
+violet = { path = "../violet", default-features = false }
+rune-core = { git = "https://github.com/anomalyco/rune.git", rev = "aeb97cbef6b9739039a4cf810d470e254b9c757e", default-features = false }
+rune-runtime = { git = "https://github.com/anomalyco/rune.git", rev = "aeb97cbef6b9739039a4cf810d470e254b9c757e", default-features = false, features = ["text-full", "retained-paint"] }
+rune-runtime-paint = { git = "https://github.com/anomalyco/rune.git", rev = "aeb97cbef6b9739039a4cf810d470e254b9c757e", default-features = false, features = ["retained-paint"] }
+rune-cpu-boot = { git = "https://github.com/anomalyco/rune.git", rev = "aeb97cbef6b9739039a4cf810d470e254b9c757e" }
+rune-text = { git = "https://github.com/anomalyco/rune.git", rev = "aeb97cbef6b9739039a4cf810d470e254b9c757e", default-features = false, features = ["text-full", "embedded-sans"] }
+
+[profile.release]
+codegen-units = 16
+lto = "thin"
+strip = "symbols"
+panic = "abort"
