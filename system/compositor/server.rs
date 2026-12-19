@@ -2460,10 +2460,11 @@ impl Display {
             if self.question_closing() {
                 // A temporary focus loss can race with the final hardware
                 // flip. Keep the closing gate for the next foreground app.
-                // A powered-off panel, which is blanked by Runtime, has no
-                // visible question to retire.
+                // A power-off blank may also be pending. When there is no
+                // passcode screen to take over, require a fresh replacement
+                // on wake before exposing app input again.
                 if self.off {
-                    self.ask_out_ns = 0;
+                    self.ask_out_ns = if self.ui.mode() == Mode::App { now.max(1) } else { 0 };
                     self.ask_retire = AskRetire::Idle;
                 }
                 self.comp.scene.set_cover(self.ui.mode() != Mode::App || self.droplet_cover);
@@ -2510,7 +2511,7 @@ impl Display {
             // Even an unanimated question needs the replacement frame to
             // retire before granting the client another gesture.
             self.ask_retire = AskRetire::Idle;
-            self.ask_out_ns = if !self.off && from == Mode::Prompt && mode == Mode::App { now.max(1) } else { 0 };
+            self.ask_out_ns = if from == Mode::Prompt && mode == Mode::App { now.max(1) } else { 0 };
             if self.focused && self.question_closing() {
                 self.comp.scene.set_cover(true);
             }

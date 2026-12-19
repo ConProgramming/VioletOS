@@ -5024,6 +5024,33 @@ fn focus_return_under_an_abandoned_question_waits_for_restoration() {
 }
 
 #[test]
+fn waking_without_a_passcode_cannot_reopen_input_before_question_replacement() {
+    let (mut d, mut p) = phone(None);
+    p.double_buffered = true;
+    p.surface.fill(0xff236153);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    let ask = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_MIC).with_arg(79);
+    assert_eq!(call(&mut d, &mut p, ask).op, OK);
+    pass(&mut d, &mut p, 2000);
+    assert_eq!(p.pixel(360, 2), ui::ACCENT);
+    p.flip_pending = true;
+    assert_eq!(d.call(&mut p, RUNTIME_BADGE, Message::new(EXECUTE, POWER, 1)).op, OK);
+    sync(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "Notes");
+    assert_eq!(mode(&mut d, &mut p), Mode::Prompt);
+    assert!(tap(&mut d, &mut p, 360, 800).is_empty());
+    p.flip_pending = false;
+    p.flip_on_commit = true;
+    d.tick(&mut p);
+    assert!(p.flip_pending);
+    assert_eq!(mode(&mut d, &mut p), Mode::Prompt);
+    assert!(tap(&mut d, &mut p, 360, 800).is_empty());
+    p.flip_pending = false;
+    d.tick(&mut p);
+    assert_eq!(mode(&mut d, &mut p), Mode::App);
+    assert_eq!(tap(&mut d, &mut p, 360, 800), vec![(360, 800, true), (360, 800, false)]);
+}
+
+#[test]
 fn a_classic_partial_present_retires_the_whole_abandoned_question() {
     let (mut d, mut p) = phone(None);
     p.double_buffered = true;
