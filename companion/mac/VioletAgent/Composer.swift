@@ -138,6 +138,14 @@ struct Composer: View {
     var takeUp: (() -> Void)? = nil
 
     private var empty: Bool { draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && files.isEmpty }
+    private var appleDictating: Bool { dictation.provider == .apple && dictation.listening }
+
+    private var microphoneHelp: String {
+        if dictation.processing { return "Cancel Hex transcription (Esc)" }
+        if dictation.hexBusy && dictation.starting { return "Cancel Hex recording (Esc)" }
+        if dictation.listening { return "Stop dictating" }
+        return "Dictate with \(dictation.provider.title). Right-click to choose provider."
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -184,8 +192,8 @@ struct Composer: View {
                     .accessibilityLabel("Message")
                     .accessibilityIdentifier("composer.input")
                     .font(Violet.text(15.5))
-                    .italic(dictation.listening)
-                    .foregroundStyle(dictation.listening ? Violet.inkSoft : Violet.ink)
+                    .italic(appleDictating)
+                    .foregroundStyle(appleDictating ? Violet.inkSoft : Violet.ink)
                     .lineLimit(1...10)
                     .focused(focused)
                     .onDrop(of: [.fileURL, .image], isTargeted: $dropping, perform: receiveDrop)
@@ -210,6 +218,12 @@ struct Composer: View {
             .padding(.top, 8)
             .padding(.bottom, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
+            if dictation.processing {
+                Text("Transcribing locally with Hex…")
+                    .font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
+                    .padding(.horizontal, textInset - 12)
+                    .accessibilityIdentifier("composer.hex_transcribing")
+            }
             ZStack {
                 if voice.on {
                     voiceKeys.transition(.resolve)
@@ -244,6 +258,7 @@ struct Composer: View {
         // Esc stops dictation or voice chat
         .onExitCommand {
             if choosing { choosing = false }
+            else if dictation.hexBusy { withAnimation(Violet.spring) { dictation.cancel() } }
             else if dictation.listening { withAnimation(Violet.spring) { dictation.stop() } }
             else if voice.on || voice.joining { voice.end() }
         }
@@ -289,17 +304,33 @@ struct Composer: View {
             if let thinking = state.thinking { ThinkingKey(thinking: thinking).transition(.opacity).accessibilityIdentifier("composer.thinking_pill") }
             Button(action: toggleDictation) {
                 // dictating, the microphone becomes three bars that move with your voice
-                if dictation.listening {
+                if dictation.processing {
+                    ProgressView().controlSize(.small).frame(width: 16, height: 16)
+                } else if dictation.listening {
                     VoiceBars(level: dictation.level, live: true).transition(.opacity)
                 } else {
                     Image(systemName: "mic").transition(.opacity)
                 }
             }
-            .buttonStyle(MicKey(on: dictation.listening))
-            .disabled(!state.canCompose || voice.joining)
-            .help(dictation.listening ? "Stop dictating" : "Dictate")
-            .accessibilityLabel(dictation.listening ? "Stop dictating" : "Dictate")
+            .buttonStyle(MicKey(on: dictation.listening || dictation.processing))
+            .disabled((!state.canCompose || voice.joining) && !dictation.hexBusy)
+            .help(microphoneHelp)
+            .accessibilityLabel(microphoneHelp)
             .accessibilityIdentifier("composer.dictate")
+            .contextMenu {
+                if dictation.allowsHex {
+                    ForEach(Dictation.Provider.allCases, id: \.rawValue) { choice in
+                        Button { dictation.chooseProvider(choice) } label: {
+                            if choice == dictation.provider {
+                                Label(choice.title, systemImage: "checkmark")
+                            } else {
+                                Text(choice.title)
+                            }
+                        }
+                        .disabled(!dictation.canChooseProvider || voice.joining)
+                    }
+                }
+            }
             // voice chat while the composer is empty; send as soon as there is something to send
             if voice.joining {
                 Button { voice.end() } label: {
@@ -326,7 +357,7 @@ struct Composer: View {
                     else if empty { VoiceBars().transition(.opacity) } else { Image(systemName: "arrow.up").transition(.opacity) }
                 }
                 .buttonStyle(ActionKey(tone: empty && stop == nil ? .live : .ink))
-                .disabled(importing > 0 || (empty && stop == nil && (!state.canCompose || dictation.listening)))
+                .disabled(importing > 0 || dictation.hexBusy || (empty && stop == nil && (!state.canCompose || dictation.listening)))
                 .help(empty ? (stop != nil ? "Stop the reply" : "Voice chat") : "Send (Return) · queue it for after (⌘Return)")
                 .accessibilityLabel(empty ? (stop != nil ? "Stop the reply" : "Voice chat") : "Send")
                 .accessibilityIdentifier("composer.send")

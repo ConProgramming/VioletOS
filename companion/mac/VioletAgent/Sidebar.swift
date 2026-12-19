@@ -641,8 +641,13 @@ struct AgentShell<PhonePage: View>: View {
     @ViewBuilder private func content(_ current: ConversationState, _ catalog: CoexistingAppsMemo.Value) -> some View {
         switch place {
         case .current:
+            let since = chats.since
+            let focusRequest = composerFocusRequest
             AgentScreen(state: current, actions: currentActions, draft: draft, newChat: newChat, takeOn: takeOn,
-                        composerFocusRequest: composerFocusRequest, phones: host.saved.phones, requestMissions: showMissions)
+                        composerFocusRequest: composerFocusRequest, acceptsHexTranscript: { [selection = $place, focus = $composerFocusRequest, chatTab = $tab, chatStore = chats, workspace = workspace] in
+                            selection.wrappedValue == .current && chatTab.wrappedValue == .agent
+                                && chatStore.since == since && focus.wrappedValue == focusRequest && !workspace.chatHidden
+                        }, phones: host.saved.phones, requestMissions: showMissions)
                 // a new chat is a new page: it appears, nothing slides across
                 .id(chats.since)
                 .transition(.opacity)
@@ -681,14 +686,18 @@ struct AgentShell<PhonePage: View>: View {
                 if actions.reopen != nil {
                     // an earlier chat you can write in: your message takes it up again, where it left off
                     AgentScreen(state: writable(record), actions: takingUp(record), draft: draft, newChat: newChat,
-                                takeOn: takeOn, phones: host.saved.phones, requestMissions: { question, category in
+                                takeOn: takeOn, acceptsHexTranscript: { [selection = $place, chatTab = $tab, workspace = workspace] in
+                                    selection.wrappedValue == .chat(id) && chatTab.wrappedValue == .agent && !workspace.chatHidden
+                                }, phones: host.saved.phones, requestMissions: { question, category in
                         let previous = record.lines.last?.lineID.flatMap { MissionPage(id: $0) }
                         resumeChat(record)
                         showMissions(question, category, after: previous)
                     })
+                    .id(id)
                 } else {
                     AgentScreen(state: earlier(record), actions: ConversationActions(), draft: .unused, newChat: newChat, takeOn: takeOn,
                                 phones: host.saved.phones)
+                    .id(id)
                 }
             }
         case .missions:

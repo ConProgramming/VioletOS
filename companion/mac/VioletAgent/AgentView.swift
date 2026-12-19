@@ -14,6 +14,8 @@ struct AgentScreen: View {
     var takeOn: (Mission) -> Void = { _ in }
 
     var composerFocusRequest = 0
+    /// The shell checks that the same chat still owns the shared draft.
+    var acceptsHexTranscript: () -> Bool = { true }
     /// the paired phones, for a build's card to say where its app is
     var phones: [PairedPhone] = []
     var requestMissions: ((String, MissionQuery) -> Void)? = nil
@@ -35,7 +37,7 @@ struct AgentScreen: View {
     @State private var missionPages: [String: Int] = [:]
     @State private var sendFeedback: String?
     @State private var revealed: String?
-    @StateObject private var dictation = Dictation()
+    @StateObject private var dictation = Dictation(allowsHex: true)
     /// one voice chat for the window: a first line said on New chat makes the chat, and the page that shows it is a
     /// new view (`.id(chats.since)`); a voice chat of the view's own would be left behind with the old page
     @ObservedObject private var voice = VoiceChat.shared
@@ -82,6 +84,9 @@ struct AgentScreen: View {
                 if let i = args.firstIndex(of: "--voice-say"), i + 1 < args.count { voice.rehearse(args[i + 1]) }
             }
         }
+        .onDisappear {
+            if dictation.hexBusy { dictation.cancel() }
+        }
         .defaultFocus($focused, true)
         .onChange(of: state.canCompose) { _, ready in
             if ready {
@@ -91,9 +96,12 @@ struct AgentScreen: View {
                 }
             }
         }
-        .onChange(of: composerFocusRequest) { _, _ in focused = true }
+        .onChange(of: composerFocusRequest) { _, _ in
+            if dictation.hexBusy { dictation.cancel() }
+            focused = true
+        }
         .onChange(of: dictation.text) { _, said in
-            guard dictation.listening || !said.isEmpty else { return }
+            guard dictation.provider == .apple, dictation.listening || !said.isEmpty else { return }
             draft.text = dictationBase.isEmpty ? said : dictationBase + " " + said
         }
         // each sentence goes to whoever answers when it is said
@@ -563,11 +571,20 @@ struct AgentScreen: View {
         Composer(state: state, acceptsDraftWhileStarting: !state.readOnly, draft: draft, focused: $focused, dictation: dictation, voice: voice, files: $files,
                  send: send, queue: queueIt, pickModel: actions.pickModel, addModel: actions.addModel, toggleDictation: {
                      withAnimation(Violet.spring) {
-                         if dictation.listening {
+                         if dictation.hexBusy && !dictation.listening {
+                             dictation.cancel()
+                         } else if dictation.listening {
                              dictation.stop()
                          } else {
                              dictationBase = draft.text.trimmingCharacters(in: .whitespaces)
-                             dictation.start()
+                             let currentDraft = draft
+                             let stillCurrent = acceptsHexTranscript
+                             dictation.start { said in
+                                 guard stillCurrent() else { return }
+                                 let current = currentDraft.text
+                                 let separator = current.last.map { $0.isWhitespace ? "" : " " } ?? ""
+                                 currentDraft.text = current + separator + said
+                             }
                          }
                      }
                  }, stop: actions.stop, fileNote: actions.attach == nil ? nil : ChatLock.hint, takeUp: actions.takeUp)
@@ -646,6 +663,7 @@ struct AgentScreen: View {
     /// `go`: the words and the files as they are sent; false when the message could not go after all, so it stays
     /// in the composer.
     private func deliver(_ go: (String, [URL]) -> Bool) {
+        guard !dictation.hexBusy else { return }
         var decision = ChatSendRouter.decide(draft: draft.text, filePaths: files.map(\.path),
                                              canCompose: state.canCompose, composeHint: state.composeHint)
         // a chat that reads only its own folder is sent copies there, and the message names the copies
