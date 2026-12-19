@@ -73,6 +73,16 @@ impl Sessions {
         true
     }
 
+    /// Renew only an already active lease under a fresh runtime check. An
+    /// expired, pending, revoked or different principal cannot be revived.
+    pub fn renew(&mut self, owner: Principal, ready: bool, now: u64) -> bool {
+        let Some(l) = self.lease.as_mut().filter(|l| l.owner == owner
+            && l.phase == Phase::Active && now < l.until && ready) else { return false };
+        l.until = now.saturating_add(LEASE_NS);
+        self.last_check = now;
+        true
+    }
+
     pub fn active_for(&self, pid: u32) -> bool {
         self.lease.is_some_and(|l| l.owner.pid == pid && l.phase == Phase::Active)
     }
@@ -171,6 +181,24 @@ mod tests {
         assert!(s.begin(owner, 0));
         assert!(s.answer(1, true, 1));
         assert!(!s.activate(owner, true, APPROVAL_NS + 1));
+    }
+
+    #[test]
+    fn renew_requires_a_live_same_principal_and_fresh_authorization() {
+        let mut s = Sessions::default();
+        let owner = principal(1);
+        assert!(!s.renew(owner, true, 0));
+        assert!(s.begin(owner, 0));
+        assert!(!s.renew(owner, true, 1));
+        assert!(s.answer(1, true, 2));
+        assert!(s.activate(owner, true, 3));
+        assert!(!s.renew(principal(2), true, 4));
+        assert!(!s.renew(owner, false, 4));
+        assert!(s.renew(owner, true, LEASE_NS / 2));
+        assert_eq!(s.lease().unwrap().until, LEASE_NS + LEASE_NS / 2);
+        assert!(!s.renew(owner, true, LEASE_NS + LEASE_NS / 2));
+        s.forget();
+        assert!(!s.renew(owner, true, LEASE_NS + 1));
     }
 
     #[test]

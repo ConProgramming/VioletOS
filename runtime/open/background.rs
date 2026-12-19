@@ -36,7 +36,7 @@ impl Runtime {
         };
         let action = words.next();
         if words.next().is_some() {
-            return "error usage: background-session request|status|stop\n".into();
+            return "error usage: background-session request|status|renew|stop\n".into();
         }
         let phase = self.background.phase_for(owner);
         match action {
@@ -72,6 +72,21 @@ impl Runtime {
                     "pending\n".into()
                 } else { "inactive\n".into() }
             }
+            Some("renew") => {
+                let now = sys::now_ns();
+                // The original owner explicitly approved staying connected
+                // while unlocked. Renew only the identical, unexpired,
+                // healthy lease under a fresh trusted Display check.
+                let ready = self.background.lease().is_some_and(|lease| {
+                    lease.phase == Phase::Active && lease.owner == owner
+                        && self.background_decision(i, lease, now, true) == Revocation::Keep
+                });
+                if self.background.renew(owner, ready, now) {
+                    "active\n".into()
+                } else {
+                    "inactive\n".into()
+                }
+            }
             Some("stop") => {
                 // Releasing from the foreground leaves a normal foreground
                 // vault session. A hidden process must instead drop its
@@ -81,7 +96,7 @@ impl Runtime {
                     "inactive\n".into()
                 } else { "error foreground required\n".into() }
             }
-            _ => "error usage: background-session request|status|stop\n".into(),
+            _ => "error usage: background-session request|status|renew|stop\n".into(),
         }
     }
 
