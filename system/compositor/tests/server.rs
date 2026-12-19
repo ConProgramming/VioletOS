@@ -3971,6 +3971,36 @@ fn round4_timings_on_this_mac() {
 }
 
 #[test]
+fn display_background_consent_answer_is_distinct_from_other_same_pid_prompts() {
+    let (mut d, mut p) = phone(None);
+    let pid = 42u32;
+    let mut front = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP);
+    front.put_text(b"MYAPP");
+    front.tail[..4].copy_from_slice(&pid.to_le_bytes());
+    d.call(&mut p, OPEN, front);
+    let request = |cap| Message::new(EXECUTE, SCREEN_PROMPT, cap).with_arg(pid);
+    let all_answers = EV_ANSWER | EV_ALLOW | EV_BACKGROUND_ANSWER;
+    assert_eq!(d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_BACKGROUND_SESSION).with_arg(pid + 1)).op, DENIED);
+    let [x, y, w, h] = trusted::prompt_rect(trusted::ALLOW);
+    p.now += 2_000_000_000;
+    assert_eq!(d.call(&mut p, OPEN, request(trusted::CAP_MIC)).op, OK);
+    tap(&mut d, &mut p, (x + w / 2) as i32, (y + h / 2) as i32);
+    // An uncollected prior microphone approval never counts for the
+    // background prompt (same process ID and no intervening SYNC).
+    assert_eq!(d.call(&mut p, OPEN, request(trusted::CAP_BACKGROUND_SESSION)).op, OK);
+    assert_eq!(d.call(&mut p, OPEN, front).arg & all_answers, 0);
+    p.now += 2_000_000_000;
+    tap(&mut d, &mut p, (x + w / 2) as i32, (y + h / 2) as i32);
+    let r = d.call(&mut p, OPEN, front);
+    assert_eq!(r.arg & all_answers, EV_ANSWER | EV_ALLOW | EV_BACKGROUND_ANSWER);
+    assert_eq!(u32::from_le_bytes(r.data[..4].try_into().unwrap()), pid);
+    // Distinct marker is never attached to another permission's response.
+    assert_eq!(d.call(&mut p, OPEN, request(trusted::CAP_MIC)).op, OK);
+    tap(&mut d, &mut p, (x + w / 2) as i32, (y + h / 2) as i32);
+    assert_eq!(d.call(&mut p, OPEN, front).arg & all_answers, EV_ANSWER | EV_ALLOW);
+}
+
+#[test]
 fn display_enforces_screen_share_consent_indicator_and_revocation() {
     fn sync_pid(d: &mut Display, p: &mut Phone, flags: u32, title: &str, pid: u32) -> Message {
         let mut m = Message::new(EXECUTE, SCREEN_SYNC, flags);

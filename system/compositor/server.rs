@@ -1180,6 +1180,8 @@ impl Display {
                     false
                 } else if (trusted::is_screen_share_cap(m.value) || m.value == trusted::CAP_BACKGROUND_SESSION) && !self.screen_share_prompt_allowed(m.arg) {
                     false
+                } else if m.value == trusted::CAP_BACKGROUND_SESSION && (!self.vault_ready || !self.ui.pass.opened) {
+                    false
                 } else {
                     let name = m.text();
                     let ask = if m.value == trusted::CAP_PAIR {
@@ -1195,6 +1197,12 @@ impl Display {
                     self.words = trusted::Words::NONE;
                     self.ui.ask(ask)
                 };
+                if ok && m.value == trusted::CAP_BACKGROUND_SESSION && self.answered == m.arg {
+                    // A previous uncollected answer for this PID cannot
+                    // authorize a new background request.
+                    self.answered = 0;
+                    self.events &= !(EV_ANSWER | EV_ALLOW | EV_BACKGROUND_ANSWER);
+                }
                 if ok { Message::result(0) } else { Message::error(DENIED) }
             }
             SCREEN_PROMPT_WHY => {
@@ -2179,7 +2187,7 @@ impl Display {
         // The answer to the prompt before, not collected yet, is not this one's.
         if self.answered == pid {
             self.answered = 0;
-            self.events &= !(EV_ANSWER | EV_ALLOW);
+            self.events &= !(EV_ANSWER | EV_ALLOW | EV_BACKGROUND_ANSWER);
         }
         Ok(())
     }
@@ -2240,7 +2248,7 @@ impl Display {
             m.data = s.manifest;
             hw.owner_os(m).op == OK
         };
-        self.events = self.events & !EV_ALLOW | EV_ANSWER | if allow { EV_ALLOW } else { 0 };
+        self.events = self.events & !(EV_ALLOW | EV_BACKGROUND_ANSWER) | EV_ANSWER | if allow { EV_ALLOW } else { 0 };
         self.answered = s.pid;
     }
 
@@ -2345,7 +2353,9 @@ impl Display {
                 }
                 let allow = allow && (cap != trusted::CAP_BACKGROUND_SESSION
                     || (self.screen_share_prompt_allowed(pid) && self.vault_ready && self.ui.pass.opened));
-                self.events |= EV_ANSWER | if allow { EV_ALLOW } else { 0 };
+                self.events = self.events & !(EV_ALLOW | EV_BACKGROUND_ANSWER) | EV_ANSWER
+                    | if allow { EV_ALLOW } else { 0 }
+                    | if cap == trusted::CAP_BACKGROUND_SESSION { EV_BACKGROUND_ANSWER } else { 0 };
                 self.answered = pid;
             }
         }

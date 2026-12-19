@@ -1,6 +1,6 @@
 //! Runtime enforcement for one ephemeral background credential-bearing app.
 //! This does not unwrap keys behind an app's back or bypass the normal vault.
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use super::{background_session::{self, Phase, Principal, Revocation}, lifecycle, policy, sys, trusted_ui, Runtime, RESERVE_PAGES};
 
 impl Runtime {

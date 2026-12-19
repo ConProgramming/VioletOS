@@ -868,12 +868,14 @@ impl Runtime {
                 fp_unlock_set(false);
             }
         }
+        let background_answer = events & (EV_ANSWER | EV_BACKGROUND_ANSWER)
+            == (EV_ANSWER | EV_BACKGROUND_ANSWER);
         // A Bluetooth pairing prompt's answer goes to the host (bluetooth.rs
         // `PairPrompt`; AArch32: on AArch64 it is the Bluetooth service's).
         #[cfg(not(target_arch = "aarch64"))]
         let bt_answered = {
             let bt = super::btlink::service();
-            let up = events & EV_ANSWER != 0 && bt.prompt.up(answered);
+            let up = !background_answer && events & EV_ANSWER != 0 && bt.prompt.up(answered);
             if up {
                 let allow = events & EV_ALLOW != 0;
                 bt.prompt.answer(&mut bt.host, answered, allow);
@@ -888,7 +890,13 @@ impl Runtime {
             let _ = self.fs.unlink("/tmp/.agent-screen", false);
             note("screen share revoked");
         }
-        if bt_answered {
+        if background_answer {
+            // A background grant can only arise from its own trusted prompt,
+            // never an unrelated app consent answer for the same process.
+            if self.background.pending_for(answered) {
+                self.background.answer(answered, events & EV_ALLOW != 0 && st().front == answered, now);
+            }
+        } else if bt_answered {
         } else if events & EV_ANSWER != 0 && answered == sysui::SystemAsk::PID {
             let allow = events & EV_ALLOW != 0;
             st().system.closed(allow);
@@ -909,8 +917,6 @@ impl Runtime {
             } else {
                 note("local mac enroll denied");
             }
-        } else if events & EV_ANSWER != 0 && self.background.pending_for(answered) {
-            self.background.answer(answered, events & EV_ALLOW != 0 && st().front == answered, now);
         } else if events & EV_ANSWER != 0 && st().screen_prompt.as_ref().is_some_and(|(p, _, _)| *p == answered) {
             let (pid, owner, one_shot) = st().screen_prompt.take().unwrap();
             let allow = events & EV_ALLOW != 0;
