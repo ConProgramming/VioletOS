@@ -2560,6 +2560,13 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
     b.next_tap = Some((tx, ty, false));
     d.tick(&mut b);
     let _ = b.vsync(&mut d);
+    // The first retired frame already shows the regular header over a
+    // restored copy of the app. Only then may the two alpha planes return.
+    assert_ne!(b.shown_pixel(360, 2), ui::ACCENT);
+    assert_eq!(b.shown_pixel(360, 800), 0xff11_3355);
+    if b.fb_pending.is_some() || b.zc_pending.is_some() {
+        assert!(b.vsync(&mut d));
+    }
     assert!(b.zc_hw_active);
     assert_eq!(b.zc_vig0_rect, Some(SCREEN));
     assert_eq!(b.fb[b.fb_front & 1][(40 * W + 360) as usize], 0x0000_0000, "transparent background restored cleanly after Prompt");
@@ -2568,6 +2575,11 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
     assert_eq!(b.fb[b.fb_front & 1][(2 * W + 360) as usize], 0xff11_3355,
         "idle cue stays opaque even when the rest of DMA0 is transparent");
     assert_eq!(b.shown_pixel(360, 800), 0xff11_3355);
+    let answer = d.call(&mut b, open, sync2);
+    assert_eq!(answer.arg & (protocol::EV_ANSWER | protocol::EV_ALLOW), protocol::EV_ANSWER);
+    if b.fb_pending.is_some() || b.zc_pending.is_some() {
+        assert!(b.vsync(&mut d));
+    }
 
     // 5. Prompt arrives while a `VIG0` flip (`zc_pending`) is still in-flight: must NOT drop Prompt!
     let next = 1 - b.zc_vig0_buf;
@@ -2685,6 +2697,37 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
     let _ = b.vsync(&mut d);
     assert_eq!(b.fb[b.fb_front & 1][(120 * W + 360) as usize], 0x0000_0000);
     assert_eq!(b.shown_pixel(360, 120), 0xff22_4488);
+
+    // 7. Losing focus before a classic client presents must not copy
+    // the app's untrusted top strip into the opaque system plane.
+    let mut quiet = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SYNC,
+        protocol::SYNC_FOCUSED | protocol::SYNC_APP);
+    quiet.put_text(b"Scroll");
+    quiet.data[24..28].copy_from_slice(&status0.to_le_bytes());
+    d.call(&mut b, open, quiet);
+    for _ in 0..10 {
+        b.now += 20_000_000;
+        b.clock += 20;
+        d.tick(&mut b);
+        let _ = b.vsync(&mut d);
+    }
+    let next = 1 - b.zc_vig0_buf;
+    b.fill_open_gpu(next, SCREEN, ui::ACCENT);
+    let mut malicious = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SHOW, 0);
+    malicious.arg = (H << 16) | W;
+    malicious.data[0] = next as u8;
+    malicious.data[1] = 1;
+    assert_eq!(d.call(&mut b, open, malicious).op, protocol::OK);
+    let _ = b.vsync(&mut d);
+    let _ = b.vsync(&mut d);
+    assert_ne!(b.shown_pixel(360, 2), ui::ACCENT);
+    let lost = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SYNC, 0);
+    assert_eq!(d.call(&mut b, open, lost).op, protocol::OK);
+    let _ = b.vsync(&mut d);
+    let _ = b.vsync(&mut d);
+    assert!(!b.zc_hw_active);
+    assert_ne!(b.shown_pixel(360, 2), ui::ACCENT,
+        "unfocused app pixels must never replace the protected DMA0 cue");
 }
 
 #[test]

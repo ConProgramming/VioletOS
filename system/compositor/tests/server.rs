@@ -67,6 +67,8 @@ struct Phone {
     /// Full-screen app plane with a shadow-latched transparent system overlay.
     layer_alpha: bool,
     flip_pending: bool,
+    flip_on_commit: bool,
+    double_buffered: bool,
     layer: Option<Rect>,
     /// The surface the layer reads, and whether the end of the panel's frame
     /// is asked for (a surface waits for it).
@@ -148,6 +150,8 @@ impl Phone {
             layer_capable: false,
             layer_alpha: false,
             flip_pending: false,
+            flip_on_commit: false,
+            double_buffered: false,
             layer: None,
             layer_buf: 0,
             frame_wanted: false,
@@ -301,6 +305,14 @@ impl Hardware for Phone {
     }
     fn scanout_ready(&self) -> bool {
         !self.flip_pending
+    }
+    fn scanout_double_buffered(&self) -> bool {
+        self.double_buffered
+    }
+    fn scanout_commit(&mut self) {
+        if core::mem::take(&mut self.flip_on_commit) {
+            self.flip_pending = true;
+        }
     }
     fn open_layer_alpha(&self) -> bool {
         self.layer_alpha
@@ -4831,6 +4843,140 @@ fn trusted_prompt_cue_and_controls_survive_app_present_floods() {
             assert_eq!(p.pixel(360, 2), idle);
         }
     }
+}
+
+#[cfg(band_over_app)]
+#[test]
+fn unreadable_surface_on_prompt_close_restores_client_and_input() {
+    let (mut d, mut p) = phone_with(None, false);
+    p.cached = true;
+    p.surface.fill(0xff125645);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    let mut front = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP);
+    front.put_text(b"Notes");
+    front.tail[7] = 2;
+    call(&mut d, &mut p, front);
+    let ask = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_MIC).with_arg(78);
+    assert_eq!(call(&mut d, &mut p, ask).op, OK);
+    pass(&mut d, &mut p, 2000);
+    assert_eq!(p.pixel(360, 2), ui::ACCENT);
+    // The incoming sheet had a readable app surface. It disappears just
+    // before the outgoing sheet starts, so the closing copy is the fallback.
+    p.cached = false;
+    let [x, y, w, h] = trusted::studio_rect(trusted::ALLOW);
+    let _ = tap(&mut d, &mut p, (x + w / 2) as i32, (y + h / 2) as i32);
+    assert_eq!(mode(&mut d, &mut p), Mode::App);
+    assert!(!d.comp.scene.covered());
+    assert_eq!(p.pixel(360, 800), 0xff125645);
+    assert_ne!(p.pixel(360, 2), ui::ACCENT);
+    assert_eq!(tap(&mut d, &mut p, 360, 700), vec![(360, 700, true), (360, 700, false)]);
+}
+
+#[test]
+fn question_coverage_and_usb_wait_for_the_final_flip() {
+    for studio in [false, cfg!(band_over_app)] {
+        let (mut d, mut p) = phone_with(None, false);
+        p.cached = true;
+        p.double_buffered = true;
+        p.surface.fill(0xff375421);
+        show(&mut d, &mut p, Rect::new(0, 0, W, H));
+        let mut front = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP);
+        front.put_text(b"Notes");
+        front.tail[7] = (studio as u8) << 1;
+        call(&mut d, &mut p, front);
+        d.ui.pass.usb = true;
+        p.keys.usb = true;
+        call(&mut d, &mut p, front);
+        pass(&mut d, &mut p, 1000);
+        assert_ne!(p.usb_word & USB_CLEAR, 0, "USB was clear before the question");
+        let ask = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_MIC).with_arg(78);
+        assert_eq!(call(&mut d, &mut p, ask).op, OK);
+        pass(&mut d, &mut p, 2000);
+        let [x, y, w, h] = if studio { trusted::studio_rect(trusted::ALLOW) } else { trusted::prompt_rect(trusted::ALLOW) };
+        let (x, y) = ((x + w / 2) as i32, (y + h / 2) as i32);
+        assert!(finger(&mut d, &mut p, x, y, true).is_empty());
+        if !studio {
+            // Classic's final frame is painted on the answer.
+            p.flip_on_commit = true;
+        }
+        assert!(finger(&mut d, &mut p, x, y, false).is_empty());
+        if studio {
+            // Studio completes its existing animation, but the last frame's
+            // hardware flip has not yet retired.
+            assert_eq!(mode(&mut d, &mut p), Mode::Prompt);
+            p.now += 1_000_000_000;
+            p.flip_on_commit = true;
+            d.tick(&mut p);
+        }
+        assert!(p.flip_pending, "closing frame was submitted");
+        assert!(d.comp.scene.covered());
+        assert_eq!(mode(&mut d, &mut p), Mode::Prompt);
+        assert_eq!(p.usb_word & USB_CLEAR, 0);
+        assert!(tap(&mut d, &mut p, 360, 800).is_empty());
+        assert_eq!(show(&mut d, &mut p, Rect::new(0, 0, W, H)).op, BUSY);
+        assert_eq!(call(&mut d, &mut p, ask).op, DENIED);
+        p.flip_pending = false;
+        d.tick(&mut p);
+        assert_eq!(mode(&mut d, &mut p), Mode::App);
+        assert!(!d.comp.scene.covered());
+        assert_eq!(tap(&mut d, &mut p, 360, 800), vec![(360, 800, true), (360, 800, false)]);
+        pass(&mut d, &mut p, 1000);
+        assert_ne!(p.usb_word & USB_CLEAR, 0, "USB returned only after retirement and hold");
+    }
+}
+
+#[test]
+fn a_pending_prompt_answer_cannot_be_reassigned_to_another_capability() {
+    let (mut d, mut p) = phone(None);
+    let pid = 84;
+    let mic = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_MIC).with_arg(pid);
+    let camera = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_CAMERA).with_arg(pid);
+    assert_eq!(call(&mut d, &mut p, mic).op, OK);
+    pass(&mut d, &mut p, 2000);
+    let [x, y, w, h] = trusted::prompt_rect(trusted::ALLOW);
+    assert!(tap(&mut d, &mut p, (x + w / 2) as i32, (y + h / 2) as i32).is_empty());
+    // No SCREEN_SYNC has collected the microphone answer. A second
+    // capability for this same PID must not replace or inherit that answer.
+    assert_eq!(call(&mut d, &mut p, camera).op, DENIED);
+    let answer = sync(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "Notes");
+    assert_eq!(answer.arg & (EV_ANSWER | EV_ALLOW), EV_ANSWER | EV_ALLOW);
+    assert_eq!(u32::from_le_bytes(answer.data[..4].try_into().unwrap()), pid);
+
+    assert_eq!(call(&mut d, &mut p, camera).op, OK);
+    pass(&mut d, &mut p, 2000);
+    let [x, y, w, h] = trusted::prompt_rect(trusted::DENY);
+    assert!(tap(&mut d, &mut p, (x + w / 2) as i32, (y + h / 2) as i32).is_empty());
+    let answer = sync(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "Notes");
+    assert_eq!(answer.arg & (EV_ANSWER | EV_ALLOW), EV_ANSWER);
+    assert_eq!(u32::from_le_bytes(answer.data[..4].try_into().unwrap()), pid);
+}
+
+#[test]
+fn focus_loss_during_retirement_does_not_leave_client_covered() {
+    let (mut d, mut p) = phone(None);
+    p.double_buffered = true;
+    p.surface.fill(0xff236153);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    let ask = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_MIC).with_arg(78);
+    assert_eq!(call(&mut d, &mut p, ask).op, OK);
+    pass(&mut d, &mut p, 2000);
+    let [x, y, w, h] = trusted::prompt_rect(trusted::ALLOW);
+    let (x, y) = ((x + w / 2) as i32, (y + h / 2) as i32);
+    assert!(finger(&mut d, &mut p, x, y, true).is_empty());
+    p.flip_on_commit = true;
+    assert!(finger(&mut d, &mut p, x, y, false).is_empty());
+    assert!(p.flip_pending && d.comp.scene.covered());
+
+    // The visible app leaves while the final normal frame is pending.
+    let lost = sync(&mut d, &mut p, 0, "");
+    assert_eq!(lost.arg & (EV_ANSWER | EV_ALLOW), EV_ANSWER | EV_ALLOW);
+    assert!(finger(&mut d, &mut p, 360, 800, true).is_empty());
+    assert!(finger(&mut d, &mut p, 360, 800, false).is_empty());
+    p.flip_pending = false;
+    sync(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "Notes");
+    assert_eq!(mode(&mut d, &mut p), Mode::App);
+    assert!(!d.comp.scene.covered());
+    assert_eq!(tap(&mut d, &mut p, 360, 800), vec![(360, 800, true), (360, 800, false)]);
 }
 
 #[test]
