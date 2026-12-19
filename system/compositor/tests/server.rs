@@ -68,6 +68,7 @@ struct Phone {
     layer_alpha: bool,
     flip_pending: bool,
     flip_on_commit: bool,
+    reclaim_late_flip: bool,
     double_buffered: bool,
     layer: Option<Rect>,
     /// The surface the layer reads, and whether the end of the panel's frame
@@ -151,6 +152,7 @@ impl Phone {
             layer_alpha: false,
             flip_pending: false,
             flip_on_commit: false,
+            reclaim_late_flip: false,
             double_buffered: false,
             layer: None,
             layer_buf: 0,
@@ -313,6 +315,9 @@ impl Hardware for Phone {
         if core::mem::take(&mut self.flip_on_commit) {
             self.flip_pending = true;
         }
+    }
+    fn scanout_poll_late(&mut self) -> bool {
+        self.reclaim_late_flip && core::mem::take(&mut self.flip_pending)
     }
     fn open_layer_alpha(&self) -> bool {
         self.layer_alpha
@@ -4909,6 +4914,11 @@ fn question_coverage_and_usb_wait_for_the_final_flip() {
             d.tick(&mut p);
         }
         assert!(p.flip_pending, "closing frame was submitted");
+        p.reclaim_late_flip = true;
+        p.now += 2_000_000_000;
+        d.tick(&mut p);
+        call(&mut d, &mut p, Message::new(EXECUTE, SCREEN_BACK, 0));
+        assert!(p.flip_pending, "the late-flip heuristic cannot retire a trusted question");
         assert!(d.comp.scene.covered());
         assert_eq!(mode(&mut d, &mut p), Mode::Prompt);
         assert_eq!(p.usb_word & USB_CLEAR, 0);
@@ -4972,10 +4982,69 @@ fn focus_loss_during_retirement_does_not_leave_client_covered() {
     assert_eq!(lost.arg & (EV_ANSWER | EV_ALLOW), EV_ANSWER | EV_ALLOW);
     assert!(finger(&mut d, &mut p, 360, 800, true).is_empty());
     assert!(finger(&mut d, &mut p, 360, 800, false).is_empty());
-    p.flip_pending = false;
     sync(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "Notes");
+    // Focus can bounce back before the final flip retires. The original
+    // sheet still owns the glass and must still own its input.
+    assert!(p.flip_pending && d.comp.scene.covered());
+    assert_eq!(mode(&mut d, &mut p), Mode::Prompt);
+    assert!(tap(&mut d, &mut p, 360, 800).is_empty());
+    p.flip_pending = false;
+    d.tick(&mut p);
     assert_eq!(mode(&mut d, &mut p), Mode::App);
     assert!(!d.comp.scene.covered());
+    assert_eq!(tap(&mut d, &mut p, 360, 800), vec![(360, 800, true), (360, 800, false)]);
+}
+
+#[test]
+fn focus_return_under_an_abandoned_question_waits_for_restoration() {
+    let (mut d, mut p) = phone(None);
+    p.double_buffered = true;
+    p.surface.fill(0xff236153);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    let ask = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_MIC).with_arg(78);
+    assert_eq!(call(&mut d, &mut p, ask).op, OK);
+    pass(&mut d, &mut p, 2000);
+    p.flip_pending = true;
+    let lost = sync(&mut d, &mut p, 0, "");
+    assert_ne!(lost.arg & EV_PROMPT_GONE, 0);
+    sync(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "Notes");
+    assert_eq!(mode(&mut d, &mut p), Mode::Prompt);
+    assert!(tap(&mut d, &mut p, 360, 800).is_empty());
+    p.flip_pending = false;
+    p.flip_on_commit = true;
+    d.tick(&mut p);
+    assert!(p.flip_pending);
+    assert_ne!(p.pixel(360, 2), ui::ACCENT);
+    assert_eq!(mode(&mut d, &mut p), Mode::Prompt);
+    assert!(tap(&mut d, &mut p, 360, 800).is_empty());
+    p.flip_pending = false;
+    d.tick(&mut p);
+    assert_eq!(mode(&mut d, &mut p), Mode::App);
+    assert_eq!(tap(&mut d, &mut p, 360, 800), vec![(360, 800, true), (360, 800, false)]);
+}
+
+#[test]
+fn a_classic_partial_present_retires_the_whole_abandoned_question() {
+    let (mut d, mut p) = phone(None);
+    p.double_buffered = true;
+    p.surface.fill(0xff236153);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    let ask = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_MIC).with_arg(78);
+    assert_eq!(call(&mut d, &mut p, ask).op, OK);
+    pass(&mut d, &mut p, 2000);
+    assert_eq!(p.pixel(360, 2), ui::ACCENT);
+    p.flip_on_commit = true;
+    let r = d.call(&mut p, RUNTIME_BADGE, Message::new(EXECUTE, PRESENT, 1).with_arg(1));
+    assert_eq!(r.op, OK);
+    assert!(p.flip_pending);
+    let edge = (W * trusted::TRUST_STRIP_H) as usize;
+    assert!(p.panel()[edge..].iter().all(|&px| px == 0xff00_ff00), "a partial classic present replaced the whole old question");
+    sync(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "Notes");
+    assert_eq!(mode(&mut d, &mut p), Mode::Prompt);
+    assert!(tap(&mut d, &mut p, 360, 800).is_empty());
+    p.flip_pending = false;
+    d.tick(&mut p);
+    assert_eq!(mode(&mut d, &mut p), Mode::App);
     assert_eq!(tap(&mut d, &mut p, 360, 800), vec![(360, 800, true), (360, 800, false)]);
 }
 
@@ -4985,12 +5054,16 @@ fn an_unpainted_prompt_does_not_arm_during_a_stalled_scanout() {
         let (mut d, mut p) = phone_with(None, layer);
         let mut ask = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_MIC).with_arg(78);
         ask.put_text(b"Notes");
+        p.reclaim_late_flip = true;
         p.flip_pending = true;
         assert_eq!(call(&mut d, &mut p, ask).op, OK);
         assert_eq!(mode(&mut d, &mut p), Mode::Prompt);
         let [x, y, w, h] = trusted::prompt_rect(trusted::ALLOW);
         let (x, y) = ((x + w / 2) as i32, (y + h / 2) as i32);
         p.now += 2_000_000_000;
+        d.tick(&mut p);
+        call(&mut d, &mut p, Message::new(EXECUTE, SCREEN_BACK, 0));
+        assert!(p.flip_pending, "a timeout is not proof that the question reached the glass");
         assert!(tap(&mut d, &mut p, x, y).is_empty());
         assert_eq!(sync(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "Notes").arg & EV_ANSWER, 0);
         // A ready buffer allows paint, not immediate approval. The quiet interval starts here.

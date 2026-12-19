@@ -1150,6 +1150,13 @@ impl Display {
         self.comp.scene.set_band(trusted::TRUST_STRIP_H);
         self.comp.scene.set_under(false);
         self.comp.scene.set_power(true);
+        // If a classic app replaces a question on the glass, its first
+        // present must replace the whole sheet, even if its damage was partial.
+        let replacing_question = self.question_closing() && self.ui.mode() == Mode::App;
+        if replacing_question && !hw.scanout_pair_ready() {
+            return Message::error(BUSY);
+        }
+        let (first, end) = if replacing_question { (0, super::display::CLASSIC_H as u32) } else { (first, end) };
         match self.comp.present_classic(hw, m.value, first, end) {
             Ok(_) => {
                 let strip = Rect::new(0, 0, W, trusted::TRUST_STRIP_H);
@@ -1159,6 +1166,10 @@ impl Display {
                 hw.clean(strip.y0, strip.y1);
                 hw.scanout_wrote(strip);
                 hw.scanout_commit();
+                if replacing_question {
+                    self.ask_out_ns = 0;
+                    self.ask_retire = AskRetire::Submitted;
+                }
                 Message::result(0)
             }
             Err(_) => Message::error(INVALID),
@@ -1189,7 +1200,7 @@ impl Display {
             SCREEN_BACK => {
                 // A surface that waited too long for the end of the panel's
                 // frame goes on the layer now (no interrupt came).
-                self.comp.frame_done(hw, true);
+                self.poll_frame(hw);
                 Message::result(0)
             }
             SCREEN_TOUCH => self.touches(hw, &m, now),
@@ -1358,7 +1369,7 @@ impl Display {
     /// The state word every answer to the Open Runtime carries.
     pub fn state(&mut self, hw: &mut impl Board) -> u32 {
         let p = &self.ui.pass;
-        let mode = if self.question_closing() { Mode::Prompt } else { self.ui.mode() };
+        let mode = if self.focused && self.question_closing() { Mode::Prompt } else { self.ui.mode() };
         mode as u32
             | (p.locked as u32) * ST_LOCKED
             | (p.opened as u32) * ST_OPENED
@@ -1415,9 +1426,22 @@ impl Display {
         }
         self.work(hw, now);
         self.check_fp(hw, now);
-        self.comp.frame_done(hw, true);
+        self.poll_frame(hw);
         self.settle(hw, now);
         self.commit(hw);
+    }
+
+    fn poll_frame(&mut self, hw: &mut impl Board) {
+        if self.ui.mode() == Mode::Prompt || self.question_closing() {
+            // The ordinary frame timeout assumes that a missed interrupt
+            // meant the flip happened. For a question, only a confirmed
+            // hardware latch may arm its controls or release its coverage.
+            if hw.scanout_poll_hw() {
+                self.comp.frame_done(hw, false);
+            }
+        } else {
+            self.comp.frame_done(hw, true);
+        }
     }
 
     // A Home/Agent swap changes what the opaque part of the liquid hides.
@@ -1452,7 +1476,7 @@ impl Display {
     }
 
     fn finish_ask_retire(&mut self, hw: &mut impl Board) {
-        if self.ask_retire != AskRetire::Submitted || !hw.scanout_ready()
+        if self.ask_retire != AskRetire::Submitted || !hw.scanout_pair_ready()
             || !self.focused || self.off || self.ui.mode() != Mode::App
         {
             return;
@@ -1484,7 +1508,7 @@ impl Display {
     /// quiet interval. A delayed display flip must never arm an unseen button.
     fn arm_painted_prompt(&mut self, hw: &mut impl Board) {
         if self.prompt_painted && !self.prompt_armed && self.ui.mode() == Mode::Prompt
-            && self.focused && !self.off && hw.scanout_ready()
+            && self.focused && !self.off && hw.scanout_pair_ready()
         {
             self.prompt_armed = true;
             self.ui.arm(hw.now_ns(), self.down);
@@ -1738,6 +1762,9 @@ impl Display {
         // A built-in app's gesture in progress is cancelled (it is not in front).
         let _ = self.comp.scene.set_front(OPEN, 1, 1);
         self.comp.scene.set_band(BAND_H);
+        if self.question_closing() {
+            self.comp.scene.set_cover(true);
+        }
         // Everything of ours again: the client's rows from the surface, the
         // band and the overlay (drawn in `settle`).
         self.comp.scene.damage.add(Rect::new(0, 0, W, H));
@@ -2431,8 +2458,14 @@ impl Display {
         }
         if !self.focused || self.off {
             if self.question_closing() {
-                self.ask_out_ns = 0;
-                self.ask_retire = AskRetire::Idle;
+                // A temporary focus loss can race with the final hardware
+                // flip. Keep the closing gate for the next foreground app.
+                // A powered-off panel, which is blanked by Runtime, has no
+                // visible question to retire.
+                if self.off {
+                    self.ask_out_ns = 0;
+                    self.ask_retire = AskRetire::Idle;
+                }
                 self.comp.scene.set_cover(self.ui.mode() != Mode::App || self.droplet_cover);
             }
             self.ask_last = None;
@@ -2477,8 +2510,8 @@ impl Display {
             // Even an unanimated question needs the replacement frame to
             // retire before granting the client another gesture.
             self.ask_retire = AskRetire::Idle;
-            self.ask_out_ns = if self.focused && !self.off && from == Mode::Prompt && mode == Mode::App { now.max(1) } else { 0 };
-            if self.question_closing() {
+            self.ask_out_ns = if !self.off && from == Mode::Prompt && mode == Mode::App { now.max(1) } else { 0 };
+            if self.focused && self.question_closing() {
                 self.comp.scene.set_cover(true);
             }
             self.band_press = None;
@@ -2693,7 +2726,7 @@ impl Display {
                 self.drop_force = true;
             }
             // covered, the app's contact under it reaches no one: it is owed a lift
-            let cancelled = self.comp.scene.set_cover(cover || mode != Mode::App || self.question_closing());
+            let cancelled = self.comp.scene.set_cover(cover || mode != Mode::App || (self.focused && self.question_closing()));
             if cancelled == Some(OPEN) || (cover && self.band_handed) {
                 self.lift_owed = Some(self.last_xy);
             }
@@ -3567,6 +3600,12 @@ impl Display {
             self.comp.compose_open_with(hw, B::scan_line);
         }
         if !hw.scanout_ready() {
+            return;
+        }
+        // On Fogona, a free DMA0 buffer alone cannot submit a trusted
+        // single-plane frame while VIG0 is still flipping. Only mark a sheet
+        // painted when its subsequent commit can actually reach the panel.
+        if (mode == Mode::Prompt || self.question_closing()) && !hw.scanout_pair_ready() {
             return;
         }
         self.comp.flush_uncover_copy(hw);

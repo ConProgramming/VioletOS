@@ -2595,6 +2595,23 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
     prompt2.arg = 88;
     prompt2.put_text(b"Mic");
     assert_eq!(d.call(&mut b, open, prompt2).op, protocol::OK);
+    // A DMA0 back buffer is free, but the single-pipe trusted frame cannot
+    // be shown until the VIG0 flip has retired. Even a long wait and a tap
+    // at its future Allow position must not approve the unseen question.
+    let [ax, ay, aw, ah] = trusted::prompt_rect(trusted::ALLOW);
+    let (ax, ay) = ((ax + aw / 2) as i32, (ay + ah / 2) as i32);
+    b.now += 2_000_000_000;
+    b.clock += 2000;
+    b.next_tap = Some((ax, ay, true));
+    d.tick(&mut b);
+    b.now += 50_000_000;
+    b.clock += 50;
+    b.next_tap = Some((ax, ay, false));
+    d.tick(&mut b);
+    b.next_tap = None;
+    let waiting = d.call(&mut b, open, sync2);
+    assert_eq!(waiting.arg & protocol::EV_ANSWER, 0, "unsubmitted question never arms");
+    assert!(b.zc_pending.is_some() && b.fb_pending.is_none());
     // VSync 1 retires `VIG0` (`zc_pending`), then `d.tick` immediately commits the buffered Prompt frame.
     assert!(b.vsync(&mut d));
     assert!(!b.zc_hw_active);
