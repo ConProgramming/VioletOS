@@ -515,6 +515,8 @@ struct ModelPill: View {
     let pick: (String) -> Void
     var add: () -> Void = {}
     @State private var open = false
+    @State private var mistral = false
+    @State private var pendingMistral = false
     /// the chosen provider's models show under it; a tap on it folds them away
     @State private var folded = false
 
@@ -542,8 +544,16 @@ struct ModelPill: View {
         .disabled(models.isEmpty)
         .help(([provider?.name, choices?.keyLabel].compactMap { $0 } + ["answers"]).joined(separator: " "))
         .popover(isPresented: $open, arrowEdge: .top) {
-            ModelMenu(models: models, choices: choices, inChat: inChat, pick: pick, add: add, folded: $folded) { open = false }
+            ModelMenu(models: models, choices: choices, inChat: inChat, pick: pick, add: add, folded: $folded,
+                      openMistral: { pendingMistral = true }) { open = false }
         }
+        .onChange(of: open) { _, isOpen in
+            if !isOpen, pendingMistral {
+                pendingMistral = false
+                mistral = true
+            }
+        }
+        .sheet(isPresented: $mistral) { MistralChatView() }
     }
 }
 
@@ -555,6 +565,7 @@ struct ModelMenu: View {
     let pick: (String) -> Void
     var add: () -> Void = {}
     @Binding var folded: Bool
+    var openMistral: (() -> Void)? = nil
     var close: () -> Void = {}
     /// the provider tapped while a chat is open: it waits for Switch, said under its row
     @State private var confirming: String?
@@ -616,6 +627,16 @@ struct ModelMenu: View {
                         .padding(.leading, 14)
                         .transition(.opacity.combined(with: .move(edge: .top)))
                     }
+                }
+                if let openMistral {
+                    Button {
+                        close()
+                        openMistral()
+                    } label: {
+                        MenuLine(name: MistralAPI.name, line: "Open a separate typed chat.", on: false, trail: "cloud")
+                    }
+                    .buttonStyle(MenuRow())
+                    .accessibilityIdentifier("composer.mistral")
                 }
                 Rectangle().fill(Violet.line).frame(height: 1).padding(.vertical, 6).padding(.horizontal, 8)
                 Button {
