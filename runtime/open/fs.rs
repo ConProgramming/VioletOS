@@ -359,9 +359,20 @@ impl Fs {
         if dir {
             self.dirs.remove(path);
         }
-        self.hidden.insert(String::from(path));
+        self.remember_removed(path);
         Ok(())
     }
+
+    fn remember_removed(&mut self, path: &str) {
+        // Process-scoped UI snapshots never ship in the image. Avoid one permanent tombstone
+        // for each process and staging file over the lifetime of the runtime.
+        if path.starts_with("/tmp/.ui-tree-") && !self.image.contains_key(path) {
+            self.hidden.remove(path);
+        } else {
+            self.hidden.insert(String::from(path));
+        }
+    }
+
     /// Where an open file named `path` is after `from` was renamed to `to`:
     /// the new name for `from` itself or anything under it (a directory),
     /// None for anything else.
@@ -401,7 +412,7 @@ impl Fs {
                 None => return Err(super::syscall::ENOENT),
             },
         };
-        self.hidden.insert(String::from(from));
+        self.remember_removed(from);
         self.hidden.remove(to);
         self.layer.insert(String::from(to), Layer { data, mode, mtime, remote_size });
         note(&mut self.changed, from);
@@ -565,4 +576,23 @@ fn slash_join(a: &str, b: &str) -> String {
     s.push('/');
     s.push_str(b);
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semantic_snapshot_temporary_names_do_not_accumulate_tombstones() {
+        let mut fs = Fs::new(&[]);
+        for pid in 1..100 {
+            let path = alloc::format!("/tmp/.ui-tree-notes-{pid}.json");
+            let staging = alloc::format!("{path}.next");
+            fs.writable(&staging, true, true, 0).unwrap().extend_from_slice(b"{}");
+            fs.rename(&staging, &path).unwrap();
+            fs.unlink(&path, false).unwrap();
+            assert!(fs.contents(&path).is_none());
+        }
+        assert!(fs.hidden.is_empty());
+    }
 }

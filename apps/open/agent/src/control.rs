@@ -7,11 +7,14 @@
 //! {"status":"gesture_dispatched"}. The Open Runtime does the seeing and
 //! touching (`screenshot` and `gesture` in /dev/violet/sys, agent only).
 use serde_json::{json, Value};
+use std::fs::OpenOptions;
+use std::io::{Read, Write};
 use std::time::Duration;
 
 /// Maximum raw PNG bytes before base64 so the JSON record stays safely under
 /// the Chariot relay's 1 MiB message limit (680 KiB * 4/3 ≈ 907 KiB).
 const MAX_PNG_BYTES: usize = 680 * 1024;
+const MAX_UI_TREE_BYTES: usize = 32 * 1024;
 /// How long to wait for the user to answer Display's trusted consent prompt.
 const CONSENT_WAIT_POLLS: usize = 60;
 const CONSENT_POLL_MS: u64 = 200;
@@ -71,16 +74,7 @@ pub fn run(action: &str, args: &Value, shot: &mut u64, pairing: Option<&str>, co
             }
         }
         // Semantic UI Tree (`violet.ui_tree.v1`) parity across Physical Device & Emulator.
-        "ui_tree" => {
-            let r = violet::sys("ui-tree");
-            let trimmed = r.trim();
-            if trimmed.starts_with('{') {
-                serde_json::from_str(trimmed)
-                    .unwrap_or_else(|_| json!({"status": "unavailable", "errorCode": "invalid_ui_tree"}))
-            } else {
-                json!({"status": "unavailable", "errorCode": trimmed})
-            }
-        }
+        "ui_tree" => read_ui_tree(),
         // Inspect the active "From your Mac" staged offer (if any).
         "offer_status" => {
             if let Ok(raw) = std::fs::read_to_string("/tmp/.agent-offer.json") {
@@ -109,6 +103,32 @@ fn screenshot_error(raw: &str) -> Value {
         "busy" => json!({"status": "unavailable", "errorCode": "overlay_active", "reason": "A system overlay is covering the display. Finish or dismiss it before sharing."}),
         "the open apps are not on screen" => json!({"status": "unavailable", "errorCode": "app_not_visible", "reason": "The app is not on screen. Bring it to the front before sharing."}),
         _ => json!({"status": "unavailable", "errorCode": code, "reason": code}),
+    }
+}
+
+/// The ordinary sys helper reads a single 4 KiB response. A semantic tree
+/// can be larger; drain this command's response to EOF, with a strict limit.
+fn read_ui_tree() -> Value {
+    let Ok(mut file) = OpenOptions::new().read(true).write(true).open("/dev/violet/sys") else {
+        return json!({"status": "unavailable", "errorCode": "ui_tree_open_failed"});
+    };
+    if file.write_all(b"ui-tree\n").is_err() {
+        return json!({"status": "unavailable", "errorCode": "ui_tree_write_failed"});
+    }
+    read_ui_tree_response(file)
+}
+
+fn read_ui_tree_response(reader: impl Read) -> Value {
+    let mut bytes = Vec::new();
+    if reader.take((MAX_UI_TREE_BYTES + 1) as u64).read_to_end(&mut bytes).is_err() {
+        return json!({"status": "unavailable", "errorCode": "ui_tree_read_failed"});
+    }
+    if bytes.len() > MAX_UI_TREE_BYTES {
+        return json!({"status": "unavailable", "errorCode": "ui_tree_too_large"});
+    }
+    match serde_json::from_slice::<Value>(&bytes) {
+        Ok(value) if value.is_object() => value,
+        _ => json!({"status": "unavailable", "errorCode": "invalid_ui_tree"}),
     }
 }
 
@@ -307,6 +327,24 @@ pub fn base64(data: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ui_tree_reads_multiple_chunks_and_rejects_overflow() {
+        use std::io::{Cursor, Read};
+        struct Chunked(Cursor<Vec<u8>>);
+        impl Read for Chunked {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = buf.len().min(1024);
+                self.0.read(&mut buf[..n])
+            }
+        }
+        let raw = serde_json::json!({"tree_owner": "example", "tree_json": "x".repeat(17_000)});
+        let input = serde_json::to_vec(&raw).unwrap();
+        assert_eq!(super::read_ui_tree_response(Chunked(Cursor::new(input))), raw);
+        let huge = vec![b' '; super::MAX_UI_TREE_BYTES + 1];
+        assert_eq!(super::read_ui_tree_response(Chunked(Cursor::new(huge)))["errorCode"], "ui_tree_too_large");
+        assert_eq!(super::read_ui_tree_response(b"{incomplete".as_slice())["errorCode"], "invalid_ui_tree");
+    }
+
     #[test]
     fn base64_matches_the_standard() {
         assert_eq!(super::base64(b"Rose"), "Um9zZQ==");

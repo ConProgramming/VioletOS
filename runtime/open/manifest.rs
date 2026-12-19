@@ -145,10 +145,23 @@ impl Runtime {
     /// errno to answer with.
     pub fn path_allowed(&self, i: usize, path: &str, write: bool) -> Result<(), i32> {
         let Some(app) = self.apps[i].as_ref() else { return Err(policy::EACCES) };
+        if path.starts_with("/tmp/.ui-tree-") {
+            let session = policy::wire::ui_tree_session_path(&app.owner, app.pid);
+            let own_session = path == session || path.strip_suffix(".next") == Some(session.as_str());
+            let legacy_home = app.owner == "home" && matches!(path, "/tmp/.ui-tree-home.json" | "/tmp/.ui-tree-home.json.next");
+            if !own_session && !legacy_home {
+                return Err(policy::ENOENT);
+            }
+        }
         // Only /data's shared files, /tmp's reserved names and the staging file depend on the manifest.
         let needs = path.starts_with("/data/") || path.starts_with("/tmp/.") || path == policy::STAGED;
         let profile = if needs { self.profile(i) } else { Profile::minimal(Origin::Other) };
         policy::path_rule(&app.owner, &profile, path, write)
+    }
+
+    /// Semantic files are names for one live process, including after a descriptor is inherited.
+    pub fn ui_tree_fd_allowed(&self, i: usize, path: &str) -> bool {
+        !path.starts_with("/tmp/.ui-tree-") || self.path_allowed(i, path, false).is_ok()
     }
 
     /// open(): the path by the namespace, a device node by its capability.

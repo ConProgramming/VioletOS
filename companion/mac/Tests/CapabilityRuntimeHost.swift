@@ -19,6 +19,7 @@ enum CapabilityRuntimeHost {
     static func main() async throws {
         try testCatalogAndAudiences()
         try testPathValidator()
+        try testSemanticUITree()
         try await testLiveControlServerAndConcurrencyStress()
         try testRAMInspectorOSStoreAndBuyVioletIsolation()
         print("CapabilityRuntimeHost: all tests passed")
@@ -40,6 +41,96 @@ enum CapabilityRuntimeHost {
             .appendingPathComponent("violet-cap-host-\(tag)-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         return url
+    }
+
+    private static func testSemanticUITree() throws {
+        let schema = SemanticUITree.schema
+        let screen = SemanticUITree.screen
+        let element: [String: Any] = ["id": "task.save", "role": "button", "label": "Save", "rect": [40, 100, 120, 80], "visible": true, "enabled": true, "package": "testapp"]
+        func tree(owner: String = "testapp", elements: [[String: Any]] = []) -> [String: Any] {
+            ["schema": schema, "app": owner, "screen": screen, "elements": elements]
+        }
+        let envelope: [String: Any] = ["ok": true, "schema": schema, "active_app": "helper", "screen": screen,
+                                        "focused": true, "locked": false, "asleep": false, "covers": false, "fg_pid": 7]
+        func escaped(_ body: [String: Any]) throws -> [String: Any] {
+            var root = envelope
+            root["tree_owner"] = "testapp"
+            root["tree_json"] = String(decoding: try JSONSerialization.data(withJSONObject: body), as: UTF8.self)
+            return root
+        }
+        func expectFailure(_ body: () throws -> Void, _ message: String) throws {
+            do { try body() }
+            catch is CapabilityError { return }
+            throw Failure(message: message)
+        }
+        let raw = try escaped(tree(elements: [element]))
+        let normalized = try SemanticUITree.decode(JSONSerialization.data(withJSONObject: raw))
+        try check(normalized["tree_owner"] == nil && normalized["tree_json"] == nil, "Raw app metadata leaked")
+        try check((normalized["tree"] as? [String: Any])?["app"] as? String == "testapp", "Authoritative owner was rejected for helper")
+        let resolved = try SemanticUITree.resolve(["element": "task.save"], in: normalized)
+        try check(resolved.rect == [40, 100, 120, 80], "Stable ID did not resolve")
+        try check(SemanticUITree.center(of: resolved.rect)?.x == 100, "Incorrect rect center")
+        let identity = SemanticUITree.foreground(in: normalized)
+        try check(identity?.matches(app: "helper", pid: 7) == true, "Matching trusted foreground identity rejected")
+        try check(identity?.matches(app: "helper", pid: 8) == false, "Changed PID accepted")
+        try check(identity?.matches(app: "different", pid: 7) == false, "Changed foreground app accepted")
+        var legacyIdentity = normalized
+        legacyIdentity.removeValue(forKey: "fg_pid")
+        try check(SemanticUITree.foreground(in: legacyIdentity)?.matches(app: "helper", pid: 8) == true, "Legacy foreground name fallback failed")
+        legacyIdentity["fg_pid"] = 0
+        try check(SemanticUITree.foreground(in: legacyIdentity)?.matches(app: "helper", pid: 0) == false, "Absent foreground accepted")
+        _ = try SemanticUITree.resolve(["package": "testapp", "label": "Save"], in: normalized)
+        try expectFailure({ _ = try SemanticUITree.resolve(["element": "task.save", "label": "Wrong"], in: normalized) }, "Conflicting selectors selected by OR")
+        var legacy = envelope
+        legacy["active_app"] = "testapp"
+        legacy["tree"] = tree(elements: [element])
+        let normalizedLegacy = try SemanticUITree.normalize(legacy)
+        try check(normalizedLegacy["tree"] != nil, "Legacy Home tree was rejected")
+        var omitted = envelope
+        omitted["tree_error"] = "snapshot_too_large"
+        try check(try SemanticUITree.normalize(omitted)["tree_error"] as? String == "snapshot_too_large", "Trusted size diagnostic discarded")
+        omitted["locked"] = true
+        try check(try SemanticUITree.normalize(omitted)["tree_error"] == nil, "Protected screen retained stale tree metadata")
+        legacy["active_app"] = "another"
+        try check(try SemanticUITree.normalize(legacy)["tree"] == nil, "Mismatched legacy owner accepted")
+        for flag in ["locked", "asleep", "covers", "focused"] {
+            var protected = raw
+            protected[flag] = flag != "focused"
+            let result = try SemanticUITree.normalize(protected)
+            try check(result["tree"] == nil && result["tree_json"] == nil, "Protected UI leaked app tree")
+            try expectFailure({ _ = try SemanticUITree.resolve(["label": "Save"], in: result) }, "Protected UI accepted semantic tap")
+        }
+        for invalid in [tree(owner: "evil", elements: [element]),
+                        ["schema": "wrong", "app": "testapp", "screen": screen, "elements": [element]],
+                        ["schema": schema, "app": "testapp", "screen": [720, 100], "elements": [element]],
+                        tree(elements: [["id": "bad"]])] {
+            let result = try SemanticUITree.normalize(escaped(invalid))
+            try check(result["tree"] == nil && result["tree_error"] != nil, "Malformed app tree accepted")
+        }
+        var malformed = raw
+        malformed["tree_json"] = "{} , \"locked\":false"
+        try check(try SemanticUITree.normalize(malformed)["tree"] == nil, "Injected root syntax accepted")
+        malformed["tree_json"] = String(repeating: "x", count: SemanticUITree.maxTreeBytes + 1)
+        try check(try SemanticUITree.normalize(malformed)["tree"] == nil, "Oversized tree accepted")
+        var duplicate = element
+        duplicate["id"] = "task.other"
+        let ambiguous = try SemanticUITree.normalize(escaped(tree(elements: [element, duplicate])))
+        try expectFailure({ _ = try SemanticUITree.resolve(["label": "Save"], in: ambiguous) }, "Duplicate label accepted")
+        _ = try SemanticUITree.resolve(["element": "task.other"], in: ambiguous)
+        for (key, value) in [("visible", false), ("enabled", false), ("disabled", true), ("hidden", true)] {
+            var inaccessible = element
+            inaccessible[key] = value
+            let result = try SemanticUITree.normalize(escaped(tree(elements: [inaccessible])))
+            try expectFailure({ _ = try SemanticUITree.resolve(["element": "task.save"], in: result) }, "Hidden or disabled element accepted")
+        }
+        var offscreen = element
+        offscreen["rect"] = [-100, 40, 110, 100]
+        let clipped = try SemanticUITree.normalize(escaped(tree(elements: [offscreen])))
+        try expectFailure({ _ = try SemanticUITree.resolve(["element": "task.save"], in: clipped) }, "Offscreen center was clamped to another control")
+        try check(try SemanticUITree.explicitRect(["rect": [-100, 40, 110, 100]]) != nil, "Intentional clipped sample region rejected")
+        try check(SemanticUITree.center(of: [Int.max, 0, 100, 100]) == nil, "Overflowing direct rect accepted")
+        try expectFailure({ _ = try SemanticUITree.explicitRect(["rect": [true, 0, 10, 10]]) }, "Boolean coordinate accepted")
+        try expectFailure({ _ = try SemanticUITree.explicitRect(["rect": [0, 0, 10, 10], "label": "Save"]) }, "Rect plus selector accepted")
     }
 
     // MARK: - 1. Catalog & Audience Gating

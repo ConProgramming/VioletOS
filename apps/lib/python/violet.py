@@ -22,7 +22,8 @@ Text comes from the same Go fonts as the Rust apps, baked at sizes 24, 32, 40,
 a panel or button of another color.
 
 On a Mac (no /dev/violet), or with VIOLET_FAKE=1, the screen is an in-memory
-buffer and events() plays VIOLET_FAKE_EVENTS ("x,y;x,y;..." taps) then ends
+buffer and events() plays VIOLET_FAKE_EVENTS ("x,y;x,y;..." taps, or explicit
+"down,x,y;move,x,y;up,x,y" gestures and "blur"/"focus") then ends
 the app, so `./build NAME` can run it once before installing.
 """
 import json
@@ -30,6 +31,7 @@ import mmap
 import os
 import struct
 import sys
+import threading
 import time
 
 W, H = 720, 1600
@@ -338,16 +340,28 @@ def _decode(raw):
 
 
 _swallow = False
+_home_armed = False
 
 
 def _home_tap(e):
-    """A press on the header's Home button (and the lift that ends it)."""
-    global _swallow
+    """Capture a header gesture, navigating only on release inside Home."""
+    global _swallow, _home_armed
+    if e.kind in ("blur", "cancel", "focus"):
+        _swallow = False
+        _home_armed = False
     if _swallow and e.kind in ("move", "up"):
-        _swallow = e.kind != "up"
+        _home_armed = _home_armed and e.inside(*HOME_BOX)
+        if e.up:
+            _swallow = False
+            if _home_armed:
+                home()
+            _home_armed = False
         return True
-    _swallow = _screen is not None and _screen._header and e.down and e.inside(*HOME_BOX)
-    return _swallow
+    if e.down:
+        _swallow = _screen is not None and _screen._header and e.inside(*HOME_BOX)
+        _home_armed = _swallow
+        return _swallow
+    return False
 
 
 def events(timeout=None):
@@ -377,8 +391,6 @@ def events(timeout=None):
             if e.kind == "quit":
                 return
             if _home_tap(e):
-                if e.down:
-                    home()
                 continue
             yield e
     fd = os.open("/dev/violet/events", os.O_RDONLY)
@@ -396,8 +408,6 @@ def events(timeout=None):
         if e.kind == "quit":
             return
         if _home_tap(e):
-            if e.down:
-                home()
             continue
         yield e
 
@@ -405,10 +415,20 @@ def events(timeout=None):
 def _fake_events(timeout):
     yield Event("focus", value=1)
     spec = os.environ.get("VIOLET_FAKE_EVENTS", "")
-    for pair in filter(None, spec.split(";")):
-        x, y = (int(v) for v in pair.split(","))
-        for kind in ("down", "up"):
-            e = Event(kind, x, y)
+    for token in filter(None, spec.split(";")):
+        parts = token.strip().split(",")
+        if len(parts) == 2:
+            x, y = map(int, parts)
+            gesture = [Event("down", x, y), Event("up", x, y)]
+        elif len(parts) == 3 and parts[0] in ("down", "move", "up"):
+            gesture = [Event(parts[0], int(parts[1]), int(parts[2]))]
+        elif len(parts) == 1 and parts[0] in ("focus", "blur", "cancel", "lowmemory", "quit"):
+            if parts[0] == "quit":
+                break
+            gesture = [Event(parts[0])]
+        else:
+            raise ValueError("invalid VIOLET_FAKE_EVENTS token %r" % token)
+        for e in gesture:
             if not _home_tap(e):
                 yield e
         if timeout is not None:
@@ -603,43 +623,186 @@ def _app():
     return parts[2] if len(parts) > 2 and parts[1] == "apps" else ""
 
 
+def _key_hash(key):
+    h = 0xcbf29ce484222325
+    for b in key.encode("utf-8", "surrogatepass"):
+        h = ((h ^ b) * 0x100000001b3) & 0xffffffffffffffff
+    return "%016x" % h
+
+
+def _safe_filename(name):
+    return bool(name) and name not in (".", "..") and not any(c in name for c in "/\\\0")
+
+
+def _keepable_filename(name):
+    if not _safe_filename(name):
+        return False
+    try:
+        return len(name.encode("utf-8")) <= 255
+    except UnicodeEncodeError:
+        return False
+
+
+def _app_key(name, app):
+    return name[len(app) + 1:] if name.startswith(app + ".") else name
+
+
 def _file(name):
     """The file in /data for save(name): an app may keep files only under its
     own name (/data/APP or /data/APP.something), so other names get the
-    app's name in front. Names in /data are kept up to 16 characters, so a
-    longer one becomes APP. and a hash of the key (never a cut-off name,
-    which two keys could share or another app could own)."""
+    app's name in front. VioletFS retains names up to 255 UTF-8 bytes.
+    Unsafe or longer keys use APP.~ followed by a full 64-bit hash. A key
+    beginning with '~' is hashed too, reserving that namespace."""
+    if not isinstance(name, str) or not name:
+        raise ValueError("violet: storage key must be a nonempty string")
     app = _app()
     if FAKE or not app:
-        return name[:16]
-    if name == app and len(app) <= 16:
+        if len(name) <= 16 and _keepable_filename(name):
+            return name
+        return "~" + _key_hash(name)
+    if not _keepable_filename(app):
+        raise ValueError("violet: invalid storage app name")
+    if name == app:
         return app
-    key = name[len(app) + 1:] if name.startswith(app + ".") else name
+    key = _app_key(name, app)
+    full = app + "." + key
+    if not key.startswith("~") and _keepable_filename(full):
+        return full
+    hashed = app + ".~" + _key_hash(key)
+    if not _keepable_filename(hashed):
+        raise ValueError("violet: invalid storage app name")
+    return hashed
+
+
+def _legacy_file(name):
+    """Existing SDK filename, if it was a safe and valid path component."""
+    app = _app()
+    if FAKE or not app:
+        legacy = name[:16]
+        return legacy if _keepable_filename(legacy) else None
+    if name == app and len(app) <= 16:
+        return app if _keepable_filename(app) else None
+    key = _app_key(name, app)
     full = app + "." + key
     if len(full) <= 16:
-        return full
+        return full if _keepable_filename(full) else None
     room = 16 - len(app) - 1
     if room < 3:
-        raise ValueError("violet: app name %r is too long to keep files (at most 12 characters)" % app)
-    h = 0xcbf29ce484222325
-    for b in key.encode():
-        h = ((h ^ b) * 0x100000001b3) & 0xffffffffffffffff
-    return app + "." + ("%016x" % h)[:room]
+        return None
+    try:
+        key.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    legacy = app + "." + _key_hash(key)[:room]
+    return legacy if _keepable_filename(legacy) else None
 
 
 def save(name, value):
-    """Keep a small JSON value across restarts (/data/APP.NAME, up to 4 KiB)."""
+    """Keep a JSON value across restarts (/data/APP.NAME)."""
     with open(os.path.join(_data_dir(), _file(name)), "w") as f:
         json.dump(value, f, separators=(",", ":"))
 
 
 def load(name, default=None):
-    """What save(name, ...) kept, or default."""
+    """What save(name, ...) kept, or default. Older SDK filenames are tried
+    if the new filename has never been saved."""
     try:
-        with open(os.path.join(_data_dir(), _file(name))) as f:
-            return json.load(f)
+        directory = _data_dir()
+        filename = _file(name)
+        try:
+            with open(os.path.join(directory, filename)) as f:
+                return json.load(f)
+        except FileNotFoundError:
+            legacy = _legacy_file(name)
+            if legacy is not None and legacy != filename:
+                with open(os.path.join(directory, legacy)) as f:
+                    return json.load(f)
     except (OSError, ValueError):
-        return default
+        pass
+    return default
+
+
+# ---- Semantic UI metadata ----
+
+_MAX_UI_TREE_BYTES = 16 * 1024
+_ui_tree_lock = threading.Lock()
+
+
+def _i32(value):
+    return type(value) is int and -(1 << 31) <= value < (1 << 31)
+
+
+def publish_ui_tree(elements, app=None, *, scroll_y=0, editing=False, searching=False):
+    """Publish a semantic snapshot for Agent inspection and tap by label/id.
+
+    Each element is a dict with a unique stable id, role, label, and
+    screen-pixel rect [x, y, width, height]. Optional fields are visible,
+    enabled, running, lead, package, color (SDK RGB or '#RRGGBB'), and value (string).
+    Publish when the layout or content changes. Returns the snapshot's path.
+    The running app owns its process-scoped file; fake mode uses its data dir.
+    """
+    owner = _app()
+    local = FAKE or bool(_HOST_SESSION)
+    if local:
+        owner = app if app is not None else owner or "python"
+    elif not owner or (app is not None and app != owner):
+        raise ValueError("violet: a UI tree must belong to the running app")
+    if not isinstance(owner, str) or not owner or not all(c.isascii() and (c.isalnum() or c in "-_") for c in owner):
+        raise ValueError("violet: invalid UI tree app name")
+    if not _i32(scroll_y):
+        raise ValueError("violet: UI tree scroll_y must be a signed 32-bit integer")
+    normalized = []
+    seen = set()
+    for element in elements:
+        if not isinstance(element, dict):
+            raise ValueError("violet: UI tree elements must be dicts")
+        ident, role, label = (element.get(key) for key in ("id", "role", "label"))
+        if not all(isinstance(value, str) for value in (ident, role, label)) or not ident or not role or ident in seen:
+            raise ValueError("violet: UI elements need unique nonempty ids and roles and string labels")
+        seen.add(ident)
+        rect = element.get("rect")
+        if not isinstance(rect, (list, tuple)) or len(rect) != 4 or not all(_i32(v) for v in rect) or min(rect[2:]) < 0:
+            raise ValueError("violet: UI element rect must be four integers with nonnegative dimensions")
+        x, y, w, h = rect
+        visible = w > 0 and h > 0 and x < W and y < H and x + w > 0 and y + h > 0
+        item = {"id": ident, "role": role, "label": label, "rect": list(rect),
+                "visible": visible and bool(element.get("visible", True)),
+                "enabled": bool(element.get("enabled", True)),
+                "running": bool(element.get("running", False)), "lead": bool(element.get("lead", False))}
+        for field in ("package", "value"):
+            value = element.get(field)
+            if value is not None:
+                if not isinstance(value, str):
+                    raise ValueError("violet: UI element %s must be a string" % field)
+                item[field] = value
+        color = element.get("color")
+        if color is not None:
+            if type(color) is int and 0 <= color <= 0xFFFFFFFF:
+                color = "#%06X" % (color & 0xFFFFFF)
+            if not isinstance(color, str) or len(color) != 7 or color[0] != "#" or not all(c in "0123456789abcdefABCDEF" for c in color[1:]):
+                raise ValueError("violet: UI element color must be SDK RGB or '#RRGGBB'")
+            item["color"] = color.upper()
+        normalized.append(item)
+    tree = {"schema": "violet.ui_tree.v1", "app": owner, "screen": [W, H],
+            "scroll_y": scroll_y, "editing": bool(editing), "searching": bool(searching), "elements": normalized}
+    body = json.dumps(tree, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(body) > _MAX_UI_TREE_BYTES:
+        raise ValueError("violet: UI tree exceeds 16 KiB")
+    directory = _data_dir() if local else "/tmp"
+    path = os.path.join(directory, ".ui-tree-%s-%d.json" % (owner, os.getpid()))
+    next_path = path + ".next"
+    with _ui_tree_lock:
+        try:
+            with open(next_path, "wb") as f:
+                f.write(body)
+            os.replace(next_path, path)
+        except OSError:
+            try:
+                os.unlink(next_path)
+            except OSError:
+                pass
+            raise
+    return path
 
 
 _audio = None
@@ -710,8 +873,8 @@ class Journal:
     def __init__(self, key, default):
         self.key = key
         self._default = default
-        self._slot_a = key[:10] + "_a"
-        self._slot_b = key[:10] + "_b"
+        self._slots = (key + "_a", key + "_b")
+        self._legacy_slots = (key[:10] + "_a", key[:10] + "_b")
         self._seq = 0
         self._next_slot = 0
         self.data = self.load()
@@ -719,18 +882,24 @@ class Journal:
     def _copy(self, val):
         return json.loads(json.dumps(val))
 
-    def load(self):
+    def _read_slots(self, slots):
         best_seq = -1
         best_val = None
         best_idx = -1
-        for idx, slot in enumerate((self._slot_a, self._slot_b)):
+        for idx, slot in enumerate(slots):
             rec = load(slot, None)
-            if isinstance(rec, dict) and isinstance(rec.get("seq"), int) and "data" in rec:
+            if isinstance(rec, dict) and type(rec.get("seq")) is int and "data" in rec:
                 if rec["seq"] > best_seq:
                     best_seq = rec["seq"]
                     best_val = rec["data"]
                     best_idx = idx
-        if best_val is not None:
+        return best_seq, best_val, best_idx
+
+    def load(self):
+        best_seq, best_val, best_idx = self._read_slots(self._slots)
+        if best_idx < 0 and self._legacy_slots != self._slots:
+            best_seq, best_val, best_idx = self._read_slots(self._legacy_slots)
+        if best_idx >= 0:
             self._seq = best_seq
             self._next_slot = 1 - best_idx
             self.data = best_val
@@ -743,10 +912,10 @@ class Journal:
     def save(self, value=None):
         if value is not None:
             self.data = value
-        self._seq += 1
-        slot = self._slot_b if self._next_slot else self._slot_a
+        seq = self._seq + 1
+        save(self._slots[self._next_slot], {"seq": seq, "data": self.data})
+        self._seq = seq
         self._next_slot = 1 - self._next_slot
-        save(slot, {"seq": self._seq, "data": self.data})
         return self.data
 
 
@@ -757,8 +926,9 @@ class _Widget:
 
 
 class Label(_Widget):
-    def __init__(self, text, size=40, color=None, bold=False, muted=False, center=True):
+    def __init__(self, text, size=40, color=None, bold=False, muted=False, center=True, *, id=None):
         self.text = str(text)
+        self.id = id
         self.size = size
         self.color = MUTED if muted else (INK if color is None else color)
         self.bold = bold
@@ -766,15 +936,18 @@ class Label(_Widget):
 
 
 class BigNumber(_Widget):
-    def __init__(self, text, color=INK):
+    def __init__(self, text, color=INK, *, id=None):
         self.text = str(text)
+        self.id = id
         self.color = color
 
 
 class Button(_Widget):
-    def __init__(self, label, on_tap=None, primary=False, bg=None, ink=None, height=130, size=40):
+    def __init__(self, label, on_tap=None, primary=False, bg=None, ink=None, height=130, size=40, *, id=None, enabled=True):
         self.label = str(label)
+        self.id = id
         self.on_tap = on_tap
+        self.enabled = bool(enabled)
         self.primary = primary
         self.bg = (ACCENT if primary else PANEL) if bg is None else bg
         self.ink = (BLACK if primary else INK) if ink is None else ink
@@ -788,10 +961,12 @@ class Spacer(_Widget):
 
 
 class Canvas(_Widget):
-    def __init__(self, height, draw_fn, on_tap=None):
+    def __init__(self, height, draw_fn, on_tap=None, *, id=None, label=""):
         self.height = int(height)
         self.draw_fn = draw_fn
         self.on_tap = on_tap
+        self.id = id
+        self.label = str(label)
 
 
 class Card(_Widget):
@@ -821,6 +996,22 @@ def _fit_size(text, max_w, preferred, bold=True):
     return 24
 
 
+def _ellipsize(text, max_w, size, bold):
+    if text_width(text, size, bold) <= max_w:
+        return text
+    suffix = "..."
+    if text_width(suffix, size, bold) > max_w:
+        return ""
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if text_width(text[:mid] + suffix, size, bold) <= max_w:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo] + suffix
+
+
 def _measure(w, avail_w):
     if isinstance(w, Label):
         sz = _fit_size(w.text, avail_w, w.size, w.bold)
@@ -848,53 +1039,71 @@ def _measure(w, avail_w):
     return 0
 
 
-def _render_widget(scr, w, x, y, width, bg, hits):
+def _leaf(elements, widget, path, role, label, x, y, width, height, **extra):
+    rect = (x, y, max(0, width), max(0, height))
+    ident = widget.id if widget.id is not None else path
+    elements.append({"id": ident, "role": role, "label": label, "rect": rect, **extra})
+    return rect, ident, role, label
+
+
+def _render_widget(scr, w, x, y, width, bg, hits, elements, path):
     if isinstance(w, Label):
         sz = _fit_size(w.text, width, w.size, w.bold)
+        h = max(44, int(sz * 1.25))
+        label = _ellipsize(w.text, width, sz, w.bold)
         if w.center:
-            scr.text_center(x, y, width, w.text, size=sz, color=w.color, bold=w.bold, bg=bg)
+            scr.text_center(x, y, width, label, size=sz, color=w.color, bold=w.bold, bg=bg)
         else:
-            scr.text(x, y, w.text, size=sz, color=w.color, bold=w.bold, bg=bg)
-        return max(44, int(sz * 1.25))
+            scr.text(x, y, label, size=sz, color=w.color, bold=w.bold, bg=bg)
+        _leaf(elements, w, path, "label", w.text, x, y, width, h, color=w.color)
+        return h
     if isinstance(w, BigNumber):
         sz = _fit_size(w.text, width, 96, True)
-        scr.text_center(x, y, width, w.text, size=sz, color=w.color, bold=True, bg=bg)
-        return max(72, int(sz * 1.2))
+        h = max(72, int(sz * 1.2))
+        label = _ellipsize(w.text, width, sz, True)
+        scr.text_center(x, y, width, label, size=sz, color=w.color, bold=True, bg=bg)
+        _leaf(elements, w, path, "value", w.text, x, y, width, h, color=w.color, value=w.text)
+        return h
     if isinstance(w, Button):
         sz = _fit_size(w.label, width - 24, w.size, True)
-        scr.button(x, y, width, w.height, w.label, bg=w.bg, ink=w.ink, size=sz, bold=True)
-        if w.on_tap is not None:
-            hits.append((x, y, width, w.height, w.on_tap))
+        label = _ellipsize(w.label, width - 24, sz, True)
+        scr.button(x, y, width, w.height, label, bg=w.bg, ink=w.ink, size=sz, bold=True)
+        enabled = w.enabled and w.on_tap is not None
+        hit = _leaf(elements, w, path, "button", w.label, x, y, width, w.height, color=w.bg, enabled=enabled)
+        if enabled:
+            hits.append((hit, w.on_tap))
         return w.height
     if isinstance(w, Spacer):
         return w.height
     if isinstance(w, Canvas):
         if w.draw_fn is not None:
             w.draw_fn(scr, x, y, width, w.height)
+        role = "button" if w.on_tap is not None else "canvas"
+        hit = _leaf(elements, w, path, role, w.label, x, y, width, w.height)
         if w.on_tap is not None:
-            hits.append((x, y, width, w.height, w.on_tap))
+            hits.append((hit, w.on_tap))
         return w.height
     if isinstance(w, Card):
         h = _measure(w, width)
         scr.rect(x, y, width, h, w.bg, radius=28)
         cy = y + w.pad
         inner = width - 2 * w.pad
-        for c in w.children:
-            cy += _render_widget(scr, c, x + w.pad, cy, inner, w.bg, hits) + w.gap
+        for i, c in enumerate(w.children):
+            cy += _render_widget(scr, c, x + w.pad, cy, inner, w.bg, hits, elements, f"{path}.{i}") + w.gap
         return h
     if isinstance(w, Row):
         n = max(1, len(w.children))
         cw = (width - w.gap * (n - 1)) // n
         max_h = 0
         for i, c in enumerate(w.children):
-            ch = _render_widget(scr, c, x + i * (cw + w.gap), y, cw, bg, hits)
+            ch = _render_widget(scr, c, x + i * (cw + w.gap), y, cw, bg, hits, elements, f"{path}.{i}")
             if ch > max_h:
                 max_h = ch
         return max_h
     if isinstance(w, Column):
         cy = y
-        for c in w.children:
-            cy += _render_widget(scr, c, x, cy, width, bg, hits) + w.gap
+        for i, c in enumerate(w.children):
+            cy += _render_widget(scr, c, x, cy, width, bg, hits, elements, f"{path}.{i}") + w.gap
         return max(0, cy - y - (w.gap if w.children else 0))
     return 0
 
@@ -911,19 +1120,33 @@ class _UI:
 
     @staticmethod
     def run(title, state, view_fn, tick=None, bg=BACKGROUND):
-        """Run a declarative VioletOS Python app with automatic layout, header, and hit-testing."""
+        """Run a declarative app with automatic layout, semantic UI metadata,
+        and callbacks on release inside the widget originally pressed. Set
+        widget id= explicitly when its identity should persist across layout changes."""
         scr = Screen()
         hits = []
         data = state.data if isinstance(state, Journal) else state
+        pressed = None
+        last_tree = None
 
         def draw():
+            nonlocal pressed, last_tree
             hits.clear()
+            elements = [{"id": "navigation.home", "role": "button", "label": "Home", "rect": HOME_BOX}]
             scr.fill(bg)
             scr.header(title)
             root = view_fn(data)
             if root is not None:
-                _render_widget(scr, root, 40, 260, W - 80, bg, hits)
+                _render_widget(scr, root, 40, 260, W - 80, bg, hits, elements, "root")
             scr.show()
+            if pressed is not None and not any(hit == pressed for hit, _ in hits):
+                pressed = None
+            if elements != last_tree:
+                try:
+                    publish_ui_tree(elements)
+                except (OSError, ValueError) as error:
+                    log("violet: UI tree unavailable:", error)
+                last_tree = elements
 
         draw()
         ev_iter = events(timeout=tick) if tick is not None else events()
@@ -931,13 +1154,24 @@ class _UI:
             if e is None:
                 draw()
             elif e.focus:
+                pressed = None
                 draw()
+            elif e.kind in ("blur", "cancel", "quit"):
+                pressed = None
             elif e.down:
-                for hx, hy, hw, hh, cb in hits:
-                    if e.inside(hx, hy, hw, hh):
-                        cb()
-                        draw()
-                        break
+                pressed = next((hit for hit, _ in hits if e.inside(*hit[0])), None)
+            elif e.move:
+                if pressed is not None and not e.inside(*pressed[0]):
+                    pressed = None
+            elif e.up:
+                hit = pressed
+                pressed = None
+                if hit is not None and e.inside(*hit[0]):
+                    for current, cb in hits:
+                        if current == hit:
+                            cb()
+                            draw()
+                            break
 
 
 ui = _UI()

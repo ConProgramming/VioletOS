@@ -3093,10 +3093,7 @@ impl Runtime {
     /// Read without blocking; EAGAIN when nothing is available yet.
     pub fn read_now(&mut self, i: usize, fd: i32, buf: Va, len: u32) -> i32 {
         use super::syscall::*;
-        let f = match self.apps[i].as_ref().unwrap().fds.get(fd as usize) {
-            Some(Some(f)) => f.clone(),
-            _ => return EBADF,
-        };
+        let Some(f) = self.file(i, fd) else { return EBADF; };
         let mut f = f.borrow_mut();
         let offset = f.offset;
         // Violet Shield judged a write-only open as a write only: it cannot read.
@@ -3494,12 +3491,12 @@ impl Runtime {
                 return out;
             }
             // Semantic UI Tree (`violet.ui_tree.v1`): aggregates live foreground/lock/compositor
-            // state with `/tmp/.ui-tree-<app>.json` (or `/tmp/.home-tiles` fallback for Home).
+            // state with the foreground process's semantic snapshot.
             Some("ui-tree") => {
                 if !self.is_image_installer(i) {
                     return String::from("error only the agent may query ui-tree\n");
                 }
-                return self.sys_ui_tree();
+                return self.sys_phone_ui_tree();
             }
             // Explicit screen-share control: revoke immediately or query active share.
             Some("agent-unpair") => {
@@ -3814,14 +3811,61 @@ impl Runtime {
         }
     }
 
-    /// Aggregate live compositor/lock/foreground state with `/tmp/.ui-tree-<app>.json`
-    /// (falling back to `/tmp/.home-tiles` when Home is active and no JSON tree exists yet).
+    /// Physical Agent queries use the same app-share grant as screenshot capture.
+    /// The boot-image Home metadata was already available to the paired Agent.
+    fn sys_phone_ui_tree(&mut self) -> String {
+        let result = self.sys_ui_tree();
+        let Some(fg) = self.foreground else { return result };
+        if !result.contains(",\"tree_json\":") {
+            return result;
+        }
+        let Some((pid, owner)) = self.apps[fg].as_ref().map(|a| (a.pid, a.owner.clone())) else {
+            return String::from("error no_foreground_app\n");
+        };
+        if Some(fg) == self.home && owner == "home" {
+            return result;
+        }
+        let image = self.profile(fg).origin == super::policy::Origin::Image;
+        let privileged = image && [Cap::System, Cap::WifiAdmin, Cap::Hci, Cap::Biometrics]
+            .into_iter().any(|cap| self.holds(fg, cap));
+        if !super::sysui::screen_share_target_allowed(&owner, image, privileged) {
+            return String::from("error sensitive_ui\n");
+        }
+        match super::trusted_ui::screen_share_consume(pid, &owner) {
+            Ok(_) => result,
+            Err("wrong_app") => String::from("error wrong_app\n"),
+            Err("revoked") => String::from("error revoked\n"),
+            Err(_) => {
+                let reason = self.request_screen_share(fg, false);
+                err_line(reason)
+            }
+        }
+    }
+
+    /// Remove both atomic publication files when a process exits or replaces its image.
+    pub(super) fn clear_ui_tree(&mut self, owner: &str, pid: u32, is_home: bool) {
+        let path = super::policy::wire::ui_tree_session_path(owner, pid);
+        for name in [path.clone(), alloc::format!("{path}.next")] {
+            let _ = self.fs.unlink(&name, self.fs.is_dir(&name));
+        }
+        if is_home {
+            for name in ["/tmp/.ui-tree-home.json", "/tmp/.ui-tree-home.json.next", HOME_TILES] {
+                let _ = self.fs.unlink(name, false);
+            }
+        }
+    }
+
+    /// Aggregate trusted screen state with the current process's bounded semantic snapshot.
+    /// Home's older trusted image publisher and tile fallback remain supported.
     pub(super) fn sys_ui_tree(&self) -> String {
         use core::fmt::Write as _;
-        let fg_app = self
-            .foreground
-            .and_then(|f| self.apps[f].as_ref())
-            .map_or("home", |a| a.name.as_str());
+        let front_slot = self.foreground.or_else(|| self.home.filter(|&f| {
+            self.apps[f].as_ref().is_some_and(|a| a.owner == "home")
+        }));
+        let foreground = front_slot.and_then(|f| self.apps[f].as_ref());
+        let is_home = front_slot.is_some() && front_slot == self.home
+            && foreground.is_some_and(|app| app.owner == "home");
+        let fg_app = foreground.map_or("home", |a| a.name.as_str());
         let active_app = if fg_app.is_empty() || fg_app == "apps" { "home" } else { fg_app };
         let locked = super::trusted_ui::locked();
         let covers = super::trusted_ui::covers();
@@ -3829,24 +3873,22 @@ impl Runtime {
         let focused = self.focused;
         let frame_seq = self.frames.flips;
 
-        let mut tree_path = String::with_capacity(24 + active_app.len());
-        tree_path.push_str("/tmp/.ui-tree-");
-        tree_path.push_str(active_app);
-        tree_path.push_str(".json");
-
-        let app_tree: Option<String> = self.fs.with(&tree_path, |bytes| {
-            if bytes.len() <= 24 * 1024 {
-                core::str::from_utf8(bytes)
-                    .ok()
-                    .map(|s| s.trim())
-                    .filter(|s| s.starts_with('{') && s.ends_with('}'))
-                    .map(String::from)
-            } else {
-                None
-            }
+        let can_read_tree = focused && !locked && !covers && !asleep;
+        let read_tree = |path: &str, limit: usize| self.fs.with(path, |bytes| {
+            if bytes.len() > limit { return None; }
+            core::str::from_utf8(bytes).ok()
+                .map(str::trim)
+                .filter(|s| s.starts_with('{') && s.ends_with('}'))
+                .map(String::from)
         }).flatten();
+        let app_tree = if can_read_tree {
+            foreground.and_then(|app| {
+                let path = super::policy::wire::ui_tree_session_path(&app.owner, app.pid);
+                read_tree(&path, 16 * 1024).map(|raw| (app.owner.as_str(), raw))
+            })
+        } else { None };
 
-        let mut out = String::with_capacity(256 + app_tree.as_ref().map_or(256, |s| s.len()));
+        let mut out = String::with_capacity(512);
         out.push_str("{\"ok\":true,\"schema\":\"violet.ui_tree.v1\",\"active_app\":\"");
         for ch in active_app.chars() {
             if ch == '"' || ch == '\\' { out.push('\\'); }
@@ -3854,13 +3896,40 @@ impl Runtime {
         }
         let _ = core::write!(
             &mut out,
-            "\",\"focused\":{},\"locked\":{},\"covers\":{},\"asleep\":{},\"frame_seq\":{},\"screen\":[{},{}]",
+            "\",\"fg_pid\":{},\"focused\":{},\"locked\":{},\"covers\":{},\"asleep\":{},\"frame_seq\":{},\"screen\":[{},{}]",
+            self.foreground.and_then(|f| self.apps[f].as_ref()).map_or(0, |a| a.pid),
             focused, locked, covers, asleep, frame_seq, WIDTH, HEIGHT
         );
-        if let Some(raw_tree) = app_tree {
-            out.push_str(",\"tree\":");
-            out.push_str(&raw_tree);
-        } else if active_app == "home" {
+        if let Some((owner, raw)) = app_tree {
+            // Apps control this JSON. Keep it a string until the companion parses and validates
+            // the nested object; never let it supply keys in the trusted runtime envelope.
+            let mut encoded = String::new();
+            encoded.push_str(",\"tree_owner\":\"");
+            super::shm_ring::json_escape_into(&mut encoded, owner);
+            encoded.push_str("\",\"tree_json\":\"");
+            for ch in raw.chars() {
+                match ch {
+                    '"' => encoded.push_str("\\\""),
+                    '\\' => encoded.push_str("\\\\"),
+                    c if (c as u32) < 0x20 => { let _ = core::write!(&mut encoded, "\\u{:04x}", c as u32); }
+                    c => encoded.push(c),
+                }
+            }
+            encoded.push('"');
+            // The VSHM large-response lane has a fixed capacity. Do not truncate JSON.
+            if out.len() + encoded.len() + 2 <= super::shm_ring::LARGE_RESP_BYTES {
+                out.push_str(&encoded);
+            } else {
+                out.push_str(",\"tree_error\":\"snapshot_too_large\"");
+            }
+        } else if can_read_tree && is_home {
+            if let Some(raw) = read_tree("/tmp/.ui-tree-home.json", 16 * 1024) {
+                // Only the boot-image Home app can write the legacy path.
+                out.push_str(",\"tree\":");
+                out.push_str(&raw);
+                out.push_str("}\n");
+                return out;
+            }
             // Synthesize fallback Home tiles from `/tmp/.home-tiles` if Home hasn't written JSON yet.
             let synth: Option<String> = self.fs.with(HOME_TILES, |bytes| {
                 let text = core::str::from_utf8(bytes).ok()?;
@@ -3888,8 +3957,12 @@ impl Runtime {
                 Some(s)
             }).flatten();
             if let Some(s) = synth {
-                out.push_str(",\"tree\":");
-                out.push_str(&s);
+                if out.len() + s.len() + 10 <= super::shm_ring::LARGE_RESP_BYTES {
+                    out.push_str(",\"tree\":");
+                    out.push_str(&s);
+                } else {
+                    out.push_str(",\"tree_error\":\"snapshot_too_large\"");
+                }
             }
         }
         out.push_str("}\n");

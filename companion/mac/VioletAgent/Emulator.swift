@@ -3800,33 +3800,40 @@ extension Emulator {
     /// Read live VioletOS semantic UI tree (`violet.ui_tree.v1`) via VSHM `CMD_SHELL_SYS ui-tree`
     /// and merge live `ShmTelemetry` + `EmulatorRAMInspector` dirty/compositor frame counters.
     func uiTreeJSON() async throws -> Data {
-        var dict: [String: Any]
-        if ramInspector.shmRing.isGuestReady {
-            let res = ramInspector.shmRing.shellQuery("ui-tree", timeoutMs: 2500)
-            if res.ok,
-               let parsed = try? JSONSerialization.jsonObject(with: res.data) as? [String: Any] {
-                dict = parsed
-                dict["transport"] = "vshm"
-                dict["roundTripUs"] = res.roundTripUs
-            } else {
-                let telem = ramInspector.shmRing.readTelemetry()
-                dict = [
-                    "ok": true,
-                    "schema": "violet.ui_tree.v1",
-                    "transport": "vshm_telemetry_fallback",
-                    "active_app": (telem?.fgApp.isEmpty == false) ? telem!.fgApp : "home",
-                    "focused": telem?.focused ?? true,
-                    "locked": telem?.locked ?? false,
-                    "covers": telem?.covers ?? false,
-                    "asleep": telem?.asleep ?? false,
-                    "frame_seq": Int(telem?.presentCount ?? 0),
-                    "screen": [Emulator.width, Emulator.height],
-                ]
-            }
-        } else {
+        guard ramInspector.shmRing.isGuestReady else {
             throw CapabilityError.unavailable("Emulator VSHM ring is not ready; start the emulator first.")
         }
-
+        var dict: [String: Any]
+        let res = ramInspector.shmRing.shellQuery("ui-tree", timeoutMs: 2500)
+        if res.ok, res.data.first == UInt8(ascii: "{") {
+            dict = try SemanticUITree.decode(res.data)
+            dict["transport"] = "vshm"
+            dict["roundTripUs"] = res.roundTripUs
+        } else {
+            let telem = ramInspector.shmRing.readTelemetry()
+            dict = [
+                "ok": true,
+                "schema": SemanticUITree.schema,
+                "transport": "vshm_telemetry_fallback",
+                "active_app": (telem?.fgApp.isEmpty == false) ? telem!.fgApp : "home",
+                "focused": telem?.focused ?? false,
+                "locked": telem?.locked ?? false,
+                "covers": telem?.covers ?? false,
+                "asleep": telem?.asleep ?? false,
+                "frame_seq": Int(telem?.presentCount ?? 0),
+                "fg_pid": Int(telem?.fgPid ?? 0),
+                "screen": SemanticUITree.screen,
+            ]
+        }
+        // A lock or trusted cover can arrive between the runtime reply and
+        // its use. Newer telemetry may only make that snapshot more restricted.
+        if let telem = ramInspector.shmRing.readTelemetry() {
+            if telem.locked { dict["locked"] = true }
+            if telem.asleep { dict["asleep"] = true }
+            if telem.covers { dict["covers"] = true }
+            if !telem.focused { dict["focused"] = false }
+            if !SemanticUITree.isInteractive(dict) { dict.removeValue(forKey: "tree") }
+        }
         if let dirty = ramInspector.readDirtyState() {
             dict["dirtySeq"] = Int(dirty.seq)
         }
@@ -3837,39 +3844,17 @@ extension Emulator {
         return try Self.encodeCapabilityJSONObject(dict)
     }
 
-    private func resolveUIElementRect(from obj: [String: Any]) async throws -> (rect: [Int], element: [String: Any]?) {
-        if let rawRect = obj["rect"] as? [Int], rawRect.count == 4 {
-            return (rawRect, nil)
-        }
-        let wantId = (obj["element"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let wantPkg = (obj["package"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let wantLabel = (obj["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard (wantId?.isEmpty == false) || (wantPkg?.isEmpty == false) || (wantLabel?.isEmpty == false) else {
-            throw CapabilityError.invalidArgument("Provide 'element', 'package', 'label', or 'rect'.")
-        }
+    private func resolveUIElementRect(from obj: [String: Any]) async throws -> (rect: [Int], element: [String: Any]?, foreground: SemanticUITree.Foreground?) {
+        if let rect = try SemanticUITree.explicitRect(obj) { return (rect, nil, nil) }
         let treeData = try await uiTreeJSON()
         guard let root = try? JSONSerialization.jsonObject(with: treeData) as? [String: Any] else {
             throw CapabilityError.internalError("Failed to decode live UI tree.")
         }
-        if (root["locked"] as? Bool) == true || (root["asleep"] as? Bool) == true || (root["covers"] as? Bool) == true {
-            throw CapabilityError.conflict("VioletOS screen is locked, asleep, or covered by system UI.")
+        let resolved = try SemanticUITree.resolve(obj, in: root)
+        guard let foreground = SemanticUITree.foreground(in: root) else {
+            throw CapabilityError.conflict("The semantic UI snapshot has no valid foreground identity.")
         }
-        let elements = (root["tree"] as? [String: Any])?["elements"] as? [[String: Any]] ?? []
-        for el in elements {
-            let idMatch = wantId.map { (el["id"] as? String) == $0 } ?? false
-            let pkgMatch = wantPkg.map { (el["package"] as? String) == $0 } ?? false
-            let labelMatch = wantLabel.map { (el["label"] as? String) == $0 } ?? false
-            if idMatch || pkgMatch || labelMatch {
-                guard let rect = el["rect"] as? [Int], rect.count == 4 else {
-                    throw CapabilityError.internalError("Matched UI element lacks valid [x,y,w,h] rect.")
-                }
-                if (el["visible"] as? Bool) == false {
-                    throw CapabilityError.conflict("Matched UI element is currently off-screen (rect=\(rect)).")
-                }
-                return (rect, el)
-            }
-        }
-        throw CapabilityError.notFound("UI element not found in active_app='\(root["active_app"] ?? "")'.")
+        return (resolved.rect, resolved.element, foreground)
     }
 
     func uiRegionColorJSON(argumentsData: Data) async throws -> Data {
@@ -4192,11 +4177,19 @@ extension Emulator {
             }
             let resolved = try await resolveUIElementRect(from: obj)
             let r = resolved.rect
-            let cx = max(0, min(Emulator.width - 1, r[0] + r[2] / 2))
-            let cy = max(0, min(Emulator.height - 1, r[1] + r[3] / 2))
+            guard let center = SemanticUITree.center(of: r) else {
+                throw CapabilityError.invalidArgument("Tap rect center is outside the guest screen.")
+            }
+            if let foreground = resolved.foreground {
+                guard let telem = ramInspector.shmRing.readTelemetry(),
+                      !telem.locked, !telem.covers, !telem.asleep, telem.focused,
+                      foreground.matches(app: telem.fgApp, pid: telem.fgPid) else {
+                    throw CapabilityError.conflict("The VioletOS foreground or protected screen state changed; inspect the UI again.")
+                }
+            }
             let holdMs = (obj["holdMs"] as? Int) ?? 60
-            try await tap(x: cx, y: cy, holdMs: holdMs)
-            var out: [String: Any] = ["ok": true, "x": cx, "y": cy, "rect": r]
+            try await tap(x: center.x, y: center.y, holdMs: holdMs)
+            var out: [String: Any] = ["ok": true, "x": center.x, "y": center.y, "rect": r]
             if let el = resolved.element {
                 out["element"] = el
             }

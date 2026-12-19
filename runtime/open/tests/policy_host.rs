@@ -466,3 +466,23 @@ fn built_in_manifests_grant_what_the_apps_use() {
     assert_eq!(path_rule("settings", &settings, "/data/networks", true), Ok(()));
     assert_eq!(path_rule("home", &home, "/data/networks", false), Err(ENOENT));
 }
+
+#[test]
+fn semantic_ui_snapshot_only_reaches_own_app_namespace() {
+    let installed = installed("");
+    let image = image("tmp: .ui-tree-home.json");
+    let other = Profile::minimal(Origin::Other);
+    for write in [false, true] {
+        for path in ["/tmp/.ui-tree-notes-42.json", "/tmp/.ui-tree-notes-42.json.next"] {
+            assert_eq!(path_rule("notes", &installed, path, write), Ok(()));
+            assert_eq!(path_rule("notes", &other, path, write), Err(ENOENT));
+            assert_eq!(path_rule("note", &installed, path, write), Err(ENOENT));
+            assert_eq!(path_rule("home", &image, path, write), Err(ENOENT));
+        }
+        for path in ["/tmp/.ui-tree-notes-42.json/child", "/tmp/.ui-tree-notes-42.json.evil", "/tmp/.ui-tree-notes-0.json", "/tmp/.ui-tree-notes-other.json", "/tmp/.ui-tree-notes.json"] {
+            assert_eq!(path_rule("notes", &installed, path, write), Err(ENOENT));
+        }
+        assert_eq!(path_rule("home", &image, "/tmp/.ui-tree-home.json", write), Ok(()));
+        assert_eq!(path_rule("notes", &installed, "/tmp/.ui-tree-home.json", write), Err(ENOENT));
+    }
+}

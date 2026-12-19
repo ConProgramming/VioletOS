@@ -1330,6 +1330,7 @@ impl Runtime {
             )
         });
         let Some(mut app) = self.apps[index].take() else { return };
+        self.clear_ui_tree(&app.owner, app.pid, self.home == Some(index));
         // Its descriptors close with it: their peers' waits may end.
         self.waits.full();
         let began = sys::now_ns();

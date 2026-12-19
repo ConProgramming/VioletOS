@@ -428,3 +428,28 @@ fn revoking_mic_consent_immediately_stops_capture_and_drops_background_reason() 
     w.advance_secs(20);
     assert_eq!(w.state(app), State::Frozen, "revoked mic no longer holds background app alive");
 }
+
+#[test]
+fn semantic_snapshot_paths_bound_to_the_callers_process() {
+    let mut w = World::boot(Image::new().app("probe", ""));
+    w.install("notes", "");
+    let notes = w.open_app("notes");
+    let pid = w.app(notes).pid();
+    let path = format!("/tmp/.ui-tree-notes-{pid}.json");
+    let staging = format!("{path}.next");
+    w.app(notes).write_file(&staging, b"snapshot").unwrap();
+    w.app(notes).rename(&staging, &path).unwrap();
+    assert_eq!(w.app(notes).read_file(&path), Ok(b"snapshot".to_vec()));
+    let sibling = w.fork(notes);
+    let sibling_pid = w.app(sibling).pid();
+    let sibling_path = format!("/tmp/.ui-tree-notes-{sibling_pid}.json");
+    assert!(w.rt.ui_tree_fd_allowed(notes, &path));
+    assert!(!w.rt.ui_tree_fd_allowed(sibling, &path));
+    assert_eq!(w.app(sibling).read_file(&path), Err(ENOENT));
+    assert_eq!(w.app(notes).read_file(&sibling_path), Err(ENOENT));
+    assert!(HIDDEN.contains(&w.app(sibling).write_file(&path, b"spoof").unwrap_err()));
+    let probe = w.open_app("probe");
+    assert_eq!(w.app(probe).read_file(&path), Err(ENOENT));
+    assert!(HIDDEN.contains(&w.app(probe).write_file(&path, b"spoof").unwrap_err()));
+    assert_eq!(w.rt.fs.contents(&path), Some(&b"snapshot"[..]));
+}

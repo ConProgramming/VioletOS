@@ -497,6 +497,16 @@ def cmd_ctl(args: argparse.Namespace) -> int:
     if sub == "status":
         print(json.dumps(_ctl_json(sock_path, "GET", "/v1/status", auth_token=auth_token), indent=2))
         return 0
+    if sub == "ui":
+        if args.ui_cmd == "tree":
+            res = _ctl_json(sock_path, "GET", "/v1/ui/tree", auth_token=auth_token)
+        else:
+            payload = {name: value for name in ("element", "package", "label") if (value := getattr(args, name)) is not None}
+            if args.hold_ms is not None:
+                payload["holdMs"] = args.hold_ms
+            res = _ctl_json(sock_path, "POST", "/v1/ui/tap", payload, auth_token=auth_token)
+        print(json.dumps(res, indent=2))
+        return 0
     if sub == "start":
         payload = {"accel": args.accel} if args.accel else {}
         print(json.dumps(_ctl_json(sock_path, "POST", "/v1/start", payload, auth_token=auth_token), indent=2))
@@ -855,6 +865,15 @@ def build_parser() -> argparse.ArgumentParser:
     csp = p_ctl.add_subparsers(dest="ctl_cmd", required=True)
     csp.add_parser("capabilities")
     csp.add_parser("status")
+    c_ui = csp.add_parser("ui", help="Inspect or tap the live semantic UI tree")
+    ui_sp = c_ui.add_subparsers(dest="ui_cmd", required=True)
+    ui_sp.add_parser("tree", help="Read the active app's semantic tree")
+    c_ui_tap = ui_sp.add_parser("tap", help="Tap a visible, enabled semantic element")
+    target = c_ui_tap.add_mutually_exclusive_group(required=True)
+    target.add_argument("--element", "--id", help="Unique semantic element ID")
+    target.add_argument("--package", help="App package name")
+    target.add_argument("--label", help="Visible element label")
+    c_ui_tap.add_argument("--hold-ms", type=int, default=None)
     c_start = csp.add_parser("start")
     c_start.add_argument("--accel", choices=("auto", "hvf", "tcg"), help="Override emulator accelerator policy")
     csp.add_parser("stop")

@@ -19,6 +19,45 @@ If you are building or modifying apps through the **Violet Agent** Mac app, the 
 - Your phone keeps running the signed **Release** image (`VIOLET_RELEASE=1`), stays paired with your Mac, and continues receiving official over-the-air updates automatically from `https://downloads.tellviolet.com/os/fogona/feed.json`.
 - Test your changes in the bundled QEMU emulator first, then send or install them to your physical Violet when ready.
 
+### Testing app UI by semantic ID
+
+Python declarative apps expose their visible UI automatically. Set an explicit
+widget ID when a test needs to keep referring to the same element after a layout change.
+
+```python
+import violet
+
+def view(state):
+    return violet.ui.Column(
+        violet.ui.Label(str(state["count"]), id="count"),
+        violet.ui.Button("Add", lambda: state.update(count=state["count"] + 1), id="add"),
+    )
+
+violet.ui.run("Counter", {"count": 0}, view)
+```
+
+When the app is open in the Mac Preview, inspect and act on these elements.
+
+```sh
+python3 tools/violet_emu.py ctl ui tree
+python3 tools/violet_emu.py ctl ui tap --id add
+python3 tools/violet_emu.py ctl ui tree
+```
+
+Custom Python canvas apps may publish their own snapshot using
+`violet.publish_ui_tree(elements)`. Rust apps can use
+`violet::faceplate::semantics::{UiElement, UiTreeSnapshot, publish}`.
+Use unique IDs and screen-space rectangles (720 × 1600 pixels), publish after
+the rendered layout or state changes, and omit private values unless the UI
+actually needs to expose them. Snapshots are capped at 16 KiB. The runtime
+exposes only the current process while the screen is interactive. The physical
+phone uses the existing app screen-share grant.
+
+Host Python gesture tests support both tap pairs and explicit phases, so
+down/move/up or focus changes can exercise press cancellation. For example,
+`VIOLET_FAKE_EVENTS="down,300,400;move,710,1590;up,710,1590"` simulates
+dragging out of a button before release.
+
 ---
 
 ## Track 2: Modifying VioletOS Itself (Local Dev Builds)

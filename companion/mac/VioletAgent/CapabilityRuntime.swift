@@ -1,6 +1,7 @@
 // Unified capability execution runtime, FIFO async serial resource lanes,
 // stat-keyed SHA-256 digest cache, and backend protocol decoupling server/UI from Emulator.
 // Pure Foundation + CryptoKit + Darwin so standalone host tests compile directly with `swiftc`.
+import CoreFoundation
 import CryptoKit
 import Darwin
 import Foundation
@@ -385,6 +386,201 @@ extension CapabilityControlBackend {
 
     func twinStatusJSON() async throws -> Data {
         Data("{\"ok\":true,\"mode\":\"stock\",\"appliedGeneration\":0}".utf8)
+    }
+}
+
+// MARK: - Semantic UI Tree Boundary
+
+/// The runtime envelope describes trusted foreground and protection state. The
+/// app supplies only its own bounded tree, which must never replace that state.
+enum SemanticUITree {
+    static let schema = "violet.ui_tree.v1"
+    static let screen = [720, 1600]
+    static let maxTreeBytes = 16 * 1024
+    private static let maxLegacyTreeBytes = 24 * 1024
+    private static let maxEnvelopeBytes = 32 * 1024
+    private static let selectors = ["element", "package", "label"]
+
+    private static func boolean(_ value: Any?) -> Bool? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
+        return number.boolValue
+    }
+
+    private static func integer(_ value: Any) -> Int? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              let result = Int(exactly: number.doubleValue), Int32(exactly: result) != nil else { return nil }
+        return result
+    }
+
+    private static func integers(_ value: Any?) -> [Int]? {
+        guard let values = value as? [Any] else { return nil }
+        let numbers = values.compactMap(integer)
+        return numbers.count == values.count ? numbers : nil
+    }
+
+    static func isInteractive(_ root: [String: Any]) -> Bool {
+        boolean(root["focused"]) == true && boolean(root["locked"]) == false
+            && boolean(root["covers"]) == false && boolean(root["asleep"]) == false
+    }
+
+    static func decode(_ data: Data) throws -> [String: Any] {
+        guard data.count <= maxEnvelopeBytes else {
+            throw CapabilityError.payloadTooLarge("UI tree envelope exceeds its size limit.")
+        }
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw CapabilityError.internalError("Invalid live UI tree envelope.")
+        }
+        return try normalize(root)
+    }
+
+    static func normalize(_ root: [String: Any]) throws -> [String: Any] {
+        guard root["schema"] as? String == schema, boolean(root["ok"]) == true,
+              let activeApp = root["active_app"] as? String, !activeApp.isEmpty,
+              integers(root["screen"]) == screen, foreground(in: root) != nil else {
+            throw CapabilityError.internalError("Invalid live UI tree envelope.")
+        }
+        var normalized = root
+        let owner = normalized.removeValue(forKey: "tree_owner")
+        let rawTree = normalized.removeValue(forKey: "tree_json")
+        let legacy = normalized.removeValue(forKey: "tree")
+        let reportedError = normalized.removeValue(forKey: "tree_error")
+        guard isInteractive(root) else { return normalized }
+
+        if owner != nil || rawTree != nil {
+            // The owner can differ from the display's active_app (for example,
+            // a helper). Only the trusted runtime's tree_owner is authoritative.
+            guard legacy == nil,
+                  let appOwner = owner as? String, !appOwner.isEmpty,
+                  let raw = rawTree as? String, raw.utf8.count <= maxTreeBytes,
+                  let tree = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any],
+                  valid(tree, owner: appOwner, requireEnabled: true) else {
+                normalized["tree_error"] = "invalid_semantic_tree"
+                return normalized
+            }
+            normalized["tree"] = tree
+        } else if let legacy {
+            guard let tree = legacy as? [String: Any],
+                  let data = try? JSONSerialization.data(withJSONObject: tree), data.count <= maxLegacyTreeBytes,
+                  valid(tree, owner: activeApp, requireEnabled: false) else {
+                normalized["tree_error"] = "invalid_semantic_tree"
+                return normalized
+            }
+            normalized["tree"] = tree
+        } else if reportedError as? String == "snapshot_too_large" {
+            // The trusted runtime omitted an escaped snapshot that could not
+            // fit its wire lane. Keep the diagnostic, without any app payload.
+            normalized["tree_error"] = "snapshot_too_large"
+        }
+        return normalized
+    }
+
+    private static func valid(_ tree: [String: Any], owner: String, requireEnabled: Bool) -> Bool {
+        guard tree["schema"] as? String == schema, tree["app"] as? String == owner,
+              integers(tree["screen"]) == screen,
+              let elements = tree["elements"] as? [[String: Any]], elements.count <= 512 else { return false }
+        for element in elements {
+            guard let id = element["id"] as? String, !id.isEmpty,
+                  let role = element["role"] as? String, !role.isEmpty,
+                  element["label"] is String,
+                  let visible = boolean(element["visible"]),
+                  !requireEnabled || boolean(element["enabled"]) != nil,
+                  let rect = integers(element["rect"]), rect.count == 4,
+                  rect[2] >= 0, rect[3] >= 0,
+                  !visible || (rect[2] > 0 && rect[3] > 0) else { return false }
+            if let package = element["package"], !(package is String) { return false }
+            for key in ["enabled", "disabled", "hidden"] {
+                if let value = element[key], boolean(value) == nil { return false }
+            }
+        }
+        return true
+    }
+
+    struct Foreground: Equatable {
+        let app: String
+        let pid: UInt32?
+
+        func matches(app currentApp: String, pid currentPID: UInt32) -> Bool {
+            let name = currentApp.isEmpty || currentApp == "apps" ? "home" : currentApp
+            guard app == name else { return false }
+            // Older runtime envelopes have no PID. Keep their app-name check;
+            // a newer explicit zero means that no app process was in front.
+            return pid.map { $0 != 0 && $0 == currentPID } ?? true
+        }
+    }
+
+    static func foreground(in root: [String: Any]) -> Foreground? {
+        guard let app = root["active_app"] as? String, !app.isEmpty else { return nil }
+        guard let value = root["fg_pid"] else { return Foreground(app: app, pid: nil) }
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              let pid = UInt32(exactly: number.doubleValue) else { return nil }
+        return Foreground(app: app, pid: pid)
+    }
+
+    private static func intersectsScreen(_ r: [Int]) -> Bool {
+        guard r.count == 4, r.allSatisfy({ Int32(exactly: $0) != nil }) else { return false }
+        return r[2] > 0 && r[3] > 0 && r[0] < screen[0] && r[1] < screen[1]
+            && r[0] + r[2] > 0 && r[1] + r[3] > 0
+    }
+
+    static func center(of r: [Int]) -> (x: Int, y: Int)? {
+        guard intersectsScreen(r) else { return nil }
+        let x = r[0] + r[2] / 2
+        let y = r[1] + r[3] / 2
+        guard x >= 0 && x < screen[0] && y >= 0 && y < screen[1] else { return nil }
+        return (x, y)
+    }
+
+    /// Explicit rects are intentionally supported by region color and the
+    /// existing direct UI tap path; they are never silently combined with IDs.
+    static func explicitRect(_ arguments: [String: Any]) throws -> [Int]? {
+        guard let value = arguments["rect"] else { return nil }
+        guard !selectors.contains(where: { arguments[$0] != nil }) else {
+            throw CapabilityError.invalidArgument("Provide a rect or semantic selectors, not both.")
+        }
+        guard let rect = integers(value), intersectsScreen(rect) else {
+            throw CapabilityError.invalidArgument("Expected a valid intersecting [x,y,w,h] rect.")
+        }
+        return rect
+    }
+
+    /// All provided selectors must agree. Count matches before considering
+    /// visibility so duplicated labels/IDs can never select a different item.
+    static func resolve(_ arguments: [String: Any], in root: [String: Any]) throws -> (rect: [Int], element: [String: Any]) {
+        var query: [String: String] = [:]
+        for key in selectors where arguments[key] != nil {
+            guard let raw = arguments[key] as? String else {
+                throw CapabilityError.invalidArgument("Expected a non-empty string for '\(key)'.")
+            }
+            let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !value.isEmpty else {
+                throw CapabilityError.invalidArgument("Expected a non-empty string for '\(key)'.")
+            }
+            query[key == "element" ? "id" : key] = value
+        }
+        guard !query.isEmpty else {
+            throw CapabilityError.invalidArgument("Provide 'element', 'package', or 'label'.")
+        }
+        guard isInteractive(root) else {
+            throw CapabilityError.conflict("VioletOS screen is locked, asleep, covered, or not focused.")
+        }
+        let elements = (root["tree"] as? [String: Any])?["elements"] as? [[String: Any]] ?? []
+        let matches = elements.filter { element in
+            query.allSatisfy { key, value in element[key] as? String == value }
+        }
+        guard !matches.isEmpty else {
+            throw CapabilityError.notFound("UI element not found in the active app.")
+        }
+        guard matches.count == 1, let element = matches.first else {
+            throw CapabilityError.conflict("UI selector is ambiguous; provide a unique semantic ID.")
+        }
+        guard boolean(element["visible"]) == true, boolean(element["hidden"]) != true,
+              boolean(element["enabled"]) != false, boolean(element["disabled"]) != true else {
+            throw CapabilityError.conflict("Matched UI element is hidden or disabled.")
+        }
+        guard let rect = integers(element["rect"]), center(of: rect) != nil else {
+            throw CapabilityError.conflict("Matched UI element has an invalid or off-screen center.")
+        }
+        return (rect, element)
     }
 }
 

@@ -1,14 +1,16 @@
 //! Semantic UI Tree (`violet.ui_tree.v1`) metadata publisher for Faceplate apps.
 //!
-//! Apps call `publish(app, &snapshot)` when layout or scroll settles (never per-frame).
-//! The Open Runtime aggregates `/tmp/.ui-tree-<app>.json` with live compositor/lock/foreground
+//! Apps call `publish(&snapshot)` when layout or scroll settles (never per-frame).
+//! The Open Runtime aggregates the foreground process's snapshot with live compositor/lock/foreground
 //! state in `/dev/violet/sys` (`ui-tree`) and exposes it identically over Emulator VSHM and
 //! Physical Device PhoneLink/USB.
 use crate::{Color, Rect};
 use std::fmt::Write as _;
+use std::sync::Mutex;
 
 /// Maximum serialized JSON size accepted by runtime `ui-tree` aggregation.
 pub const MAX_TREE_BYTES: usize = 16 * 1024;
+static PUBLISH_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiElement {
@@ -19,6 +21,7 @@ pub struct UiElement {
     /// Screen-space device pixels: `[x, y, w, h]` in `720x1600` coordinates.
     pub rect: [i32; 4],
     pub visible: bool,
+    pub enabled: bool,
     pub running: bool,
     pub lead: bool,
     pub color: Option<Color>,
@@ -37,6 +40,7 @@ impl UiElement {
             label: label.into(),
             rect: [r.x0, r.y0, w, h],
             visible,
+            enabled: true,
             running: false,
             lead: false,
             color: None,
@@ -54,9 +58,14 @@ pub struct UiTreeSnapshot {
     pub elements: Vec<UiElement>,
 }
 
-/// Path for an app's semantic UI tree file in `/tmp`.
+/// Path for Home's legacy semantic UI tree, retained for older runtimes.
 pub fn path_for(app: &str) -> String {
     format!("/tmp/.ui-tree-{app}.json")
+}
+
+/// Path for the current process's semantic snapshot.
+pub fn session_path_for(app: &str) -> String {
+    format!("/tmp/.ui-tree-{app}-{}.json", std::process::id())
 }
 
 fn push_escaped(out: &mut String, s: &str) {
@@ -91,45 +100,47 @@ pub fn to_json(snap: &UiTreeSnapshot) -> String {
         snap.editing,
         snap.searching,
     );
-    for (idx, el) in snap.elements.iter().enumerate() {
-        if out.len() > MAX_TREE_BYTES - 256 {
-            break;
-        }
-        if idx > 0 {
-            out.push(',');
-        }
-        out.push_str("{\"id\":");
-        push_escaped(&mut out, &el.id);
-        out.push_str(",\"role\":");
-        push_escaped(&mut out, &el.role);
+    let mut first = true;
+    for el in &snap.elements {
+        let mut element = String::new();
+        element.push_str("{\"id\":");
+        push_escaped(&mut element, &el.id);
+        element.push_str(",\"role\":");
+        push_escaped(&mut element, &el.role);
         if let Some(pkg) = &el.package {
-            out.push_str(",\"package\":");
-            push_escaped(&mut out, pkg);
+            element.push_str(",\"package\":");
+            push_escaped(&mut element, pkg);
         }
-        out.push_str(",\"label\":");
-        push_escaped(&mut out, &el.label);
+        element.push_str(",\"label\":");
+        push_escaped(&mut element, &el.label);
         let _ = write!(
-            &mut out,
-            ",\"rect\":[{},{},{},{}],\"visible\":{},\"running\":{},\"lead\":{}",
-            el.rect[0], el.rect[1], el.rect[2], el.rect[3], el.visible, el.running, el.lead
+            &mut element,
+            ",\"rect\":[{},{},{},{}],\"visible\":{},\"enabled\":{},\"running\":{},\"lead\":{}",
+            el.rect[0], el.rect[1], el.rect[2], el.rect[3], el.visible, el.enabled, el.running, el.lead
         );
         if let Some(c) = el.color {
             let r = (c >> 16) & 0xff;
             let g = (c >> 8) & 0xff;
             let b = c & 0xff;
-            let _ = write!(&mut out, ",\"color\":\"#{r:02X}{g:02X}{b:02X}\"");
+            let _ = write!(&mut element, ",\"color\":\"#{r:02X}{g:02X}{b:02X}\"");
         }
         if let Some(v) = &el.value {
-            out.push_str(",\"value\":");
-            push_escaped(&mut out, v);
+            element.push_str(",\"value\":");
+            push_escaped(&mut element, v);
         }
-        out.push('}');
+        element.push('}');
+        if out.len() + element.len() + 3 > MAX_TREE_BYTES {
+            break;
+        }
+        if !first { out.push(','); }
+        first = false;
+        out.push_str(&element);
     }
     out.push_str("]}");
     out
 }
 
-/// Publish `snap` to `/tmp/.ui-tree-<app>.json`. Best-effort; never panics.
+/// Atomically publish the current process snapshot. Best-effort; never panics.
 pub fn publish(snap: &UiTreeSnapshot) -> std::io::Result<()> {
     if snap.app.is_empty()
         || !snap
@@ -140,12 +151,42 @@ pub fn publish(snap: &UiTreeSnapshot) -> std::io::Result<()> {
         return Err(std::io::Error::other("invalid app name"));
     }
     let json = to_json(snap);
-    std::fs::write(path_for(&snap.app), json)
+    if json.len() > MAX_TREE_BYTES {
+        return Err(std::io::Error::other("semantic snapshot too large"));
+    }
+    let _guard = PUBLISH_LOCK.lock().map_err(|_| std::io::Error::other("semantic publication lock poisoned"))?;
+    let path = session_path_for(&snap.app);
+    let staging = format!("{path}.next");
+    let result = std::fs::write(&staging, &json).and_then(|()| std::fs::rename(&staging, &path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&staging);
+        // The shipped Home publisher can still update a runtime predating app snapshots.
+        if snap.app == "home" {
+            let legacy = path_for(&snap.app);
+            let staging = format!("{legacy}.next");
+            let result = std::fs::write(&staging, json).and_then(|()| std::fs::rename(&staging, &legacy));
+            if result.is_err() { let _ = std::fs::remove_file(&staging); }
+            return result;
+        }
+    }
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_element_cannot_overflow_snapshot() {
+        let mut snap = UiTreeSnapshot { app: "notes".into(), ..Default::default() };
+        snap.elements.push(UiElement::from_rect("save", "button", "Save", Rect::new(0, 0, 100, 100)));
+        snap.elements.push(UiElement::from_rect("large", "label", "x".repeat(MAX_TREE_BYTES), Rect::new(0, 0, 100, 100)));
+        let json = to_json(&snap);
+        assert!(json.len() <= MAX_TREE_BYTES);
+        assert!(json.contains("\"id\":\"save\""));
+        assert!(!json.contains("\"id\":\"large\""));
+        assert!(json.ends_with("]}"));
+    }
 
     #[test]
     fn serializes_compact_ui_tree_json() {
@@ -165,6 +206,7 @@ mod tests {
         assert!(s.contains("\"package\":\"music\""));
         assert!(s.contains("\"rect\":[24,140,328,328]"));
         assert!(s.contains("\"visible\":true"));
+        assert!(s.contains("\"enabled\":true"));
         assert!(s.contains("\"color\":\"#F7D94C\""));
     }
 }

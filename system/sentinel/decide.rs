@@ -264,6 +264,13 @@ pub fn path_rule(owner: &str, profile: &Profile, path: &str, write: bool) -> Res
         // apps whose manifests name them (Settings' /tmp/.ota-chunk, the
         // Music and Agent exchange /tmp/.locomo.*).
         let name = rest.split('/').next().unwrap_or("");
+        if profile.origin != Origin::Other && owns_ui_tree_session(owner, path) {
+            return Ok(());
+        }
+        // Only the manifest's legacy Home snapshot can be accessed outside a session.
+        if name.starts_with(".ui-tree-") && (owner != "home" || !matches!(path, "/tmp/.ui-tree-home.json" | "/tmp/.ui-tree-home.json.next")) {
+            return Err(ENOENT);
+        }
         return if !name.starts_with('.') || image && profile.tmp.iter().any(|t| covers(t, name)) { Ok(()) } else { Err(ENOENT) };
     }
     if matches!(path, "/data/.publish-code" | "/data/.publish-key") {

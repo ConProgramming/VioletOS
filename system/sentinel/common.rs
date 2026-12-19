@@ -206,6 +206,24 @@ pub fn covers(prefix: &str, name: &str) -> bool {
     name.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
 }
 
+/// Semantic snapshots belong to an installed or built-in app process, never to another app.
+pub fn ui_tree_session_path(owner: &str, pid: u32) -> String {
+    alloc::format!("/tmp/.ui-tree-{owner}-{pid}.json")
+}
+
+/// Sentinel verifies the app namespace; the runtime also checks the caller's actual PID.
+pub fn owns_ui_tree_session(owner: &str, path: &str) -> bool {
+    if owner.is_empty() || !owner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return false;
+    }
+    let Some(pid) = path.strip_prefix("/tmp/.ui-tree-")
+        .and_then(|name| name.strip_prefix(owner))
+        .and_then(|name| name.strip_prefix('-'))
+        .map(|name| name.strip_suffix(".next").unwrap_or(name))
+        .and_then(|name| name.strip_suffix(".json")) else { return false };
+    pid.parse::<u32>().is_ok_and(|p| p > 0) && pid.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// An Agent-built program carries its manifest after it: the program, the
 /// manifest (UTF-8), its length (u16 LE), "VMF1". (At the end, so the
 /// program still starts as itself: the Mac tells a Python app by its "#!".)

@@ -41,6 +41,20 @@ class VioletEmuTests(unittest.TestCase):
         proc.wait()
         return proc.pid
 
+    def test_semantic_ui_commands(self) -> None:
+        parser = violet_emu.build_parser()
+        with mock.patch.object(violet_emu, "_resolve_control_target", return_value=(self.root / "control.sock", "test-token")), \
+             mock.patch.object(violet_emu, "_ctl_json", return_value={"ok": True}) as request, \
+             mock.patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(violet_emu.cmd_ctl(parser.parse_args(["ctl", "ui", "tree"])), 0)
+            request.assert_called_once_with(self.root / "control.sock", "GET", "/v1/ui/tree", auth_token="test-token")
+            request.reset_mock()
+            self.assertEqual(violet_emu.cmd_ctl(parser.parse_args(["ctl", "ui", "tap", "--element", "task.save", "--hold-ms", "100"])), 0)
+            request.assert_called_once_with(self.root / "control.sock", "POST", "/v1/ui/tap", {"element": "task.save", "holdMs": 100}, auth_token="test-token")
+        self.assertEqual(parser.parse_args(["ctl", "ui", "tap", "--id", "task.save"]).element, "task.save")
+        with mock.patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(SystemExit):
+            parser.parse_args(["ctl", "ui", "tap"])
+
     def test_parser_new_subcommands(self) -> None:
         parser = violet_emu.build_parser()
 

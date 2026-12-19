@@ -384,7 +384,14 @@ impl Runtime {
         app.space.read_string(&mut self.k, &mut self.pool, va, 4096)
     }
     pub(super) fn file(&self, i: usize, fd: i32) -> Option<FileRef> {
-        self.apps[i].as_ref()?.fds.get(fd as usize)?.clone()
+        let file = self.apps[i].as_ref()?.fds.get(fd as usize)?.clone()?;
+        {
+            let open = file.try_borrow().ok()?;
+            if let Kind::File { path } | Kind::Dir { path, .. } = &open.kind {
+                if !self.ui_tree_fd_allowed(i, path) { return None; }
+            }
+        }
+        Some(file)
     }
     fn install(&mut self, i: usize, f: OpenFile, from: usize) -> i32 {
         let app = self.apps[i].as_mut().unwrap();
@@ -4326,6 +4333,7 @@ impl Runtime {
         let (blocked, pending) = (t.sig.blocked, core::mem::take(&mut t.sig.pending));
         let mut app = self.retire(i);
         let pid = app.pid;
+        self.clear_ui_tree(&app.owner, pid, self.home == Some(i));
         match self.load_into(i, image, ld, &args, &envp, random, layout) {
             Ok((mut space, cnode, loaded)) => {
                 space.join(&app.space); // still its family's pages (procmgr.rs)

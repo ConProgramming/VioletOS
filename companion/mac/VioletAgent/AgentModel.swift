@@ -4101,8 +4101,20 @@ final class AgentModel: ObservableObject {
         case "phone":
             let id = nextPhoneCall
             nextPhoneCall += 1
-            phoneCalls[id] = { o in answer(o["result"] as? [String: Any] ?? ["status": "failed"]) }
-            link.send(["t": "phone", "id": id, "action": args["action"] as? String ?? "", "args": args["args"] ?? [String: Any]()])
+            let action = args["action"] as? String ?? ""
+            phoneCalls[id] = { o in
+                let result = o["result"] as? [String: Any] ?? ["status": "failed"]
+                guard action == "ui_tree" else { return answer(result) }
+                if result["schema"] == nil,
+                   result["tree"] == nil, result["tree_owner"] == nil, result["tree_json"] == nil,
+                   let status = result["status"] as? String,
+                   ["failed", "unavailable", "timeout"].contains(status) {
+                    return answer(result)
+                }
+                do { answer(try SemanticUITree.normalize(result)) }
+                catch { answer(["status": "unavailable", "errorCode": "invalid_ui_tree"]) }
+            }
+            link.send(["t": "phone", "id": id, "action": action, "args": args["args"] ?? [String: Any]()])
             DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
                 self?.phoneCalls.removeValue(forKey: id)?(["result": ["status": "timeout", "reason": "the phone did not answer"]])
             }
