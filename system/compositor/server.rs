@@ -1178,9 +1178,9 @@ impl Display {
                     // The Bluetooth service asks for its own pairings: a
                     // pairing prompt from the Open Runtime is a forgery.
                     false
-                } else if (trusted::is_screen_share_cap(m.value) || m.value == trusted::CAP_BACKGROUND_SESSION) && !self.screen_share_prompt_allowed(m.arg) {
+                } else if (trusted::is_screen_share_cap(m.value) || trusted::is_background_session_cap(m.value)) && !self.screen_share_prompt_allowed(m.arg) {
                     false
-                } else if m.value == trusted::CAP_BACKGROUND_SESSION && (!self.vault_ready || !self.ui.pass.opened) {
+                } else if trusted::is_background_session_cap(m.value) && (!self.vault_ready || !self.ui.pass.opened) {
                     false
                 } else {
                     let name = m.text();
@@ -1197,11 +1197,11 @@ impl Display {
                     self.words = trusted::Words::NONE;
                     self.ui.ask(ask)
                 };
-                if ok && m.value == trusted::CAP_BACKGROUND_SESSION && self.answered == m.arg {
+                if ok && trusted::is_background_session_cap(m.value) && self.answered == m.arg {
                     // A previous uncollected answer for this PID cannot
                     // authorize a new background request.
                     self.answered = 0;
-                    self.events &= !(EV_ANSWER | EV_ALLOW | EV_BACKGROUND_ANSWER);
+                    self.events &= !(EV_ANSWER | EV_ALLOW | EV_BACKGROUND_ANSWER | EV_BACKGROUND_LOCKED_ANSWER);
                 }
                 if ok { Message::result(0) } else { Message::error(DENIED) }
             }
@@ -1255,12 +1255,23 @@ impl Display {
                 let p=&self.ui.pass;
                 let ready = self.vault_ready && p.opened && !p.locked && p.step.is_none()
                     && self.focused && !self.off && self.ui.mode()==Mode::App;
-                let caller_ok = match m.value {
-                    VAULT_QUERY_FOREGROUND => self.front_pid != 0 && self.front_pid == m.arg,
-                    VAULT_QUERY_ACTIVITY => m.arg == 0,
+                let allowed = match m.value {
+                    VAULT_QUERY_FOREGROUND => ready && self.front_pid != 0 && self.front_pid == m.arg,
+                    VAULT_QUERY_ACTIVITY => ready && m.arg == 0,
+                    VAULT_QUERY_RETAINED_ACTIVITY => {
+                        // Only a volume opened since boot can host a warm session.
+                        // During lock or screen-off the independent Storage latch
+                        // must actually be closed. Normal lock-screen authentication
+                        // can continue, but unrelated PIN changes or prompts revoke.
+                        let protected = p.opened && !self.vault_ready && self.vault_lock_confirmed
+                            && self.ui.prompt.is_none() && !self.ui.snapshot_prompt
+                            && ((p.locked && p.step == Some(trusted::Step::Unlock))
+                                || (self.off && !p.locked && p.step.is_none()));
+                        m.arg == 0 && (ready || protected)
+                    }
                     _ => false,
                 };
-                if ready && caller_ok { Message::result(0) } else { Message::error(DENIED) }
+                if allowed { Message::result(0) } else { Message::error(DENIED) }
             }
             SCREEN_FP => {
                 if self.ui.pass.locked || self.ui.pass.step.is_some() {
@@ -2187,7 +2198,7 @@ impl Display {
         // The answer to the prompt before, not collected yet, is not this one's.
         if self.answered == pid {
             self.answered = 0;
-            self.events &= !(EV_ANSWER | EV_ALLOW | EV_BACKGROUND_ANSWER);
+            self.events &= !(EV_ANSWER | EV_ALLOW | EV_BACKGROUND_ANSWER | EV_BACKGROUND_LOCKED_ANSWER);
         }
         Ok(())
     }
@@ -2248,7 +2259,7 @@ impl Display {
             m.data = s.manifest;
             hw.owner_os(m).op == OK
         };
-        self.events = self.events & !(EV_ALLOW | EV_BACKGROUND_ANSWER) | EV_ANSWER | if allow { EV_ALLOW } else { 0 };
+        self.events = self.events & !(EV_ALLOW | EV_BACKGROUND_ANSWER | EV_BACKGROUND_LOCKED_ANSWER) | EV_ANSWER | if allow { EV_ALLOW } else { 0 };
         self.answered = s.pid;
     }
 
@@ -2351,11 +2362,12 @@ impl Display {
                         self.revoke_screen_share(false);
                     }
                 }
-                let allow = allow && (cap != trusted::CAP_BACKGROUND_SESSION
+                let allow = allow && (!trusted::is_background_session_cap(cap)
                     || (self.screen_share_prompt_allowed(pid) && self.vault_ready && self.ui.pass.opened));
-                self.events = self.events & !(EV_ALLOW | EV_BACKGROUND_ANSWER) | EV_ANSWER
+                self.events = self.events & !(EV_ALLOW | EV_BACKGROUND_ANSWER | EV_BACKGROUND_LOCKED_ANSWER) | EV_ANSWER
                     | if allow { EV_ALLOW } else { 0 }
-                    | if cap == trusted::CAP_BACKGROUND_SESSION { EV_BACKGROUND_ANSWER } else { 0 };
+                    | if trusted::is_background_session_cap(cap) { EV_BACKGROUND_ANSWER } else { 0 }
+                    | if cap == trusted::CAP_BACKGROUND_LOCKED_SESSION { EV_BACKGROUND_LOCKED_ANSWER } else { 0 };
                 self.answered = pid;
             }
         }
@@ -2367,7 +2379,7 @@ impl Display {
             self.bt_state = PROMPT_GONE;
         }
         // Screen-share prompts stay bound to the foreground app while unlocked and awake.
-        if let Some(p) = self.ui.prompt.filter(|p| p.by == 0 && (trusted::is_screen_share_cap(p.cap) || p.cap == trusted::CAP_BACKGROUND_SESSION)) {
+        if let Some(p) = self.ui.prompt.filter(|p| p.by == 0 && (trusted::is_screen_share_cap(p.cap) || trusted::is_background_session_cap(p.cap))) {
             if !self.screen_share_prompt_allowed(p.pid) {
                 self.ui.withdraw(p.pid);
             }

@@ -69,6 +69,11 @@ pub const CAP_OS_KEEP: u32 = 1 << 19;
 pub const CAP_USB: u32 = 1 << 20;
 /// Ephemeral foreground-approved background session; not a persisted capability.
 pub const CAP_BACKGROUND_SESSION: u32 = 1 << 21;
+/// A separate opt-in to retain a warm messaging session through lock.
+pub const CAP_BACKGROUND_LOCKED_SESSION: u32 = 1 << 22;
+pub fn is_background_session_cap(cap: u32) -> bool {
+    cap == CAP_BACKGROUND_SESSION || cap == CAP_BACKGROUND_LOCKED_SESSION
+}
 pub const PAIR_NUMERIC: u8 = 1;
 pub const PAIR_JUST_WORKS: u8 = 2;
 pub const PAIR_PASSKEY: u8 = 3;
@@ -88,6 +93,7 @@ pub fn cap_words(cap: u32) -> Option<&'static str> {
         CAP_SCREEN_ONCE => "share this screen once",
         CAP_SCREEN_APP => "share this app's screen",
         CAP_BACKGROUND_SESSION => "stay connected while unlocked",
+        CAP_BACKGROUND_LOCKED_SESSION => "keep messaging keys active while locked",
         _ => return None,
     })
 }

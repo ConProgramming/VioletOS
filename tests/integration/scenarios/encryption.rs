@@ -270,13 +270,16 @@ fn the_handsets_root_key_is_made_once_on_the_disk_and_a_lost_one_makes_a_new_vol
 #[test]
 fn credential_vault_display_gate_and_storage_latch_follow_trusted_ui() {
     use crate::open::trusted_ui;
-    use crate::protocol::{Message,EXECUTE,SCREEN_VAULT_QUERY,VAULT_QUERY_ACTIVITY,OK};
+    use crate::protocol::{Message,EXECUTE,SCREEN_VAULT_QUERY,VAULT_QUERY_ACTIVITY,VAULT_QUERY_RETAINED_ACTIVITY,OK};
     use crate::storage::{Port,writeback::{Port as _,proto::Req},mount::credential::wire::VAULT_EPOCH};
     fn display_allows(pid:u32)->bool {
         trusted_ui::call(Message::new(EXECUTE,SCREEN_VAULT_QUERY,0).with_arg(pid)).op==OK
     }
     fn activity_allows(arg:u32)->bool {
         trusted_ui::call(Message::new(EXECUTE,SCREEN_VAULT_QUERY,VAULT_QUERY_ACTIVITY).with_arg(arg)).op==OK
+    }
+    fn retained_allows(arg:u32)->bool {
+        trusted_ui::call(Message::new(EXECUTE,SCREEN_VAULT_QUERY,VAULT_QUERY_RETAINED_ACTIVITY).with_arg(arg)).op==OK
     }
     fn storage_allows()->bool {
         let r=Port.call(&Req{op:VAULT_EPOCH,..Req::default()},b"",b"");
@@ -292,15 +295,19 @@ fn credential_vault_display_gate_and_storage_latch_follow_trusted_ui() {
     assert!(!display_allows(pid+1));
     assert!(activity_allows(0));
     assert!(!activity_allows(pid), "activity query cannot designate a credential caller");
+    assert!(retained_allows(0));
+    assert!(!retained_allows(pid), "retained activity cannot designate a credential caller");
     w.front(None);
     assert!(!display_allows(pid), "activity does not authorize background unwrap");
     assert!(activity_allows(0), "awake unlocked Home allows an existing warm lease");
+    assert!(retained_allows(0));
     w.front(Some(app));
     assert!(display_allows(pid));
     assert_eq!(w.app(app).sys("consent mic"),"pending");
     w.settle();
     assert!(!display_allows(pid),"trusted consent overlay blocks the credential query");
     assert!(!activity_allows(0), "trusted overlay revokes background activity");
+    assert!(!retained_allows(0), "ordinary trusted overlay also revokes locked-capable activity");
     w.answer_prompt(false);
     assert!(display_allows(pid));
     set_passcode(&mut w,"1357");
@@ -313,10 +320,20 @@ fn credential_vault_display_gate_and_storage_latch_follow_trusted_ui() {
     assert!(!display_allows(pid));
     assert!(!storage_allows(),"Display's independent lock closed Storage's vault latch");
     assert!(!activity_allows(0), "the background activity gate closes with the vault latch");
+    assert!(retained_allows(0), "warm retained execution is distinct from the closed vault");
+    assert!(!retained_allows(pid));
     w.enter("1357");
     w.front(Some(app));
     assert!(!w.locked());
     assert!(display_allows(pid));
     assert!(storage_allows(),"successful verified PIN reopens the same Storage vault latch");
     assert!(activity_allows(0));
+    assert!(retained_allows(0));
+    let mut w=w.reboot();
+    assert!(w.locked());
+    assert!(!storage_allows());
+    assert!(!retained_allows(0), "a cold locked boot cannot host warm background credentials");
+    w.enter("1357");
+    assert!(retained_allows(0));
+    assert!(storage_allows());
 }

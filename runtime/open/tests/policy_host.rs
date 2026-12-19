@@ -473,13 +473,13 @@ fn built_in_manifests_grant_what_the_apps_use() {
 
 #[test]
 fn authorized_background_holds_only_cached_state_until_revocation() {
-    use background_session::{Principal, Sessions, Revocation, revocation, LEASE_NS};
+    use background_session::{Principal, Sessions, Scope, Revocation, revocation, LEASE_NS};
     use lifecycle::{Facts, Pressure, State, next_state, GRACE_NS};
     let owner = Principal { pid: 41, digest: [3; 32] };
     let mut sessions = Sessions::default();
-    assert!(sessions.begin(owner, 1));
-    assert!(sessions.answer(owner.pid, true, 2));
-    assert!(sessions.activate(owner, true, 3));
+    assert!(sessions.begin(owner, Scope::Unlocked, 1));
+    assert!(sessions.answer(owner.pid, Scope::Unlocked, true, 2));
+    assert!(sessions.activate(owner, Scope::Unlocked, true, 3));
     let now = 200_000_000_000;
     let facts = Facts { left_ns: sessions.effective_left(owner.pid, 1, now, GRACE_NS), ..Default::default() };
     assert_eq!(next_state(&facts, now, Pressure::Normal), State::Cached);

@@ -669,6 +669,9 @@ pub const SCREEN_VAULT_QUERY: u32 = 0x5c11;
 /// it never permits a background app's vault key ioctl.
 pub const VAULT_QUERY_FOREGROUND: u32 = 0;
 pub const VAULT_QUERY_ACTIVITY: u32 = 1;
+/// Activity for an already approved locked-background lease. It never opens
+/// the credential vault or permits an app key operation.
+pub const VAULT_QUERY_RETAINED_ACTIVITY: u32 = 2;
 /// What Display says a computer on the cable may do, in one word of its
 /// status page: USB_TAG and the USB_* bits. Each bit is a permission, so a
 /// blank page, a word from something else or a Display that has not got there
@@ -780,6 +783,8 @@ pub const EV_AGENT_AWAY: u32 = 2048;
 pub const EV_SCREEN_REVOKED: u32 = 4096;
 /// The associated EV_ANSWER exclusively answers a background-session prompt.
 pub const EV_BACKGROUND_ANSWER: u32 = 8192;
+/// Together with EV_BACKGROUND_ANSWER, answers the locked session scope.
+pub const EV_BACKGROUND_LOCKED_ANSWER: u32 = 16384;
 /// Voice glow state flags in SCREEN_SYNC request tail[4].
 pub const VOICE_ACTIVE: u8 = 1;
 pub const VOICE_MUTED: u8 = 2;

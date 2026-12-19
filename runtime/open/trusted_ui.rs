@@ -894,7 +894,12 @@ impl Runtime {
             // A background grant can only arise from its own trusted prompt,
             // never an unrelated app consent answer for the same process.
             if self.background.pending_for(answered) {
-                self.background.answer(answered, events & EV_ALLOW != 0 && st().front == answered, now);
+                let scope = if events & EV_BACKGROUND_LOCKED_ANSWER != 0 {
+                    super::background_session::Scope::Locked
+                } else {
+                    super::background_session::Scope::Unlocked
+                };
+                self.background.answer(answered, scope, events & EV_ALLOW != 0 && st().front == answered, now);
             }
         } else if bt_answered {
         } else if events & EV_ANSWER != 0 && answered == sysui::SystemAsk::PID {
@@ -1365,12 +1370,21 @@ pub fn credential_cable()->bool { st().usb || cable_touched(sys::now_ns()) }
 pub fn credential_activity_ready()->bool {
     call(Message::new(EXECUTE, SCREEN_VAULT_QUERY, VAULT_QUERY_ACTIVITY)).op==OK
 }
+/// A separate read-only Display gate for a warm, already-approved
+/// locked-background session. The ordinary credential ioctl gate is unchanged.
+pub fn retained_activity_ready()->bool {
+    call(Message::new(EXECUTE, SCREEN_VAULT_QUERY, VAULT_QUERY_RETAINED_ACTIVITY)).op==OK
+}
 impl Runtime {
-    pub(super) fn request_background_prompt(&mut self, i:usize, pid:u32)->bool {
+    pub(super) fn request_background_prompt(&mut self, i:usize, pid:u32, scope:super::background_session::Scope)->bool {
         if st().consent.prompt.is_some() || st().asked.is_some()
             || st().screen_prompt.is_some() || st().enroll_prompt.is_some() { return false; }
         let (title, installed) = self.app_title(i);
-        let mut m = Message::new(EXECUTE, SCREEN_PROMPT, sysui::CAP_BACKGROUND_SESSION).with_arg(pid);
+        let cap = match scope {
+            super::background_session::Scope::Unlocked => sysui::CAP_BACKGROUND_SESSION,
+            super::background_session::Scope::Locked => sysui::CAP_BACKGROUND_LOCKED_SESSION,
+        };
+        let mut m = Message::new(EXECUTE, SCREEN_PROMPT, cap).with_arg(pid);
         put_title(&mut m, &title);
         m.tail[0] = installed as u8;
         call(m).op == OK

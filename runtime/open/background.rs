@@ -1,7 +1,7 @@
 //! Runtime enforcement for one ephemeral background credential-bearing app.
 //! This does not unwrap keys behind an app's back or bypass the normal vault.
 use alloc::string::String;
-use super::{background_session::{self, Phase, Principal, Revocation}, lifecycle, policy, sys, trusted_ui, Runtime, RESERVE_PAGES};
+use super::{background_session::{self, Phase, Principal, Revocation, Scope}, lifecycle, policy, sys, trusted_ui, Runtime, RESERVE_PAGES};
 
 impl Runtime {
     fn background_principal(&self, i: usize) -> Option<Principal> {
@@ -17,6 +17,17 @@ impl Runtime {
             return None;
         }
         Some(Principal { pid: app.pid, digest: app.digest })
+    }
+
+    fn locked_background_manifest(&self, i: usize) -> bool {
+        background_session::network_only_manifest(self.profile(i).text())
+    }
+
+    /// Whether even an authorized process must be treated as hidden by the
+    /// system command path. The live lease never grants foreground privileges.
+    pub(super) fn background_restricted(&mut self, i: usize) -> bool {
+        self.apps[i].as_ref().is_some_and(|app| self.background.locked_active_for(app.pid))
+            && (self.foreground != Some(i) || !self.credential_foreground_ready(i))
     }
 
     fn background_pressure_normal(&self) -> bool {
@@ -36,53 +47,58 @@ impl Runtime {
         };
         let action = words.next();
         if words.next().is_some() {
-            return "error usage: background-session request|status|renew|stop\n".into();
+            return "error usage: background-session request|request-locked|status|status-locked|renew|stop\n".into();
         }
         let phase = self.background.phase_for(owner);
+        let current_scope = self.background.lease().filter(|l| l.owner == owner).map(|l| l.scope);
+        let active_status = if current_scope == Some(Scope::Locked) { "active-locked\n" } else { "active\n" };
         match action {
-            Some("status") => match phase {
-                Some(Phase::Active) => "active\n",
+            Some("status" | "status-locked") => match phase {
+                Some(Phase::Active) => active_status,
                 Some(Phase::Approved) => "approved\n",
                 Some(Phase::Pending) => "pending\n",
                 Some(Phase::Denied) => "denied\n",
                 None => "inactive\n",
             }.into(),
-            Some("request") => {
+            Some(kind @ ("request" | "request-locked")) => {
+                let scope = if kind == "request-locked" { Scope::Locked } else { Scope::Unlocked };
                 // An unanswered prompt or an active lease can be observed
                 // while behind; neither will create or renew a new grant.
-                if phase == Some(Phase::Active) { return "active\n".into(); }
+                // A request for a different scope cannot collect the other
+                // prompt's approval. Stop the existing session first.
+                if current_scope.is_some_and(|current| current != scope) { return "busy\n".into(); }
+                if phase == Some(Phase::Active) { return active_status.into(); }
                 if phase == Some(Phase::Pending) { return "pending\n".into(); }
-                if !self.background_foreground(i) { return "inactive\n".into(); }
+                if !self.background_foreground(i) || (scope == Scope::Locked && !self.locked_background_manifest(i)) { return "inactive\n".into(); }
                 if phase == Some(Phase::Denied) {
                     self.background.forget();
                     return "denied\n".into();
                 }
                 let now = sys::now_ns();
                 if phase == Some(Phase::Approved) {
-                    return if self.background.activate(owner, true, now) {
-                        "active\n".into()
+                    return if self.background.activate(owner, scope, true, now) {
+                        active_status.into()
                     } else {
                         self.background.forget();
                         "inactive\n".into()
                     };
                 }
                 if self.background.lease().is_some() { return "busy\n".into(); }
-                if self.request_background_prompt(i, owner.pid) {
-                    self.background.begin(owner, now);
+                if self.request_background_prompt(i, owner.pid, scope) {
+                    self.background.begin(owner, scope, now);
                     "pending\n".into()
                 } else { "inactive\n".into() }
             }
             Some("renew") => {
                 let now = sys::now_ns();
-                // The original owner explicitly approved staying connected
-                // while unlocked. Renew only the identical, unexpired,
-                // healthy lease under a fresh trusted Display check.
+                // Renew only the identical, unexpired, explicitly approved
+                // scope under a fresh trusted Display check.
                 let ready = self.background.lease().is_some_and(|lease| {
                     lease.phase == Phase::Active && lease.owner == owner
                         && self.background_decision(i, lease, now, true) == Revocation::Keep
                 });
                 if self.background.renew(owner, ready, now) {
-                    "active\n".into()
+                    active_status.into()
                 } else {
                     "inactive\n".into()
                 }
@@ -96,7 +112,7 @@ impl Runtime {
                     "inactive\n".into()
                 } else { "error foreground required\n".into() }
             }
-            _ => "error usage: background-session request|status|renew|stop\n".into(),
+            _ => "error usage: background-session request|request-locked|status|status-locked|renew|stop\n".into(),
         }
     }
 
@@ -117,10 +133,22 @@ impl Runtime {
     }
 
     fn background_decision(&mut self, i: usize, l: background_session::Lease, now: u64, fresh: bool) -> Revocation {
-        let principal_ok = self.background_principal(i) == Some(l.owner) && !self.quarantined(i);
+        let principal_ok = self.background_principal(i) == Some(l.owner) && !self.quarantined(i)
+            && (l.scope != Scope::Locked || self.locked_background_manifest(i));
         let shield_frozen = self.apps[i].as_ref().is_none_or(|a| a.frozen.is_some() || a.life.state == lifecycle::State::Frozen);
         let normal_pressure = self.background_pressure_normal();
-        let display_ready = self.background_cheap_ready() && (!fresh || trusted_ui::credential_activity_ready());
+        let display_ready = match l.scope {
+            Scope::Unlocked => self.background_cheap_ready() && (!fresh || trusted_ui::credential_activity_ready()),
+            Scope::Locked => {
+                // The current Display state can lag a lock or screen power
+                // change. On any transition query the trusted gate instead
+                // of reasoning from a stale focus flag.
+                let ready = if fresh || !self.background_cheap_ready() {
+                    trusted_ui::retained_activity_ready()
+                } else { true };
+                ready && !trusted_ui::credential_cable() && trusted_ui::opened()
+            }
+        };
         let foreground_ready = if now >= l.until || !normal_pressure {
             self.foreground == Some(i) && self.credential_foreground_ready(i)
         } else { false };
