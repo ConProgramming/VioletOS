@@ -2546,6 +2546,7 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
     assert!(!b.zc_hw_active);
     assert!(b.vsync(&mut d));
     assert_ne!(b.shown_pixel(360, trusted::PROMPT_Y + 40), 0xff11_3355);
+    assert_eq!(b.shown_pixel(360, 2), ui::ACCENT, "genuine trust cue on the single plane");
     // Dismiss prompt -> returns to full-screen VIG0 (0..1600) + fresh transparent DMA0 band (no Prompt/opaque leak!).
     let [bx, by, bw, bh] = trusted::prompt_rect(trusted::DENY);
     let (tx, ty) = ((bx + bw / 2) as i32, (by + bh / 2) as i32);
@@ -2563,6 +2564,7 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
     assert_eq!(b.zc_vig0_rect, Some(SCREEN));
     assert_eq!(b.fb[b.fb_front & 1][(40 * W + 360) as usize], 0x0000_0000, "transparent background restored cleanly after Prompt");
     assert_eq!(b.shown_pixel(360, 40), 0xff11_3355);
+    assert_eq!(b.shown_pixel(360, 2), ui::TRUST_IDLE, "opaque neutral cue on alpha-over-app plane");
     assert_eq!(b.shown_pixel(360, 800), 0xff11_3355);
 
     // 5. Prompt arrives while a `VIG0` flip (`zc_pending`) is still in-flight: must NOT drop Prompt!
@@ -2585,6 +2587,7 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
     assert!(b.fb_pending.is_some(), "buffered Prompt frame must still commit after zc_pending clears");
     assert!(b.vsync(&mut d));
     assert_ne!(b.shown_pixel(360, trusted::PROMPT_Y + 40), 0xff55_6677, "Prompt frame was not dropped");
+    assert_eq!(b.shown_pixel(360, 2), ui::ACCENT, "pending app flip cannot obscure cue");
     // Dismiss `prompt2` so the UI returns to `Mode::App` before section #6.
     b.now += 1_000_000_000;
     b.clock += 1000;

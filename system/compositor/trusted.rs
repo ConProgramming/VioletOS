@@ -19,6 +19,11 @@
 //!   the secret never leave Display, except the secret to Storage.
 
 pub const BAND_H: u32 = 72;
+/// A small opaque edge is always Display's, including when an app draws under the status band.
+/// Violet here identifies trusted system UI; an app cannot paint this exact strip.
+pub const TRUST_STRIP_H: u32 = 8;
+pub const TRUST_STRIP_X0: u32 = 300;
+pub const TRUST_STRIP_X1: u32 = 420;
 pub const WIDTH: u32 = 720;
 pub const HEIGHT: u32 = 1600;
 
@@ -991,8 +996,10 @@ impl Ui {
             return false;
         }
         match &self.prompt {
-            Some(p) if p.pid != a.pid || p.cap != a.cap || p.by != a.by => false,
-            _ => {
+            // A duplicate is harmless. Once shown, the question's entire contents are
+            // immutable until it is answered or withdrawn; an update needs fresh consent.
+            Some(p) => *p == a,
+            None => {
                 self.prompt = Some(a);
                 true
             }

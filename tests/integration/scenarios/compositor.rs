@@ -7,6 +7,7 @@
 use crate::display::{self, scene::H, trusted::BAND_H, ui};
 use crate::kernel::{self, WIDTH};
 use crate::protocol::*;
+use crate::open::sysui::Mode;
 use crate::world::*;
 
 const RED: u32 = 0xffe0_1020;
@@ -151,6 +152,28 @@ fn the_screen_going_off_locks_in_display() {
     crate::open::trusted_ui::screen_on();
     w.settle();
     assert_eq!(w.screen.pixel(45, 805), ui::PANEL, "the lock screen is what comes back");
+}
+
+#[test]
+fn an_interrupted_question_is_cancelled_without_recording_a_user_answer() {
+    let mut w = phone();
+    w.install("myapp", "caps: net\n");
+    let app = w.open_app("myapp");
+    w.present(app, RED);
+    assert!(w.app(app).sys("consent net").starts_with("pending"));
+    w.settle();
+    assert_eq!(w.mode(), Mode::Prompt);
+    let before = crate::open::trusted_ui::with(|s| s.answers);
+    crate::open::trusted_ui::screen_off();
+    crate::open::trusted_ui::screen_on();
+    w.settle();
+    assert_eq!(w.mode(), Mode::App);
+    assert_eq!(crate::open::trusted_ui::with(|s| s.answers), before);
+    assert!(crate::open::trusted_ui::with(|s| s.consent.prompt.is_none()));
+    assert!(w.app(app).sys("consent net").starts_with("pending"), "the next request asks again");
+    w.settle();
+    w.answer_prompt(false);
+    assert_eq!(w.mode(), Mode::App);
 }
 
 #[test]

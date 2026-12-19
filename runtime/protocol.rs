@@ -772,6 +772,8 @@ pub const EV_AGENT_OPEN: u32 = 1024;
 pub const EV_AGENT_AWAY: u32 = 2048;
 /// Display revoked an active screen-share grant (band indicator tap, lock, sleep, etc.).
 pub const EV_SCREEN_REVOKED: u32 = 4096;
+/// A pending question went away without a user answer (SCREEN_SYNC data[16..20] is its pid).
+pub const EV_PROMPT_GONE: u32 = 8192;
 /// Voice glow state flags in SCREEN_SYNC request tail[4].
 pub const VOICE_ACTIVE: u8 = 1;
 pub const VOICE_MUTED: u8 = 2;
