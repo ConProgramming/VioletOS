@@ -3326,6 +3326,7 @@ impl Runtime {
         }
         let mut words = line.split_whitespace();
         match words.next() {
+            Some("background-session") => self.background_command(i, words),
             // Back to the Home app (or, without one, the classic launcher).
             Some("home") => {
                 // set_foreground: the app leaving hears FOCUS_LOST and its grace counts from now.

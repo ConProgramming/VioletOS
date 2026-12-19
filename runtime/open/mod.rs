@@ -94,6 +94,8 @@ pub mod vma;
 pub mod signal;
 pub mod entropy;
 pub mod resume;
+mod background_session;
+mod background;
 /// App memory is the process manager's (component 27, system/procmgr):
 /// memory.rs asks it, under the names procmgr.rs gave the same calls.
 #[path = "memory.rs"]
@@ -336,6 +338,7 @@ pub struct App {
 const RESERVE_PAGES: usize = 32 * sys::MIB_PAGES;
 
 pub struct Runtime {
+    background: background_session::Sessions,
     pub k: Kernel,
     pub pool: Pool,
     pub fs: Files,
@@ -638,6 +641,7 @@ impl Runtime {
             fs,
             store,
             apps: core::array::from_fn(|_| None),
+            background: background_session::Sessions::default(),
             home: None,
             home_tried: false,
             untypeds,
@@ -1346,6 +1350,7 @@ impl Runtime {
         }
         // Its wake lock, if it held one, ends with it.
         powerctl::app_gone(app.pid);
+        self.background_process_gone(app.pid);
         // Any screen share or prompt bound to this process ends with it.
         if trusted_ui::screen_share_app_gone(app.pid) {
             let _ = self.fs.unlink("/tmp/.agent-screen", false);
@@ -2791,6 +2796,7 @@ impl Runtime {
             self.shm_poll();
             // The band, prompts, the passcode pad and the lock screen.
             self.ui_tick(now);
+            self.poll_background(now);
             self.set_tiers();
             self.bench_tick(now);
             self.gesture_tick(now);
@@ -3056,6 +3062,7 @@ impl Runtime {
         use device::Kind::*;
         // A wake lock keeps it running behind, but Cached (powerctl.rs `left_ns`).
         let left_ns = powerctl::left_ns(app.pid, app.used_ns, now);
+        let left_ns = self.background.effective_left(app.pid, left_ns, now, lifecycle::GRACE_NS);
         let sending = self.tx_stats.iter().flatten()
             .any(|t| t.index == i && t.pid == app.pid && (t.pending > 0 || now.wrapping_sub(t.last_ns) < lifecycle::GRACE_NS));
         let reason = app.path == appstore::INSTALLER || sending

@@ -23,6 +23,10 @@ impl Runtime {
         };
         authorize(context,slot).ok()
     }
+    pub(super) fn credential_foreground_ready(&mut self, i:usize)->bool{
+        self.profile(i).origin == policy::Origin::Installed
+            && self.credential_binding(i,"background-session").is_some()
+    }
     pub(super) fn credential_ioctl(&mut self,i:usize,cmd:u32,ptr:Va)->i32{
         let mut frame=match self.rd(i,ptr,abi::APP_FRAME){Some(bytes)=>bytes,None=>return EFAULT};
         let result=(||{

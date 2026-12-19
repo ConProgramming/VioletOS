@@ -909,6 +909,8 @@ impl Runtime {
             } else {
                 note("local mac enroll denied");
             }
+        } else if events & EV_ANSWER != 0 && self.background.pending_for(answered) {
+            self.background.answer(answered, events & EV_ALLOW != 0 && st().front == answered, now);
         } else if events & EV_ANSWER != 0 && st().screen_prompt.as_ref().is_some_and(|(p, _, _)| *p == answered) {
             let (pid, owner, one_shot) = st().screen_prompt.take().unwrap();
             let allow = events & EV_ALLOW != 0;
@@ -1348,6 +1350,26 @@ impl Runtime {
 
 /// Fresh Display gate; the PID is obtained from the trapped app by Runtime.
 pub fn credential_display_ready(pid:u32)->bool {
-    pid!=0 && call(Message::new(EXECUTE, SCREEN_VAULT_QUERY, 0).with_arg(pid)).op==OK
+    pid!=0 && call(Message::new(EXECUTE, SCREEN_VAULT_QUERY, VAULT_QUERY_FOREGROUND).with_arg(pid)).op==OK
 }
 pub fn credential_cable()->bool { st().usb || cable_touched(sys::now_ns()) }
+
+/// Awake, unlocked Display with authenticated Storage. No process is granted
+/// a vault unwrap by this activity query.
+pub fn credential_activity_ready()->bool {
+    call(Message::new(EXECUTE, SCREEN_VAULT_QUERY, VAULT_QUERY_ACTIVITY)).op==OK
+}
+impl Runtime {
+    pub(super) fn request_background_prompt(&mut self, i:usize, pid:u32)->bool {
+        if st().consent.prompt.is_some() || st().asked.is_some()
+            || st().screen_prompt.is_some() || st().enroll_prompt.is_some() { return false; }
+        let (title, installed) = self.app_title(i);
+        let mut m = Message::new(EXECUTE, SCREEN_PROMPT, sysui::CAP_BACKGROUND_SESSION).with_arg(pid);
+        put_title(&mut m, &title);
+        m.tail[0] = installed as u8;
+        call(m).op == OK
+    }
+}
+pub(super) fn withdraw_background_prompt(pid:u32) {
+    call(Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(pid));
+}

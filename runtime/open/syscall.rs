@@ -211,6 +211,9 @@ impl Runtime {
         // Apply any pending VM snapshot resume entropy + wall clock before any
         // syscall (getrandom, clock_gettime, /dev/urandom) executes.
         self.poll_resume_info();
+        // A background lease is deliberately narrower than the vault. Reap
+        // its owner before serving a trapped call if the trusted gate closed.
+        if self.background_call_revoked(i) { return; }
         // When calls arrive is a little unpredictable: it goes into the random generator.
         self.entropy.stir(sys::counter() as u32);
         // An app the lifecycle froze: a thread that called before it was
@@ -232,7 +235,10 @@ impl Runtime {
             t.sig.held_call = false;
         }
         // A frozen app's thread that reached here before it was suspended waits too.
-        let outcome = if self.apps[i].as_ref().map_or(false, |a| a.frozen.is_some()) {
+        let outcome = if self.apps[i].as_ref().is_some_and(|a| self.background.active_for(a.pid))
+            && !super::background_session::allows_process_call(number, mrs[0]) {
+            Done(EACCES)
+        } else if self.apps[i].as_ref().map_or(false, |a| a.frozen.is_some()) {
             Block(Wait::Frozen, None)
         } else if self.family_frozen(i) {
             // Violet Shield froze another process of its owner (a fork):

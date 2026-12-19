@@ -1178,7 +1178,7 @@ impl Display {
                     // The Bluetooth service asks for its own pairings: a
                     // pairing prompt from the Open Runtime is a forgery.
                     false
-                } else if trusted::is_screen_share_cap(m.value) && !self.screen_share_prompt_allowed(m.arg) {
+                } else if (trusted::is_screen_share_cap(m.value) || m.value == trusted::CAP_BACKGROUND_SESSION) && !self.screen_share_prompt_allowed(m.arg) {
                     false
                 } else {
                     let name = m.text();
@@ -1245,11 +1245,14 @@ impl Display {
             }
             SCREEN_VAULT_QUERY => {
                 let p=&self.ui.pass;
-                if self.vault_ready && p.opened && !p.locked && p.step.is_none()
-                    && self.focused && !self.off && self.ui.mode()==Mode::App
-                    && self.front_pid!=0 && self.front_pid==m.arg && m.value==0 {
-                    Message::result(0)
-                } else { Message::error(DENIED) }
+                let ready = self.vault_ready && p.opened && !p.locked && p.step.is_none()
+                    && self.focused && !self.off && self.ui.mode()==Mode::App;
+                let caller_ok = match m.value {
+                    VAULT_QUERY_FOREGROUND => self.front_pid != 0 && self.front_pid == m.arg,
+                    VAULT_QUERY_ACTIVITY => m.arg == 0,
+                    _ => false,
+                };
+                if ready && caller_ok { Message::result(0) } else { Message::error(DENIED) }
             }
             SCREEN_FP => {
                 if self.ui.pass.locked || self.ui.pass.step.is_some() {
@@ -2340,6 +2343,8 @@ impl Display {
                         self.revoke_screen_share(false);
                     }
                 }
+                let allow = allow && (cap != trusted::CAP_BACKGROUND_SESSION
+                    || (self.screen_share_prompt_allowed(pid) && self.vault_ready && self.ui.pass.opened));
                 self.events |= EV_ANSWER | if allow { EV_ALLOW } else { 0 };
                 self.answered = pid;
             }
@@ -2352,7 +2357,7 @@ impl Display {
             self.bt_state = PROMPT_GONE;
         }
         // Screen-share prompts stay bound to the foreground app while unlocked and awake.
-        if let Some(p) = self.ui.prompt.filter(|p| p.by == 0 && trusted::is_screen_share_cap(p.cap)) {
+        if let Some(p) = self.ui.prompt.filter(|p| p.by == 0 && (trusted::is_screen_share_cap(p.cap) || p.cap == trusted::CAP_BACKGROUND_SESSION)) {
             if !self.screen_share_prompt_allowed(p.pid) {
                 self.ui.withdraw(p.pid);
             }

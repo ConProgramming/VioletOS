@@ -16,6 +16,10 @@ use engine::decide as policy;
 mod fs;
 #[path = "../sysui.rs"]
 mod sysui;
+#[path = "../lifecycle.rs"]
+mod lifecycle;
+#[path = "../background_session.rs"]
+mod background_session;
 /// The errors fs.rs names (runtime/open/syscall.rs).
 mod syscall {
     pub const ENOENT: i32 = -2;
@@ -465,4 +469,24 @@ fn built_in_manifests_grant_what_the_apps_use() {
     // Settings reaches its saved networks; Home does not.
     assert_eq!(path_rule("settings", &settings, "/data/networks", true), Ok(()));
     assert_eq!(path_rule("home", &home, "/data/networks", false), Err(ENOENT));
+}
+
+#[test]
+fn authorized_background_holds_only_cached_state_until_revocation() {
+    use background_session::{Principal, Sessions, Revocation, revocation, LEASE_NS};
+    use lifecycle::{Facts, Pressure, State, next_state, GRACE_NS};
+    let owner = Principal { pid: 41, digest: [3; 32] };
+    let mut sessions = Sessions::default();
+    assert!(sessions.begin(owner, 1));
+    assert!(sessions.answer(owner.pid, true, 2));
+    assert!(sessions.activate(owner, true, 3));
+    let now = 200_000_000_000;
+    let facts = Facts { left_ns: sessions.effective_left(owner.pid, 1, now, GRACE_NS), ..Default::default() };
+    assert_eq!(next_state(&facts, now, Pressure::Normal), State::Cached);
+    assert_eq!(next_state(&Facts::default(), now, Pressure::Normal), State::Frozen);
+    assert_eq!(next_state(&facts, now, Pressure::Low), State::Frozen);
+    let lease = sessions.lease().unwrap();
+    assert_eq!(revocation(lease, now, true, true, false, false, false), Revocation::End);
+    assert_eq!(revocation(lease, now, true, false, false, true, false), Revocation::End);
+    assert_eq!(revocation(lease, LEASE_NS + 3, true, true, false, true, false), Revocation::End);
 }

@@ -67,6 +67,8 @@ pub const CAP_OWNER_TRY: u32 = 1 << 18;
 pub const CAP_OS_KEEP: u32 = 1 << 19;
 /// Not a capability: turning USB access on. Display words it and Storage keeps the answer.
 pub const CAP_USB: u32 = 1 << 20;
+/// Ephemeral foreground-approved background session; not a persisted capability.
+pub const CAP_BACKGROUND_SESSION: u32 = 1 << 21;
 pub const PAIR_NUMERIC: u8 = 1;
 pub const PAIR_JUST_WORKS: u8 = 2;
 pub const PAIR_PASSKEY: u8 = 3;
@@ -85,6 +87,7 @@ pub fn cap_words(cap: u32) -> Option<&'static str> {
         CAP_LOCATION => "use where you are",
         CAP_SCREEN_ONCE => "share this screen once",
         CAP_SCREEN_APP => "share this app's screen",
+        CAP_BACKGROUND_SESSION => "stay connected while unlocked",
         _ => return None,
     })
 }

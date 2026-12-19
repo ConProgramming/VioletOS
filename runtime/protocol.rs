@@ -665,6 +665,10 @@ pub const SCREEN_OS_BACK: u32 = 0x5c0f;
 pub const SCREEN_USB: u32 = 0x5c10;
 /// Fresh app credential authorization from trusted Display.
 pub const SCREEN_VAULT_QUERY: u32 = 0x5c11;
+/// Value selectors. Activity returns only whether Display is awake and unlocked;
+/// it never permits a background app's vault key ioctl.
+pub const VAULT_QUERY_FOREGROUND: u32 = 0;
+pub const VAULT_QUERY_ACTIVITY: u32 = 1;
 /// What Display says a computer on the cable may do, in one word of its
 /// status page: USB_TAG and the USB_* bits. Each bit is a permission, so a
 /// blank page, a word from something else or a Display that has not got there
