@@ -29,6 +29,46 @@ fn frames() -> u32 {
 }
 
 #[test]
+fn trust_idle_matches_every_shipped_theme_through_the_prompt_scrim() {
+    use crate::open::sysui::resolve_band_look;
+    let _w = phone();
+    let themes = ["ivory", "signal", "grey", "paper", "sand", "sage", "slate", "concrete",
+        "fog", "ash", "bone", "neutral", "aluminium", "anthracite", "plan", "navy",
+        "internet", "print", "mint", "fern", "celadon", "studio"];
+    let grounds = [None, Some("0"), Some("50"), Some("100"), Some("200"), Some("300"),
+        Some("400"), Some("500"), Some("600"), Some("700"), Some("800"), Some("850"),
+        Some("900"), Some("950")];
+    let mut looks = 0;
+    display::with(|_, board| {
+        for theme in themes {
+            for form in ["faceplate", "studio"] {
+                for appearance in ["light", "dark"] {
+                    for depth in ["deep", "lifted"] {
+                        for ground in grounds {
+                            let look = resolve_band_look(Some(form), Some(theme), Some(appearance),
+                                ground, None, Some(depth), false);
+                            let bg = look.ground.expect("shipped theme has a ground");
+                            looks += 1;
+                            assert_eq!(ui::trust_idle(look.studio, Some(bg)), bg,
+                                "{theme}/{form}/{appearance}/{depth}/{ground:?}");
+                            // Both normal composition and every integer weight of
+                            // the Studio prompt's 18% scrim must remain seamless.
+                            for dim in 0..=46 {
+                                let mut pen = ui::Pen::new(board, display::scene::Rect::new(360, 2, 361, 3));
+                                ui::trust_idle_strip(&mut pen, look.studio, Some(bg), dim);
+                                assert_eq!(board.screen[2 * WIDTH + 360], ui::scrim_pixel(bg, dim),
+                                    "{theme}/{form}/{appearance}/{depth}/{ground:?}, scrim={dim}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+    assert_eq!(looks, 2464);
+}
+
+#[test]
 fn an_open_apps_frame_is_composed_by_display_below_the_band() {
     let mut w = phone();
     let probe = w.open_app("probe");

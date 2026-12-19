@@ -1558,9 +1558,14 @@ fn header_uses_each_corners_background_and_reserves_contrast_on_orange() {
         ui::HeaderColors::INITIAL, true, Some(0xffffffff));
     assert!(ui::luma(split.left) > 200 && ui::luma(split.right) < 60);
     assert_eq!(split.fade, None);
+    assert_eq!(split.uniform_ground, None);
     let orange = ui::header_colors(|_, _| 0xffff5a14, split, true, None);
     assert_ne!(orange.accent, 0xffff5a14);
     assert_eq!(orange.fade, None);
+    assert_eq!(orange.uniform_ground, Some(0xffff5a14));
+    let mixed_center = ui::header_colors(|x, _| if x < 360 { 0xff000000 } else { 0xffffffff },
+        ui::HeaderColors::INITIAL, true, None);
+    assert_eq!(mixed_center.uniform_ground, None);
 }
 
 #[test]
@@ -1747,7 +1752,7 @@ fn copied_app_damage_still_repaints_header_without_copying_it_bare() {
     p.surface.fill(0xff00_0000);
     show(&mut d, &mut p, Rect::new(0, 0, W, BAND_H));
     assert_eq!(p.put_rows - before, BAND_H as u64);
-    assert_eq!(p.pixel(360, 6), ui::BAND_BG);
+    assert_eq!(p.pixel(360, 6), 0xff00_0000);
     assert_eq!(p.pixel(200, 6), 0xff00_0000);
     assert!(!d.comp.top_wanted);
     let before = p.put_rows;
@@ -4600,6 +4605,8 @@ fn idle_trust_pixels_follow_only_safe_system_ground_and_cannot_be_spoofed() {
         for (ground, expected) in [
             (0xffff_ffff, 0xffff_ffff),
             (0xff0f_0f0f, 0xff0f_0f0f),
+            (0xffc5_d2ea, 0xffc5_d2ea), // Navy
+            (0xffaf_c6fe, 0xffaf_c6fe), // Internet
             (ui::ACCENT, 0xffff_ffff),
             (0xffc9_aafe, 0xffff_ffff),
             (0xffd1_c5fe, 0xffff_ffff),
@@ -4630,6 +4637,68 @@ fn idle_trust_pixels_follow_only_safe_system_ground_and_cannot_be_spoofed() {
 
 #[cfg(band_over_app)]
 #[test]
+fn uniform_custom_app_background_blends_but_cannot_draw_the_active_marker() {
+    {
+        let (mut d, mut p) = phone(None);
+        let dark = 0xff0f_0f0f;
+        let mut theme = Message::new(EXECUTE, SCREEN_SYNC,
+            SYNC_FOCUSED | SYNC_APP | sync_ground_bits(dark));
+        theme.put_text(b"Notes");
+        theme.tail[7] = 2;
+        call(&mut d, &mut p, theme);
+        pass(&mut d, &mut p, 100);
+        for (surface, idle) in [(0xffff_ffff, 0xffff_ffff), (0xff00_0000, dark),
+            (0xff12_3456, 0xff12_3456), (ui::ACCENT, dark)] {
+            p.surface.fill(surface);
+            assert_eq!(show(&mut d, &mut p, Rect::new(0, 0, W, H)).op, OK);
+            pass(&mut d, &mut p, 100);
+            for y in 0..trusted::TRUST_STRIP_H {
+                for x in trusted::TRUST_STRIP_X0..trusted::TRUST_STRIP_X1 {
+                    assert_eq!(p.pixel(x, y), idle, "surface={surface:#x}");
+                }
+            }
+            if surface != ui::ACCENT {
+                let neighbor = p.pixel(298, 2);
+                assert!([0, 8, 16].iter().all(|shift|
+                    ((neighbor >> shift) & 255).abs_diff((idle >> shift) & 255) <= 2),
+                    "uniform surface has a visible seam: {surface:#x}, {neighbor:#x}, {idle:#x}");
+            }
+        }
+        // Try the exact active shape on an otherwise white app surface. The
+        // entire cue still has the single matching idle color.
+        p.surface.fill(0xffff_ffff);
+        for y in 0..trusted::TRUST_STRIP_H {
+            for x in trusted::TRUST_STRIP_X0..trusted::TRUST_STRIP_X1 {
+                p.surface[(y * W + x) as usize] = if y < 6 { ui::ACCENT } else { ui::BG };
+            }
+        }
+        show(&mut d, &mut p, Rect::new(0, 0, W, H));
+        pass(&mut d, &mut p, 100);
+        for y in 0..trusted::TRUST_STRIP_H {
+            for x in trusted::TRUST_STRIP_X0..trusted::TRUST_STRIP_X1 {
+                assert_eq!(p.pixel(x, y), 0xffff_ffff);
+            }
+        }
+    }
+}
+
+#[test]
+fn two_tone_trust_cue_provides_contrast_on_light_and_dark_surfaces() {
+    fn luminance(color: u32) -> f64 {
+        let linear = |shift: u32| {
+            let s = ((color >> shift) & 255) as f64 / 255.0;
+            if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0)
+    }
+    // With two luminances separated by at least 9:1, any uniform adjacent
+    // luminance has at least 3:1 contrast to one of the two marker colors.
+    let separation = (luminance(ui::ACCENT) + 0.05) / (luminance(ui::BG) + 0.05);
+    assert!(separation >= 9.0, "contrast separation {separation}");
+}
+
+#[cfg(band_over_app)]
+#[test]
 fn in_studio_dark_a_prompt_keeps_light_band_ink() {
     let status: u32 = (1 << 31) | (3 * 60 + 28) | (1 << 17) | (87 << 18);
     let (mut d, mut p) = phone(None);
@@ -4652,6 +4721,48 @@ fn in_studio_dark_a_prompt_keeps_light_band_ink() {
     assert!(bright > 150, "Studio dark prompt band must keep light ink ({bright})");
     pass(&mut d, &mut p, 1000);
     assert_eq!(p.pixel(360, 2), ui::ACCENT, "the settled prompt shows violet");
+}
+
+#[cfg(band_over_app)]
+#[test]
+fn idle_cue_blends_with_the_same_scrim_during_prompt_motion() {
+    for (ground, surface) in [(0xffff_ffff, 0xffff_ffff), (0xff0f_0f0f, 0xff0f_0f0f),
+        (0xffc5_d2ea, 0xffc5_d2ea), (0xffaf_c6fe, 0xffaf_c6fe), (0xff0f_0f0f, 0xffff_ffff)] {
+        let (mut d, mut p) = phone(None);
+        p.surface.fill(surface);
+        show(&mut d, &mut p, Rect::new(0, 0, W, H));
+        let mut sync = Message::new(EXECUTE, SCREEN_SYNC,
+            SYNC_FOCUSED | SYNC_APP | sync_ground_bits(ground));
+        sync.put_text(b"Notes");
+        sync.tail[7] = 2;
+        call(&mut d, &mut p, sync);
+        pass(&mut d, &mut p, 100);
+        assert_eq!(p.pixel(360, 2), p.pixel(298, 2));
+        let mut ask = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_LOCATION).with_arg(321);
+        ask.put_text(b"Notes");
+        assert_eq!(call(&mut d, &mut p, ask).op, OK);
+        let mut neutral_frames = 0;
+        for _ in 0..100 {
+            p.now += 16_700_000;
+            d.tick(&mut p);
+            if p.pixel(360, 2) == ui::ACCENT {
+                assert_eq!(p.pixel(360, 7), ui::BG);
+                break;
+            }
+            neutral_frames += 1;
+            assert_eq!(p.pixel(360, 2), p.pixel(298, 2), "entrance seam on {ground:#x}");
+        }
+        assert!(neutral_frames > 0, "the genuine marker must wait for settled motion");
+        assert_eq!(p.pixel(360, 2), ui::ACCENT);
+        let [x, y, w, h] = trusted::studio_rect(trusted::DENY);
+        let _ = tap(&mut d, &mut p, (x + w / 2) as i32, (y + h / 2) as i32);
+        for _ in 0..60 {
+            p.now += 16_700_000;
+            d.tick(&mut p);
+            assert_eq!(p.pixel(360, 2), p.pixel(298, 2), "departure seam on {ground:#x}");
+        }
+        assert_eq!(p.pixel(360, 2), surface);
+    }
 }
 
 // Mission #206: exercise the real Display request handler with an app surface that
@@ -4682,7 +4793,8 @@ fn trusted_prompt_cue_and_controls_survive_app_present_floods() {
             assert_eq!(mode(&mut d, &mut p), Mode::Prompt);
             for y in 0..trusted::TRUST_STRIP_H {
                 for x in trusted::TRUST_STRIP_X0..trusted::TRUST_STRIP_X1 {
-                    assert_eq!(p.pixel(x, y), ui::ACCENT, "layer={layer} studio={studio}");
+                    let expected = if studio && y >= trusted::TRUST_STRIP_H - 2 { ui::BG } else { ui::ACCENT };
+                    assert_eq!(p.pixel(x, y), expected, "layer={layer} studio={studio}");
                 }
             }
             let btn = |b| if studio { trusted::studio_rect(b) } else { trusted::prompt_rect(b) };
@@ -4715,7 +4827,8 @@ fn trusted_prompt_cue_and_controls_survive_app_present_floods() {
             assert_eq!(u32::from_le_bytes(answer.data[..4].try_into().unwrap()), 321);
             assert_eq!(sync(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "Notes").arg & EV_ANSWER, 0);
             pass(&mut d, &mut p, 1000);
-            assert_eq!(p.pixel(360, 2), ui::BAND_BG);
+            let idle = if cfg!(band_over_app) && !layer { p.pixel(298, 2) } else { ui::BAND_BG };
+            assert_eq!(p.pixel(360, 2), idle);
         }
     }
 }

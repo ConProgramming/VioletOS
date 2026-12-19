@@ -408,23 +408,64 @@ fn lamps<B: Hardware>(p: &mut Pen<B>, indicators: u32, mic_x: u32, cam_x: u32) {
     }
 }
 
-/// The protected cue's idle paint comes from the system status band's theme,
-/// never from the app surface. Reserve the violet hue even if a theme ground
-/// happens to resemble the active accent. Keep the idle paint fully opaque.
+/// Reserve the system's violet family. The red/green test distinguishes it
+/// from the blue Navy and Internet theme grounds, including under the scrim.
+fn trust_violet(color: u32) -> bool {
+    let r = (color >> 16) & 255;
+    let g = (color >> 8) & 255;
+    let b = color & 255;
+    r + 4 >= g && b > g + 20
+        && [0, 8, 16].iter().all(|shift| ((color >> shift) & 255).abs_diff((ACCENT >> shift) & 255) <= 64)
+}
+
+/// The protected cue's default idle paint comes from the system status band's
+/// theme. Even an unexpected violet-like ground uses the existing neutral
+/// white Studio ground instead.
 pub fn trust_idle(studio: bool, ground: Option<u32>) -> u32 {
-    let bg = status_band::background(studio, ground);
-    let g = (bg >> 8) & 255;
-    let b = bg & 255;
-    let violet = b > g + 20
-        && [0, 8, 16].iter().all(|shift| ((bg >> shift) & 255).abs_diff((ACCENT >> shift) & 255) <= 64);
-    if violet { 0xffff_ffff } else { bg }
+    let color = status_band::background(studio, ground);
+    if trust_violet(color) { status_band::background(true, None) } else { color }
+}
+
+/// A uniform background under Studio's translucent header may be used to
+/// blend the invisible idle cue into a custom app's surface. The compositor
+/// repaints every protected pixel opaquely and rejects violet-like samples.
+/// A uniform idle color cannot reproduce the active two-color marker.
+pub fn trust_background(studio: bool, ground: Option<u32>, sampled: Option<u32>) -> u32 {
+    sampled.map(|color| 0xff00_0000 | color).filter(|color| !trust_violet(*color))
+        .unwrap_or_else(|| trust_idle(studio, ground))
+}
+
+/// Apply the same integer black scrim as the system prompt animation.
+#[inline]
+pub fn scrim_pixel(pixel: u32, dim: u32) -> u32 {
+    let weight = 256 - dim.min(256);
+    let ch = |s: u32| ((((pixel >> s) & 255) * weight) >> 8) << s;
+    0xff00_0000 | ch(16) | ch(8) | ch(0)
+}
+
+/// The idle cue stays opaque through the prompt's entrance and departure, and
+/// receives exactly the same scrim as the ordinary system theme.
+pub fn trust_idle_strip<B: Hardware>(p: &mut Pen<B>, studio: bool, ground: Option<u32>, dim: u32) {
+    let color = scrim_pixel(trust_idle(studio, ground), dim);
+    let color = if trust_violet(color) { scrim_pixel(status_band::background(true, None), dim) } else { color };
+    p.rect(trusted::TRUST_STRIP_X0, 0, trusted::TRUST_STRIP_X1 - trusted::TRUST_STRIP_X0,
+        trusted::TRUST_STRIP_H, color);
 }
 
 /// Paint the exact reserved location on every composition path, including
-/// the transparent hardware overlay. Only a settled genuine prompt uses violet.
+/// the transparent hardware overlay. A real settled Studio prompt uses the
+/// existing violet accent and one logical pixel of dark system ink for contrast
+/// on both light and dark backgrounds, inside the same protected rectangle.
 pub fn trust_strip<B: Hardware>(p: &mut Pen<B>, system: bool, studio: bool, ground: Option<u32>) {
+    if !system {
+        trust_idle_strip(p, studio, ground, 0);
+        return;
+    }
+    let edge = 2;
     p.rect(trusted::TRUST_STRIP_X0, 0, trusted::TRUST_STRIP_X1 - trusted::TRUST_STRIP_X0,
-        trusted::TRUST_STRIP_H, if system { ACCENT } else { trust_idle(studio, ground) });
+        trusted::TRUST_STRIP_H - edge, ACCENT);
+    p.rect(trusted::TRUST_STRIP_X0, trusted::TRUST_STRIP_H - edge,
+        trusted::TRUST_STRIP_X1 - trusted::TRUST_STRIP_X0, edge, BG);
 }
 
 /// The band while system UI is up: the accent colour no app can put there

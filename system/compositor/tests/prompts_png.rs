@@ -249,6 +249,7 @@ fn trusted_prompt_illustration() {
     let reference = (2 * W + 360) as usize;
     assert_eq!(normal.px[reference], 0xffff_ffff);
     assert_eq!(genuine.px[reference], ui::ACCENT);
+    assert_eq!(genuine.px[(7 * W + 360) as usize], ui::BG);
 }
 
 #[test]

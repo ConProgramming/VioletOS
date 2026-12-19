@@ -3097,6 +3097,8 @@ impl Display {
                 return resolve(s);
             }
         }
+        // The center sample excludes the protected top eight rows, even in
+        // the legacy copy path. A mixed header falls back to the system ground.
         resolve(hw.scanout())
     }
 
@@ -3225,7 +3227,8 @@ impl Display {
             }
             if y < trusted::TRUST_STRIP_H {
                 let mut pen = Pen { hw: &mut *hw, clip, row: Some((y, &mut row[..])) };
-                ui::trust_strip(&mut pen, false, self.band.studio, self.band.ground);
+                let ground = ui::trust_background(self.band.studio, self.band.ground, j.palette.uniform_ground);
+                ui::trust_strip(&mut pen, false, self.band.studio, Some(ground));
             }
             hw.put_row(y, a, &row[a as usize..b as usize]);
         } else if j.alpha_overlay && self.droplet.lip_p().is_some() && !j.top && y >= j.band_rows && j.now && !self.edge.visible() && j.dn.is_none() {
@@ -3293,7 +3296,9 @@ impl Display {
             ui::paint_header(pen, self.band.status, self.band.indicators, &j.voice, j.palette, self.band.studio, self.band.ground);
         }
         if y < trusted::TRUST_STRIP_H {
-            ui::trust_strip(pen, false, self.band.studio, self.band.ground);
+            let sampled = if j.launching { j.palette.uniform_ground } else { j.palette.fade.or(j.palette.uniform_ground) };
+            let ground = ui::trust_background(self.band.studio, self.band.ground, sampled);
+            ui::trust_strip(pen, false, self.band.studio, Some(ground));
         }
     }
 
@@ -3366,6 +3371,7 @@ impl Display {
         let lift = ((1.0 - p) * H.saturating_sub(top) as f32 + 0.5) as u32;
         // the scrim: black at 18 % of the way there, as an integer weight of 256
         let dim = (p * ASK_SCRIM * 256.0 + 0.5) as u32;
+        let idle_ground = ui::trust_background(true, self.band.ground, self.palette.uniform_ground);
         let (status, indicators) = (self.band.status, self.band.indicators);
         let t0 = hw.ticks();
         let mut y = 0;
@@ -3380,8 +3386,7 @@ impl Display {
                 }
                 if dim > 0 {
                     for px in row.iter_mut() {
-                        let ch = |s: u32| ((((*px >> s) & 255) * (256 - dim)) >> 8) << s;
-                        *px = 0xff00_0000 | ch(16) | ch(8) | ch(0);
+                        *px = ui::scrim_pixel(*px, dim);
                     }
                 }
                 if r < BAND_H {
@@ -3389,7 +3394,7 @@ impl Display {
                     let mut pen = Pen { hw: &mut *hw, clip: Rect::new(0, r, W, r + 1), row: Some((r, &mut row[..])) };
                     ui::band_system_on(&mut pen, Mode::Prompt, indicators, status, true, self.band.ground);
                     if leaving || !still {
-                        ui::trust_strip(&mut pen, false, true, self.band.ground);
+                        ui::trust_idle_strip(&mut pen, true, Some(idle_ground), dim);
                     }
                 }
                 hw.put_row(r, 0, &row[..]);
