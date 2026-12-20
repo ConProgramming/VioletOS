@@ -429,6 +429,8 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             "-Cpanic=abort",
             "-Copt-level=s" if name == "open" and arch == "aarch64" and target == "moto" else
             "-Copt-level=z" if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files")
+            # Keep the credential-aware Storage image within QEMU's root stack budget, as on the handsets.
+            or (target == "qemu" and arch == "aarch64" and name == "storage")
             # Preview draws the full handset overlay. Use the same size profile as
             # the Play display to keep the catalog inside the QEMU root window.
             or (target == "qemu" and name == "display" and env_snapshot.get("VIOLET_PHONE_BAND") == "1")
