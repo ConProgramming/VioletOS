@@ -1,7 +1,7 @@
 use std::io;
 use violet_rune::{
     Backend, CpuBackend, EventResult, FallbackBackend, Frame, H, Input, W, render_cpu,
-    render_pixels, render_with,
+    render_pixels, render_pixels_with, render_with,
     rune_core::color::Color,
     rune_runtime::{Cx, El, Env, col, el, text},
     runtime,
@@ -202,6 +202,38 @@ fn fallback_paints_identical_cpu_frame() {
         .is_err()
     );
     assert!(render_cpu(&mut rt, &mut target, f64::NAN, Color::srgb(BG)).is_err());
+}
+
+struct LimitedBackend<'a>(&'a std::cell::Cell<usize>);
+
+impl Backend for LimitedBackend<'_> {
+    fn render(&mut self, frame: &Frame<'_>, target: &mut [u8]) -> io::Result<()> {
+        self.0.set(self.0.get() + 1);
+        if self.0.get() == 1 {
+            target.fill(0xff);
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "unsupported scene"));
+        }
+        CpuBackend.render(frame, target)
+    }
+}
+
+#[test]
+fn embedded_backend_retries_after_unsupported_scene() {
+    let mut rt = runtime(State::default(), view, Env::new(false, 1.0));
+    let mut pixels = vec![0; (W * H) as usize];
+    let mut expected = pixels.clone();
+    render_pixels(&mut rt, &mut expected, 0.0, Color::srgb(BG)).unwrap();
+    let calls = std::cell::Cell::new(0);
+    let mut backend = FallbackBackend::new(LimitedBackend(&calls));
+    render_pixels_with(&mut rt, &mut pixels, 0.0, Color::srgb(BG), &mut backend).unwrap();
+    assert_eq!(pixels, expected);
+    assert!(!backend.using_cpu());
+    render_pixels_with(&mut rt, &mut pixels, 0.0, Color::srgb(BG), &mut backend).unwrap();
+    assert_eq!(pixels, expected);
+    assert!(!backend.using_cpu());
+    // The first call can fail only because this particular scene is unsupported.
+    // Ensure a later frame actually reaches the accelerator again.
+    assert_eq!(calls.get(), 2);
 }
 
 #[test]

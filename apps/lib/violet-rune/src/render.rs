@@ -70,8 +70,8 @@ impl Backend for CpuBackend {
     }
 }
 
-/// Attempt a supplied accelerator once, then use CPU on error. Explicitly
-/// retrying the primary avoids a failing backend stalling every animation.
+/// Use CPU for a frame an accelerator cannot represent. Other accelerator
+/// errors switch to CPU until the caller explicitly retries the primary.
 pub struct FallbackBackend<B> {
     primary: B,
     using_cpu: bool,
@@ -85,6 +85,7 @@ impl<B> FallbackBackend<B> {
         }
     }
 
+    /// Whether an accelerator failure has disabled the primary until retry.
     pub fn using_cpu(&self) -> bool {
         self.using_cpu
     }
@@ -97,10 +98,11 @@ impl<B> FallbackBackend<B> {
 impl<B: Backend> Backend for FallbackBackend<B> {
     fn render(&mut self, frame: &Frame<'_>, target: &mut [u8]) -> io::Result<()> {
         if !self.using_cpu {
-            if self.primary.render(frame, target).is_ok() {
-                return Ok(());
+            match self.primary.render(frame, target) {
+                Ok(()) => return Ok(()),
+                Err(error) if error.kind() == ErrorKind::Unsupported => {}
+                Err(_) => self.using_cpu = true,
             }
-            self.using_cpu = true;
         }
         // A failed accelerator may have written partial bytes. CPU recomputes
         // the frame from its clear colour and resolved scene.
@@ -152,7 +154,19 @@ pub fn render_pixels<S: 'static>(
     dt: f64,
     clear: Color,
 ) -> io::Result<()> {
-    render_with(rt, bytes(pixels)?, dt, clear, &mut CpuBackend)
+    render_pixels_with(rt, pixels, dt, clear, &mut CpuBackend)
+}
+
+/// Render an existing Violet pixel canvas through the caller's selected
+/// backend, including the same CPU fallback used by the standalone runner.
+pub fn render_pixels_with<S: 'static>(
+    rt: &mut Runtime<S>,
+    pixels: &mut [u32],
+    dt: f64,
+    clear: Color,
+    backend: &mut impl Backend,
+) -> io::Result<()> {
+    render_with(rt, bytes(pixels)?, dt, clear, backend)
 }
 
 pub(crate) fn render_canvas<S: 'static>(
@@ -168,7 +182,7 @@ pub(crate) fn render_canvas<S: 'static>(
             "unexpected Violet canvas geometry",
         ));
     }
-    render_with(rt, bytes(&mut canvas.px)?, dt, clear, backend)
+    render_pixels_with(rt, &mut canvas.px, dt, clear, backend)
 }
 
 fn bytes(pixels: &mut [u32]) -> io::Result<&mut [u8]> {

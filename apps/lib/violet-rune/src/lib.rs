@@ -6,7 +6,8 @@ pub mod semantics;
 
 pub use input::{EventResult, Input};
 pub use render::{
-    Backend, CpuBackend, FallbackBackend, Frame, render_cpu, render_pixels, render_with,
+    Backend, CpuBackend, FallbackBackend, Frame, render_cpu, render_pixels, render_pixels_with,
+    render_with,
 };
 pub use rune_core;
 pub use rune_runtime;

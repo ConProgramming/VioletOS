@@ -113,7 +113,9 @@ An app with its own account or asynchronous engine, such as a chat client,
 can own its engine and create a Rune runtime using `runtime`. It can drive
 that runtime with `Input` or its own tailored controller and rasterize on
 the shared Violet Canvas through `render_cpu` (bytes) or `render_pixels`
-(0xAARRGGBB device pixels). The adapter consumes Violet's existing event ABI
+(0xAARRGGBB device pixels). Embedded applications can select their own
+backend with `render_with` (bytes) or `render_pixels_with` (device pixels).
+The adapter consumes Violet's existing event ABI
 through the public `violet::Event` and `Screen` types. Focus loss cancels an
 active touch and suspends the render loop; the next focus gain repaints.
 Settled foreground views sleep until input or a Rune timer wakes them.
@@ -145,8 +147,9 @@ Violet screens without a GPU service. `Backend` is a narrow synchronous
 rasterizer for a borrowed resolved Rune `Frame`, including atlas data and
 the instance tree at the pinned revision. It must write a complete
 BGRA8888 target before returning success. `FallbackBackend` selects CPU
-when an accelerator fails and reuses the same retained runtime, input and
-metadata. A caller can explicitly re-enable the primary. Unsupported CPU
+for an unsupported accelerator scene and tries the primary again on the next
+frame. Other accelerator errors disable it until the caller explicitly retries.
+Both paths reuse the same retained runtime, input and metadata. Unsupported CPU
 effects return an error so a malformed or incomplete frame is not presented.
 
 The existing Mac Metal transport proof can be implemented behind that
