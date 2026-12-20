@@ -93,7 +93,7 @@ pub fn cap_words(cap: u32) -> Option<&'static str> {
         CAP_SCREEN_ONCE => "share this screen once",
         CAP_SCREEN_APP => "share this app's screen",
         CAP_BACKGROUND_SESSION => "stay connected while unlocked",
-        CAP_BACKGROUND_LOCKED_SESSION => "keep messaging keys active while locked",
+        CAP_BACKGROUND_LOCKED_SESSION => "keep message keys while locked",
         _ => return None,
     })
 }
