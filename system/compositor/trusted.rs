@@ -84,7 +84,7 @@ pub const PAIR_PASSKEY: u8 = 3;
 pub fn cap_words(cap: u32) -> Option<&'static str> {
     Some(match cap {
         CAP_INSTALL_APPS => "install apps",
-        CAP_CREDENTIAL_MIGRATION => "move protected data to its new version",
+        CAP_CREDENTIAL_MIGRATION => "keep protected data when updated",
         CAP_NET => "use the internet",
         CAP_MIC => "use the microphone",
         CAP_CAMERA => "use the camera",
