@@ -126,5 +126,77 @@ class ListenerConnectionTest(unittest.TestCase):
             runtime.stop()
 
 
+@unittest.skipUnless(np, "needs numpy")
+class SelfEchoWiringTest(unittest.TestCase):
+    """The listener says which speech began under Violet's voice. It needs arrays; the speaker's side and
+    the window itself are tested without numpy (test_mac_typed_audio.py, test_selfecho.py)."""
+
+    def _listener(self):
+        from violet_voice.bus import Bus
+        from violet_voice.listener import Listener
+        from violet_voice.runtime import Runtime
+
+        runtime = Runtime(gpu=False)
+        self.addCleanup(runtime.stop)
+        models = Mock()
+        models.call.return_value = {"deltas": [], "pending": False, "queued": 0, "text": "", "probability": 0.0}
+        events = []
+        listener = Listener(runtime, Bus(), events.append, models)
+        listener._vad = Mock(side_effect=lambda frame: float(frame.max()))
+        return listener, events
+
+    def _start(self, listener, events, quiet_frames=0):
+        from violet_voice.listener import FRAME
+
+        del events[:]
+        listener._consume(np.zeros(quiet_frames * FRAME, dtype=np.float32))
+        listener._consume(np.ones(4 * FRAME, dtype=np.float32))
+        starts = [e for e in events if e.kind == "speech_start"]
+        listener._end(listener._utt)
+        return (starts[0].data["live"], starts[0].data["under"]) if starts else None
+
+    def test_speech_start_is_live_under_violets_voice_and_just_after(self):
+        from violet_voice.listener import FRAME
+
+        listener, events = self._listener()
+        self.assertEqual(self._start(listener, events), (False, False))
+        listener.set_assistant_audible(True)
+        self.assertEqual(self._start(listener, events), (True, True))
+        # She stops with a second of microphone audio still queued: it was recorded under her voice.
+        listener._pushed = listener.heard_samples + 32 * FRAME
+        listener.set_assistant_audible(False)
+        self.assertEqual(self._start(listener, events, quiet_frames=20), (True, True))
+        self.assertEqual(self._start(listener, events, quiet_frames=20), (True, False))   # the 0.8 s tail
+        self.assertEqual(self._start(listener, events, quiet_frames=30), (False, False))
+
+    def test_push_counts_samples_and_a_restart_forgets_the_queue(self):
+        listener, _ = self._listener()
+        listener.push(np.zeros(700, dtype=np.float32))
+        listener.push(np.zeros(0, dtype=np.float32))
+        self.assertEqual(listener._pushed, 700)
+        listener.set_assistant_audible(True)
+        listener.set_assistant_audible(False)
+        self.assertTrue(listener._echo.live(listener.heard_samples))
+        listener.stop()  # the queued audio is dropped, and the tail with it
+        self.assertEqual(listener._pushed, listener.heard_samples)
+        self.assertFalse(listener._echo.live(listener.heard_samples))
+
+    def test_live_goes_out_with_partials_and_the_turn_end(self):
+        from violet_voice.listener import FRAME
+
+        listener, events = self._listener()
+        listener.set_assistant_audible(True)
+        listener._consume(np.ones(4 * FRAME, dtype=np.float32))
+        u = listener._utt
+        listener._asr_text = (u.id, "the weather")
+        listener._partial_at = 0.0
+        listener._flush_partial()
+        u.text = "the weather"
+        listener._commit(u, "silence")
+        for flag in ("live", "under"):
+            seen = {e.kind: e.data.get(flag) for e in events}
+            self.assertEqual((seen["speech_start"], seen["partial"], seen["turn_end"]), (True, True, True))
+
+
 if __name__ == "__main__":
     unittest.main()

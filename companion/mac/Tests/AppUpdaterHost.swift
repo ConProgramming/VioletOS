@@ -125,6 +125,15 @@ enum AppUpdaterHost {
         defaults.set(true, forKey: UpdaterPolicy.automaticChecksDefaultsKey)
         precondition(UpdaterPolicy.automaticChecksDefault(in: defaults) == true)
 
+        precondition(UpdateChannel.saved(in: defaults) == .stable)
+        precondition(UpdateChannel.stable.accepts(nil) && !UpdateChannel.stable.accepts("beta"))
+        defaults.set("beta", forKey: UpdateChannel.defaultsKey)
+        let beta = UpdateChannel.saved(in: defaults)
+        precondition(beta.accepts(nil) && beta.accepts("beta") && !beta.accepts("nightly"))
+        precondition(UpdateCandidate(version: "1.5", build: "25", channel: "beta").displayVersion == "1.5 Beta (build 25)")
+        defaults.set("unknown", forKey: UpdateChannel.defaultsKey)
+        precondition(UpdateChannel.saved(in: defaults) == .stable)
+
         // 6. Friendly error messages (including Sparkle 4005 wrapping underlying 3002 validation error)
         let sigMsg = UpdaterPolicy.friendlyErrorMessage(domain: "SUSparkleErrorDomain", code: 3001, localizedDescription: "raw")
         precondition(sigMsg.lowercased().contains("signature"))

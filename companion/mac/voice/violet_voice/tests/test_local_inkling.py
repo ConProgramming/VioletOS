@@ -282,6 +282,32 @@ class TestExplicitAssistantRouting(unittest.TestCase):
         conductor.local.turn.assert_called_once()
         conductor.bus.emit.assert_any_call("error", message="The local model couldn't finish that turn.")
 
+    def test_tool_enabled_build_request_delegates_without_showing_route(self):
+        conductor = self.make_conductor("hybrid")
+        conductor.local = LocalInklingChat(lambda: "", tool_executor=Mock())
+        conductor.local.ready.set()
+        request = "Can you make me a fun unicorn game?"
+        reply = {"choices": [{"message": {"content": "Route: codex"}}]}
+        with patch("violet_voice.local_inkling._chat_completion", return_value=reply) as complete, \
+             patch.object(CodexConductor, "_submit") as cloud:
+            conductor.inject_text_turn(request, origin="mac_text")
+        self.assertTrue(complete.call_args.args[1]["tools"])
+        self.assertEqual([call.args[1] for call in cloud.call_args_list], [request])
+        self.assertEqual(conductor.local.history, [])
+        self.assertFalse(any(call.args[0] in ("assistant_partial", "assistant_turn")
+                             for call in conductor.bus.emit.call_args_list))
+
+    def test_tool_enabled_chat_only_speaks_and_remembers_the_answer(self):
+        chat = LocalInklingChat(lambda: "", tool_executor=Mock())
+        chat.ready.set()
+        spoken = []
+        reply = {"choices": [{"message": {"content": "Route: chat\nSounds fun."}}]}
+        with patch("violet_voice.local_inkling._chat_completion", return_value=reply):
+            answer = chat.turn("I'm excited about the app", spoken.append, lambda: False)
+        self.assertEqual(answer, "Sounds fun.")
+        self.assertEqual("".join(spoken), answer)
+        self.assertEqual(chat.history[-1]["content"], answer)
+
     def test_connected_violet_uses_inkling_and_delegates_only_on_request(self):
         conductor = self.make_conductor("hybrid")
         conductor.local.turn.side_effect = ["Hello.", None]

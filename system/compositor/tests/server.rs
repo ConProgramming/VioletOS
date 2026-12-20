@@ -54,6 +54,7 @@ struct Phone {
     ring: VecDeque<(i32, i32, bool)>,
     ring_ns: VecDeque<(i32, i32, bool, u8, u64)>,
     ring_live: bool,
+    authoritative_ring: bool,
     /// The controller's state, as Touch would sample it.
     finger: Option<(i32, i32)>,
     window: Vec<u8>,
@@ -140,6 +141,7 @@ impl Phone {
             ring: VecDeque::new(),
             ring_ns: VecDeque::new(),
             ring_live: false,
+            authoritative_ring: false,
             finger: None,
             window: vec![0; 4096],
             keys: KeyBlock::default(),
@@ -331,6 +333,9 @@ impl Board for Phone {
     }
     fn ring_live(&mut self) -> bool {
         self.ring_live
+    }
+    fn touch_ring_authoritative(&mut self) -> bool {
+        self.authoritative_ring
     }
     fn sample(&mut self) -> Option<(i32, i32, bool)> {
         Some(match (self.finger, self.lift_at) {
@@ -1261,6 +1266,34 @@ fn the_lock_screen_works_with_no_call_from_the_open_runtime() {
     let r = d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_TOUCH, 0));
     assert_eq!(r.arg, 1);
     assert!(r.value & ST_DOWN != 0);
+}
+
+#[test]
+fn an_idle_legacy_controller_cannot_release_a_held_host_touch() {
+    let (mut d, mut p) = phone(None);
+    p.ring_live = true;
+    p.authoritative_ring = true;
+    p.ring.push_back((360, 655, true));
+
+    let request = Message::new(EXECUTE, SCREEN_TOUCH, TOUCH_SAMPLE);
+    let down = d.call(&mut p, OPEN, request);
+    assert_eq!(down.arg, 1);
+    assert_ne!(down.value & ST_DOWN, 0);
+    // The unrelated legacy touch controller is idle. A liveness poll must not
+    // invent an UP while the host ring is holding the same finger down.
+    p.now += 500_000_000;
+    let held = d.call(&mut p, OPEN, request);
+    assert_eq!(held.arg, 0);
+    assert_ne!(held.value & ST_DOWN, 0);
+
+    p.ring.push_back((360, 1200, true));
+    let moved = d.call(&mut p, OPEN, request);
+    assert_eq!(moved.arg, 1);
+    assert_ne!(moved.value & ST_DOWN, 0);
+    p.ring.push_back((360, 1200, false));
+    let up = d.call(&mut p, OPEN, request);
+    assert_eq!(up.arg, 1);
+    assert_eq!(up.value & ST_DOWN, 0);
 }
 
 #[test]

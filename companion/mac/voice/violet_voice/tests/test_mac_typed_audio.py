@@ -360,5 +360,278 @@ class MacTypedAudioTests(unittest.TestCase):
         self.assertEqual(speaker.utterances[2].heard(), "Installed Timer on your phone.")
 
 
+class _EchoSpeaker(_FakeSpeaker):
+    """Records the player controls and says what was spoken lately."""
+
+    def __init__(self, spoken: list[str]):
+        super().__init__()
+        self.audible = True
+        self.spoken = spoken
+        self.calls: list[str] = []
+
+    def recent_spoken(self, window_s: float = 15, with_ids: bool = False) -> list:
+        return list(enumerate(self.spoken)) if with_ids else list(self.spoken)
+
+    def duck(self, gain: float = 0.25) -> None:
+        self.calls.append("duck")
+
+    def unduck(self) -> None:
+        self.calls.append("unduck")
+
+    def pause(self) -> None:
+        self.calls.append("pause")
+
+    def resume(self) -> None:
+        self.calls.append("resume")
+
+
+UNDER = {"live": True, "under": True}  # speech that began while her reply was audible on the phone
+TAIL = {"live": True, "under": False}  # ... or within 0.8 s after it
+
+
+class _Clock:
+    """The time module with a monotonic clock the test moves."""
+
+    def __init__(self):
+        self.now = time.monotonic()
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+class SelfEchoTests(unittest.TestCase):
+    """Violet's reply, heard back through the phone's microphone, is not the owner."""
+
+    OWN = "The weather in Paris is sunny today, with a light breeze from the west."
+
+    def _make(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        bus, events = Bus(), []
+        bus.subscribe(events.append)
+        speaker = _EchoSpeaker([self.OWN])
+        conductor = LocalInklingConductor(_FakePhone(), bus, speaker, Transcripts(Path(tmp.name)))
+        conductor.bridge = _FakeBridge()
+        conductor.local = _FakeLocalChat(["Sure."] * 4)
+        conductor.barge_pause_s = 0.0  # pause with the duck; the delay is the old path's and has its own test
+        conductor.start()
+        self.addCleanup(conductor.stop)
+        return conductor, speaker, events
+
+    @staticmethod
+    def _kinds(events):
+        return [e["kind"] for e in events if e["kind"] in ("user_turn", "self_echo_dropped")]
+
+    def test_own_sentence_on_a_live_turn_is_dropped(self):
+        conductor, speaker, events = self._make()
+        conductor.on_listen(ListenEvent("speech_start", data=UNDER))
+        self.assertEqual(speaker.calls, [])  # no duck, no pause
+        conductor.on_listen(ListenEvent("partial", text="the weather in Paris", data=UNDER))
+        conductor.on_listen(ListenEvent("tentative", text="The weather in Paris is sunny", data=UNDER))
+        self.assertEqual(speaker.calls, [])
+        conductor.on_listen(ListenEvent("turn_end", text="The weather in Paris is sunny today.", data=UNDER))
+        time.sleep(0.15)
+        self.assertEqual(self._kinds(events), ["self_echo_dropped"])
+        self.assertEqual(speaker.calls, ["resume", "unduck"])
+        self.assertEqual(speaker.stops, 0)
+        self.assertEqual(speaker.utterances, [])
+        self.assertFalse(conductor._user_speaking)
+
+    def test_words_that_are_not_violets_barge_in(self):
+        conductor, speaker, events = self._make()
+        conductor.on_listen(ListenEvent("speech_start", data=UNDER))
+        conductor.on_listen(ListenEvent("partial", text="the weather actually", data=UNDER))
+        self.assertEqual(speaker.calls, ["duck", "pause"])  # "actually" is a stop word she did not say
+        conductor.on_listen(ListenEvent("partial", text="the weather actually what about", data=UNDER))
+        self.assertEqual(speaker.calls, ["duck", "pause"])  # once
+        conductor.on_listen(ListenEvent("turn_end", text="Actually, what about London?", data=UNDER))
+        self.assertTrue(_wait_for(lambda: "user_turn" in self._kinds(events)))
+        self.assertEqual(self._kinds(events), ["user_turn"])
+
+    def test_two_new_words_barge_in_and_one_does_not(self):
+        conductor, speaker, _ = self._make()
+        conductor.on_listen(ListenEvent("speech_start", data=UNDER))
+        conductor.on_listen(ListenEvent("partial", text="the whether in Paris", data=UNDER))
+        self.assertEqual(speaker.calls, [])
+        conductor.on_listen(ListenEvent("partial", text="what about London", data=UNDER))
+        self.assertEqual(speaker.calls, ["duck", "pause"])
+
+    def test_hold_on_still_interrupts(self):
+        conductor, speaker, events = self._make()
+        speaker.spoken.append("Hold on, let me check.")  # even when she said it herself
+        conductor.on_listen(ListenEvent("speech_start", data=UNDER))
+        conductor.on_listen(ListenEvent("partial", text="hold on", data=UNDER))
+        self.assertEqual(speaker.calls, ["duck", "pause"])
+        conductor.on_listen(ListenEvent("turn_end", text="Hold on.", data=UNDER))
+        self.assertTrue(_wait_for(lambda: speaker.stops == 1))
+        self.assertEqual(self._kinds(events), [])
+
+    def test_speech_that_is_not_live_is_unchanged(self):
+        conductor, speaker, events = self._make()
+        conductor.barge_pause_s = 0.05
+        conductor.on_listen(ListenEvent("speech_start"))
+        self.assertEqual(speaker.calls, ["duck"])
+        self.assertTrue(_wait_for(lambda: speaker.calls == ["duck", "pause"]))
+        conductor.on_listen(ListenEvent("partial", text="the weather in Paris"))
+        self.assertEqual(speaker.calls, ["duck", "pause"])
+        # Her own words, said by the owner while she was silent, are a turn.
+        conductor.on_listen(ListenEvent("turn_end", text="The weather in Paris is sunny today."))
+        self.assertTrue(_wait_for(lambda: "user_turn" in self._kinds(events)))
+        self.assertEqual(self._kinds(events), ["user_turn"])
+
+    def test_noise_ends_a_suspect_utterance(self):
+        conductor, speaker, _ = self._make()
+        conductor.suspect_barge_s = 0.05
+        conductor.on_listen(ListenEvent("speech_start", data=UNDER))
+        conductor.on_listen(ListenEvent("noise"))
+        self.assertEqual(speaker.calls, ["resume", "unduck"])
+        time.sleep(0.15)
+        conductor.on_listen(ListenEvent("partial", text="what about London", data=UNDER))
+        self.assertEqual(speaker.calls, ["resume", "unduck"])  # neither the timer nor a late partial
+
+    def test_speech_with_no_transcript_barges_in_after_the_wait(self):
+        conductor, speaker, _ = self._make()
+        conductor.suspect_barge_s = 0.05
+        conductor.on_listen(ListenEvent("speech_start", data=UNDER))
+        self.assertEqual(speaker.calls, [])
+        self.assertTrue(_wait_for(lambda: speaker.calls == ["duck", "pause"]))
+
+    def test_the_wait_stands_down_once_the_transcript_is_her_own(self):
+        conductor, speaker, _ = self._make()
+        conductor.suspect_barge_s = 0.05
+        conductor.on_listen(ListenEvent("speech_start", data=UNDER))
+        conductor.on_listen(ListenEvent("partial", text="the weather in", data=UNDER))
+        time.sleep(0.2)
+        self.assertEqual(speaker.calls, [])
+        conductor.on_listen(ListenEvent("partial", text="the weather in Paris no stop", data=UNDER))
+        self.assertEqual(speaker.calls, ["duck", "pause"])
+
+    def test_speech_just_after_she_stops_can_only_be_the_end_of_the_reply(self):
+        conductor, speaker, events = self._make()
+        for text in ("a light breeze from the west", "The weather in Paris is sunny today.", "Paris."):
+            conductor.on_listen(ListenEvent("speech_start", data=TAIL))
+            conductor.on_listen(ListenEvent("turn_end", text=text, data=TAIL))
+        self.assertTrue(_wait_for(lambda: self._kinds(events).count("user_turn") == 2))
+        self.assertEqual([e["text"] for e in events if e["kind"] == "self_echo_dropped"],
+                         ["a light breeze from the west"])
+        self.assertEqual([e["text"] for e in events if e["kind"] == "user_turn"],
+                         ["The weather in Paris is sunny today.", "Paris."])
+
+    def test_an_answer_under_her_voice_is_a_turn(self):
+        conductor, speaker, events = self._make()
+        speaker.spoken[:] = ["Should I send it to Mom or Dad?", "Say yes to confirm, or no to cancel."]
+        for text in ("Yes.", "Send it to Dad."):
+            conductor.on_listen(ListenEvent("speech_start", data=UNDER))
+            conductor.on_listen(ListenEvent("turn_end", text=text, data=UNDER))
+            self.assertTrue(_wait_for(lambda: self._kinds(events)[-1:] == ["user_turn"] and
+                                      [e for e in events if e["kind"] == "user_turn"][-1]["text"] == text))
+        self.assertNotIn("self_echo_dropped", self._kinds(events))
+
+    def test_words_that_stopped_her_are_never_dropped_as_her_own(self):
+        conductor, speaker, events = self._make()
+        conductor.on_listen(ListenEvent("speech_start", data=UNDER))
+        conductor.on_listen(ListenEvent("partial", text="no wait the weather", data=UNDER))
+        self.assertEqual(speaker.calls, ["duck", "pause"])
+        # The final transcript lost the words that showed the owner.
+        conductor.on_listen(ListenEvent("turn_end", text="The weather in Paris is sunny today.", data=UNDER))
+        self.assertTrue(_wait_for(lambda: "user_turn" in self._kinds(events)))
+        self.assertEqual(self._kinds(events), ["user_turn"])
+        # The next utterance starts clean.
+        conductor.on_listen(ListenEvent("speech_start", data=UNDER))
+        conductor.on_listen(ListenEvent("turn_end", text="The weather in Paris is sunny today.", data=UNDER))
+        self.assertEqual(self._kinds(events)[-1], "self_echo_dropped")
+
+    def test_a_pause_timer_that_fires_after_the_speech_ended_does_nothing(self):
+        conductor, speaker, _ = self._make()
+        conductor.barge_pause_s = 0.05
+        conductor.on_listen(ListenEvent("speech_start"))
+        conductor.on_listen(ListenEvent("noise"))
+        time.sleep(0.15)
+        self.assertEqual(speaker.calls, ["duck", "resume", "unduck"])
+        self.assertFalse(conductor._barge_lock.locked())
+
+    def _speaker(self, clock):
+        from violet_voice import speaker as sp
+
+        patcher = patch.object(sp, "time", clock)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return sp.Speaker(Mock(), Mock(), Mock(), Mock())
+
+    def test_recent_spoken_is_what_reached_the_client(self):
+        clock = _Clock()
+        s = self._speaker(clock)
+        utt = s.utterance(1, None)
+        with s._lock:
+            utt._push(["It is sunny in Paris.", "Tomorrow looks wet.", "Never synthesized."])
+        played, playing, waiting = utt._segs
+        played.sent = played.played = 4800
+        playing.sent = 2400
+        self.assertEqual(s.recent_spoken(), ["It is sunny in Paris.", "Tomorrow looks wet."])
+        with s._lock:
+            s._close(played)
+            s._close(waiting)  # no audio: never in the room
+            s._close(played)   # closed twice: listed once
+        self.assertEqual(s.recent_spoken(), ["It is sunny in Paris.", "Tomorrow looks wet."])
+        self.assertEqual(s.recent_spoken(with_ids=True), [(played.id, played.text), (playing.id, playing.text)])
+        clock.now += 20
+        self.assertEqual(s.recent_spoken(), ["Tomorrow looks wet."])
+        self.assertEqual(s.recent_spoken(window_s=30), ["It is sunny in Paris.", "Tomorrow looks wet."])
+        # Closed chunks go by age, never by count: a reply of a hundred chunks is all there.
+        with s._lock:
+            utt._push([f"Chunk number {i}." for i in range(100)])
+            for seg in utt._segs[3:]:
+                seg.sent = seg.played = 2400
+                s._close(seg)
+        self.assertEqual(len(s.recent_spoken()), 101)
+        clock.now += 400
+        with s._lock:
+            s._close(playing)
+        self.assertEqual(s.recent_spoken(window_s=1000), ["Tomorrow looks wet."])
+
+    def test_a_long_leaked_reply_never_looks_new_to_itself(self):
+        # Six chunks of 4 s each, heard back as one utterance: its transcript holds all of them, and the
+        # first closed more than 15 s before the last.
+        chunks = ["The first train leaves at nine from platform four.", "The second one leaves at noon instead.",
+                  "Both of them stop in Oakland on the way.", "A ticket costs twelve dollars either way.",
+                  "You could also drive, which takes about an hour.", "Parking near the station is usually easy."]
+        from violet_voice import codex_conductor, selfecho
+
+        clock = _Clock()
+        speaker = self._speaker(clock)
+        patcher = patch.object(codex_conductor, "time", clock)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        conductor, _, events = self._make()
+        conductor.speaker = speaker
+        conductor.suspect_barge_s = 60
+        utt = speaker.utterance(1, None)
+        with speaker._lock:
+            utt._push(chunks)
+        utt._segs[0].sent = 96000
+        conductor.on_listen(ListenEvent("speech_start", data=UNDER))
+        for i, seg in enumerate(utt._segs):
+            clock.now += 4
+            heard = " ".join(chunks[:i + 1])
+            if i + 1 < len(chunks):
+                utt._segs[i + 1].sent = 96000
+            with speaker._lock:
+                seg.played = seg.sent
+                speaker._close(seg)
+            self.assertFalse(selfecho.owner_spoke(heard, conductor._spoken()), i)
+            self.assertTrue(selfecho.is_self_echo(heard, conductor._spoken()), i)
+            conductor.on_listen(ListenEvent("partial", text=heard.lower(), data=UNDER))
+        clock.now += 1
+        self.assertEqual(speaker.recent_spoken(), chunks[2:])  # the plain 15 s window has lost the start
+        conductor.on_listen(ListenEvent("turn_end", text=" ".join(chunks), data=UNDER))
+        self.assertEqual(self._kinds(events), ["self_echo_dropped"])
+        controls = [c.args[0]["type"] for c in speaker.transport.send_control.call_args_list]
+        self.assertEqual(controls, ["resume", "unduck"])  # never ducked or paused
+
+
+
 if __name__ == "__main__":
     unittest.main()
