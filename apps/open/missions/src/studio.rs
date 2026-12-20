@@ -1393,11 +1393,18 @@ mod tests {
     use super::*;
     use violet::faceplate::look::{hold_worn, settings_from, wear};
 
-    /// The live app's state from the repository's own records: the missions and the leaderboard
-    /// (nskpaun 26,176 with four things shipped, wonderdawg, Leanderlorenzo third with two).
+    /// Keep the ranked rows and line lengths stable for the layout and touch tests.
+    /// github::tests::parses_repo_docs_leaderboard_json checks the published data separately.
     fn state() -> crate::faceplate::AppState {
         let missions = crate::github::parse_issues_json(include_bytes!("../../../../docs/missions.json")).unwrap();
-        let contributors = crate::github::parse_leaderboard_json(include_bytes!("../../../../docs/leaderboard.json")).unwrap();
+        let contributors = crate::github::parse_leaderboard_json(br#"{"contributors":[
+            {"handle":"nskpaun","points":26176,"made":["Handset SMP, display layer with M4U, network stack",
+                "Close production security gaps & Sentinel hardening","Run the VioletOS component stack on QEMU and Moto",
+                "Cut VioletOS over to AArch64 on QEMU and handset"]},
+            {"handle":"wonderdawg","points":8836,"made":["Fingerprint service","Camera bring-up"]},
+            {"handle":"Leanderlorenzo","points":630,"made":["Moto G: top-edge pull, springs & haptics",
+                "Faceplate Round 5: swipe home, layered blur & Meld"]}
+        ]}"#).unwrap();
         crate::faceplate::AppState { missions, started: BTreeSet::new(), loading: false, error: None, contributors, board_loading: false, board_error: None, notice: None }
     }
 

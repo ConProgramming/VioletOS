@@ -24,6 +24,7 @@ margin and the gaps between chunks are shortened to natural pauses.
 
 from __future__ import annotations
 
+import collections
 import itertools
 import os
 import re
@@ -50,6 +51,7 @@ FIRST_MARGIN = 480        # 20 ms kept before the first voiced sample of a reply
 LEAD_KEEP = 1920          # 80 ms kept before later chunks
 TAIL_KEEP = {"clause": 960, "sentence": 2880}  # kept after a chunk's last voiced frame
 STOP_TIMEOUT_S = 0.5      # give up waiting for the client's "stopped" report
+SPOKEN_KEEP_S = 300.0     # closed chunks kept for recent_spoken()
 
 FIRST_MIN_WORDS, FIRST_MAX_WORDS = 3, 12
 SHORT_SENTENCE = 4        # later sentences shorter than this merge with the next
@@ -458,6 +460,7 @@ class Speaker:
         self.load_s = 0.0
         self._lock = threading.RLock()
         self._segs: dict[int, _Seg] = {}    # open segments by id
+        self._spoken: collections.deque[tuple[int, str, float]] = collections.deque()  # closed: id, text, when
         self._active: list[Utterance] = []  # not done yet
         self._seg_ids = itertools.count(1)
         self._tts_owner: Utterance | None = None  # runtime thread only
@@ -538,6 +541,19 @@ class Speaker:
         with self._lock:
             return sum(s.sent - s.played for s in self._segs.values()) / RATE
 
+    def recent_spoken(self, window_s: float = 15, with_ids: bool = False) -> list:
+        """Text of the chunks whose audio went to the client and may still be in
+        the room, in order: those closed within ``window_s`` (at most
+        SPOKEN_KEEP_S) and those still playing. ``with_ids``: (segment id, text),
+        for a caller that adds up what was said over a long utterance."""
+
+        since = time.monotonic() - window_s
+        with self._lock:
+            said = ([(i, text) for i, text, t in self._spoken if t >= since]
+                    + [(s.id, s.text) for s in self._segs.values() if s.sent])
+        said.sort()
+        return said if with_ids else [text for _, text in said]
+
     # ------------------------------------------------------- client reports
     def on_client(self, msg: dict) -> None:
         # "idle" adds nothing (every piece is reported done) and, arriving after
@@ -589,6 +605,12 @@ class Speaker:
             self._samples_per_unit += 0.2 * (measured - self._samples_per_unit)
 
     def _close(self, seg: _Seg) -> None:
+        if not seg.closed and seg.sent:
+            # The whole chunk, not heard(): the phone may have played past its last report.
+            now = time.monotonic()
+            self._spoken.append((seg.id, seg.text, now))
+            while self._spoken[0][2] < now - SPOKEN_KEEP_S:  # by age, never by count: a long reply stays whole
+                self._spoken.popleft()
         seg.closed = True
         self._segs.pop(seg.id, None)
         if seg.played < seg.sent:

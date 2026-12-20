@@ -476,6 +476,16 @@ class LocalInklingChat:
                         msg = body["choices"][0]["message"]
                         tool_calls = msg.get("tool_calls") or []
                         content = sanitize_inkling_text(msg.get("content") or "")
+                        if not self.local_only and not tool_calls and content:
+                            # A tool-enabled completion can return a route instead of a call.
+                            # Parse it before sending anything to speech, chat or history.
+                            visible = []
+                            route = _ChatRoute(visible.append)
+                            route.feed(content)
+                            route.finish()
+                            if route.route == "codex":
+                                return None
+                            content = "".join(visible).strip()
                         if retry_app:
                             if cancelled():
                                 return ""

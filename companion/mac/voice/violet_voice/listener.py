@@ -49,6 +49,7 @@ import numpy as np
 
 from .bus import Bus
 from .runtime import Cancelled, LISTEN, Job, Runtime, Sleep
+from .selfecho import EchoWindow
 from .textnorm import speakable
 
 SR = 16_000
@@ -263,6 +264,8 @@ class _Utterance:
     dangling_level: int = 0
     partial: str = ""
     pauses: int = 0
+    live: bool = False  # began while Violet was audible on the phone, or within her tail
+    under: bool = False  # began while she was audible
 
     def audio(self) -> np.ndarray:
         if len(self.frames) > 1:
@@ -282,6 +285,8 @@ class Listener:
         self.utterance_started_at: float | None = None
         self.assistant_audible = False
         self.heard_samples = 0  # audio processed so far (audio clock)
+        self._pushed = 0  # audio received so far; ahead of heard_samples by the queue
+        self._echo = EchoWindow()
         self.vad_ms: collections.deque[float] = collections.deque(maxlen=500)
         self.early_asr = collections.Counter()  # early final-ASR runs: used / discarded
 
@@ -324,6 +329,7 @@ class Listener:
             # by stop() would end the new thread at once, and a thread still finishing
             # a decision after stop() must exit rather than share the new queue.
             self._stopping, self._q = threading.Event(), queue.SimpleQueue()
+            self._resync()
         self._thread = threading.Thread(target=self._run, args=(self._stopping, self._q),
                                         name="listener", daemon=True)
         self._thread.start()
@@ -350,17 +356,26 @@ class Listener:
         self._asr_audio.clear()
         self.in_speech = False
         self.utterance_started_at = None
+        self._resync()
         if self._vad is not None:
             self._vad.reset()
+
+    def _resync(self) -> None:
+        # Audio dropped with the queue was pushed and will never be heard.
+        self._pushed = self.heard_samples
+        self._echo = EchoWindow()
+        self._echo.mark(self.assistant_audible, self._pushed)
 
     def push(self, samples: np.ndarray) -> None:
         samples = np.asarray(samples, dtype=np.float32).reshape(-1)
         if samples.size:
             # One NaN would poison the VAD's LSTM state for good (and the streaming session).
+            self._pushed += samples.size
             self._q.put(np.nan_to_num(samples, nan=0.0, posinf=1.0, neginf=-1.0))
 
     def set_assistant_audible(self, audible: bool) -> None:
         self.assistant_audible = bool(audible)
+        self._echo.mark(audible, self._pushed)
 
     def stats(self) -> dict:
         ms = sorted(self.vad_ms)
@@ -408,7 +423,8 @@ class Listener:
         self._recent.append(frame)
 
         cfg = self.cfg
-        start_p, need = ((cfg.start_p_audible, cfg.start_frames_audible) if self.assistant_audible
+        # Audible, or recorded before Violet stopped and still in the queue, or her tail in the room.
+        start_p, need = ((cfg.start_p_audible, cfg.start_frames_audible) if self._echo.live(self.heard_samples)
                          else (cfg.start_p, cfg.start_frames))
         self._hot = self._hot + 1 if p >= start_p else 0
         u = self._utt
@@ -454,7 +470,9 @@ class Listener:
         audio = recent[-(int(self.cfg.preroll_s * SR) + voiced):]
         self._next_id += 1
         u = _Utterance(id=self._next_id, start=self.heard_samples - voiced, frames=[audio],
-                       voiced=voiced, voice_end=self.heard_samples)
+                       voiced=voiced, voice_end=self.heard_samples,
+                       live=self._echo.live(self.heard_samples - voiced),
+                       under=self._echo.under(self.heard_samples - voiced))
         self._utt = u
         with self._lock:
             self._asr_utt = u.id
@@ -465,7 +483,7 @@ class Listener:
                 self._job = self.runtime.submit(self._asr_loop, priority=LISTEN, name="stream-asr")
         self.in_speech = True
         self.utterance_started_at = time.monotonic()
-        self._emit("speech_start", u, t_audio=round(u.start / SR, 3))
+        self._emit("speech_start", u, t_audio=round(u.start / SR, 3), live=u.live, under=u.under)
 
     def _pause(self, u: _Utterance) -> None:
         u.paused = True
@@ -535,7 +553,8 @@ class Listener:
             return
         text = fut.result()[0]["text"].strip()
         if has_words(text):
-            self._emit("tentative", u, text=text, t_audio=round(u.voice_end / SR, 3))
+            self._emit("tentative", u, text=text, t_audio=round(u.voice_end / SR, 3), live=u.live,
+                       under=u.under)
 
     def _asr_job(self, audio: np.ndarray) -> Job:
         return self.runtime.call(lambda: _timed(self.models.call, "transcribe", audio=audio.tobytes()),
@@ -564,10 +583,12 @@ class Listener:
             "pauses": u.pauses,
             "t_audio": round(self.heard_samples / SR, 3),
             "t_speech_start": round(u.start / SR, 3),
+            "live": u.live,
+            "under": u.under,
         }
         self._end(u)
         self._emit("turn_end", None, text=u.text, speech_ms=u.voiced * 1000 / SR, data=data,
-                   bus={k: data[k] for k in ("t_audio", "endpoint_ms", "asr_ms", "smart_turn_p")})
+                   bus={k: data[k] for k in ("t_audio", "endpoint_ms", "asr_ms", "smart_turn_p", "live", "under")})
 
     def _end(self, u: _Utterance) -> None:
         if u.asr_job is not None:
@@ -605,7 +626,8 @@ class Listener:
             return
         self._partial_at = now
         u.partial = text
-        self._emit("partial", u, text=text.strip(), t_audio=round(self.heard_samples / SR, 3))
+        self._emit("partial", u, text=text.strip(), t_audio=round(self.heard_samples / SR, 3), live=u.live,
+                   under=u.under)
 
     def _asr_loop(self):
         """Runtime job: one streaming session per utterance, one step per unit.

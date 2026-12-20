@@ -2539,7 +2539,10 @@ fn main() {
     let (speech_tx, speech_rx) = mpsc::channel();
     let (played_tx, played_rx) = mpsc::channel();
     let playing = Arc::new(std::sync::atomic::AtomicU32::new(0));
-    voice::speaker(speech_rx, played_tx, playing.clone());
+    let play_log = Arc::new(voice::PlayLog::default());
+    let mut route = voice::Route::parse(&violet::sys("status")).unwrap_or(voice::Route::Speaker(15));
+    let mut route_read = Instant::now();
+    voice::speaker(speech_rx, played_tx, playing.clone(), play_log.clone());
     {
         let tx = tx.clone();
         std::thread::spawn(move || {
@@ -2833,7 +2836,7 @@ fn main() {
         }
         while let Ok(mic_msg) = mic_rx.try_recv() {
             match mic_msg {
-                voice::Mic::Samples(pcm, peak) => {
+                voice::Mic::Samples(pcm, peak, at) => {
                     if let Some(d)=&a.composer.dictation {
                         if d.ready && a.focused && a.session.is_some(){
                             a.level=(peak as f32/4800.).clamp(0.,1.);a.dirty=true;
@@ -2842,8 +2845,7 @@ fn main() {
                         continue
                     }
                     if a.session.is_some() && a.listening.load(Ordering::Relaxed) {
-                        let level = playing.load(Ordering::Relaxed).min(u32::from(u16::MAX)) as u16;
-                        match a.gate.feed(pcm, peak, level) {
+                        match a.gate.feed(pcm, peak, play_log.level_at(at), route, at) {
                             voice::Gated::Audio(chunks) => {
                                 mic_glow_level = (peak as f32 / 4800.0).clamp(0.0, 1.0);
                                 if a.silence > 0 {
@@ -2909,6 +2911,11 @@ fn main() {
         }
         // Home & top-band Pixel V10 voice IPC via /dev/violet/sys shared settings (agent.cmd / agent.ui / agent.line).
         // Poll every 100 ms so top-ear & bottom-mic controls stay snappy without starving single-core audio.
+        // The volume step and headphones, for the microphone gate's echo check.
+        if a.session.is_some() && route_read.elapsed() >= Duration::from_millis(if a.speaking { 200 } else { 500 }) {
+            route_read = Instant::now();
+            route = voice::Route::parse(&violet::sys("status")).unwrap_or(route);
+        }
         if last_home_ipc.elapsed() >= Duration::from_millis(100) {
             last_home_ipc = Instant::now();
             a.receive_send();
@@ -3024,9 +3031,14 @@ fn main() {
             a.offer_hello();
         }
         if a.since.elapsed() > Duration::from_secs(20) {
-            println!("agent: microphone {} B/s to the Mac; loudest {}, floor {:.0}, echo coupling {:.2}, {} chunks held back as echo", a.mic_bytes / a.since.elapsed().as_secs().max(1), a.gate.loudest, a.gate.floor, a.gate.coupling, a.gate.echoes);
+            let coupling = match route {
+                voice::Route::Speaker(step) => format!("volume {step} echo coupling {:.2}", a.gate.coupling(step)),
+                voice::Route::Headphones => "headphones".to_string(),
+            };
+            println!("agent: microphone {} B/s to the Mac; loudest {}, floor {:.0}, {coupling}, {} chunks held back as echo, echo up to {} ms late", a.mic_bytes / a.since.elapsed().as_secs().max(1), a.gate.loudest, a.gate.floor, a.gate.echoes, a.gate.delay_ms);
             a.gate.loudest = 0;
             a.gate.echoes = 0;
+            a.gate.delay_ms = 0;
             a.mic_bytes = 0;
             a.since = Instant::now();
         }
