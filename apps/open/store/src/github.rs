@@ -898,23 +898,70 @@ pub fn parse_search_json(bytes: &[u8]) -> Result<Vec<RemoteRepo>, String> {
     Ok(out)
 }
 
+#[cfg(test)]
 pub fn pick_release_asset(
     releases_json: &[u8],
     pkg_id: &str,
     arch: TargetArch,
 ) -> Result<Option<ReleaseAsset>, String> {
+    select_release_asset(releases_json, pkg_id, arch, false, None, |_| Ok(()))
+        .map(|selected| selected.map(|(asset, ())| asset))
+}
+
+/// Select before staging any installation. A malformed candidate can be
+/// skipped, but an automatic Update may only fall back to a verified release
+/// ahead of the installed tag in GitHub's release order.
+fn select_release_asset<T>(
+    releases_json: &[u8],
+    pkg_id: &str,
+    arch: TargetArch,
+    updating: bool,
+    installed_tag: Option<&str>,
+    mut prepare: impl FnMut(&ReleaseAsset) -> Result<T, String>,
+) -> Result<Option<(ReleaseAsset, T)>, String> {
     let root = json::parse(releases_json).map_err(|_| "Invalid GitHub releases JSON".to_string())?;
-    let Some(releases) = root.as_arr() else {
-        return Ok(None);
-    };
-    for rel in releases {
+    let releases = root.as_arr().ok_or("Invalid GitHub releases JSON")?;
+    let installed = installed_tag.filter(|_| updating).and_then(|tag| {
+        releases.iter().position(|release| {
+            release.get("draft") != Some(&json::Val::Bool(true))
+                && release.get("tag_name").and_then(json::Val::as_str) == Some(tag)
+        })
+    });
+    let mut first_error = None;
+    for (index, rel) in releases.iter().enumerate() {
         if rel.get("draft") == Some(&json::Val::Bool(true)) { continue; }
-        if let Some(asset) = pick_asset_in_release(rel, pkg_id, arch)? {
-            return Ok(Some(asset));
+        if installed.is_some_and(|at| index > at) { break; }
+        let fallback = first_error.is_some();
+        if fallback && updating && !installed.is_some_and(|at| index < at) { break; }
+        match pick_asset_in_release(rel, pkg_id, arch) {
+            Ok(Some(asset)) => {
+                // A bad newer release must never turn into an unverified
+                // legacy download or an unnamed version automatically.
+                if fallback && (asset.digest.is_none() || !asset.tag.as_deref().is_some_and(versions::safe_tag)) {
+                    continue;
+                }
+                match prepare(&asset) {
+                    Ok(prepared) => return Ok(Some((asset, prepared))),
+                    Err(error) => { first_error.get_or_insert(error); }
+                }
+            }
+            Ok(None) => match versions::policy_asset(rel) {
+                Ok(Some(_)) => return Err("No compatible binary for a release with an install policy".into()),
+                Ok(None) => {},
+                Err(error) => { first_error.get_or_insert(error); }
+            },
+            Err(error) => { first_error.get_or_insert(error); }
         }
-        if versions::policy_asset(rel)?.is_some() {
-            return Err("No compatible binary for a release with an install policy".into());
-        }
+    }
+    if let Some(error) = first_error {
+        return Err(if updating {
+            format!("No safely newer release found; installed version kept ({error})")
+        } else {
+            format!("No usable release found ({error})")
+        });
+    }
+    if installed.is_some() {
+        return Err("No compatible release at or above the installed version".into());
     }
     Ok(None)
 }
@@ -1438,17 +1485,26 @@ fn install_or_update_from_github(
     }
 
     progress(InstallStage::Checking);
-    let (asset, mut commit) = if let Some(version) = selected {
+    let release_policy = |asset: &ReleaseAsset, commit: Option<&str>| {
+        if asset.policy.is_some() && commit.is_none() {
+            return Err("Could not resolve the source for this install policy".into());
+        }
+        versions::fresh_only(&pkg_id, asset)
+    };
+    let (asset, mut commit, fresh_only) = if let Some(version) = selected {
         if version.repo != repo || version.asset.digest.is_none() {
             return failed("Version no longer matches this repository".into());
         }
         match versions::resolve_ref(&repo, "tags", &version.tag) {
-            Ok(commit) if commit == version.commit => (Some(version.asset.clone()), Some(commit)),
+            Ok(commit) if commit == version.commit => match release_policy(&version.asset, Some(&commit)) {
+                Ok(fresh_only) => (Some(version.asset.clone()), Some(commit), fresh_only),
+                Err(e) => return failed(e),
+            },
             Ok(_) => return failed("Release tag moved; browse versions again".into()),
             Err(e) => return failed(e),
         }
     } else {
-        let url = format!("https://api.github.com/repos/{repo}/releases?per_page=3");
+        let url = format!("https://api.github.com/repos/{repo}/releases?per_page={}", versions::VERSION_LIMIT);
         let resp = match http_get_follow(&url, &[("User-Agent", "VioletOS"), ("Accept", "application/vnd.github+json")]) {
             Ok(resp) => resp,
             Err(e) => return failed(e),
@@ -1459,27 +1515,24 @@ fn install_or_update_from_github(
             404 => return failed("Repository not found on GitHub".into()),
             status => return failed(format!("GitHub returned HTTP {status}")),
         }
-        let asset = match pick_release_asset(&resp.body, &pkg_id, TargetArch::current()) {
-            Ok(asset) => asset,
+        let receipt = if existing || replace { versions::load_receipt(&pkg_id) } else { None };
+        let installed_tag = receipt.as_ref()
+            .filter(|r| r.repo == repo && !matches!(r.version.as_str(), "Source" | "Release"))
+            .map(|r| r.version.as_str());
+        match select_release_asset(&resp.body, &pkg_id, TargetArch::current(), existing || replace, installed_tag, |asset| {
+            let commit = asset.tag.as_deref().and_then(|tag| versions::resolve_ref(&repo, "tags", tag).ok());
+            let fresh_only = release_policy(asset, commit.as_deref())?;
+            Ok((commit, fresh_only))
+        }) {
+            Ok(Some((asset, (commit, fresh_only)))) => (Some(asset), commit, fresh_only),
+            Ok(None) => (None, None, false),
             Err(e) => return failed(e),
-        };
-        let commit = asset.as_ref().and_then(|a| a.tag.as_deref())
-            .and_then(|tag| versions::resolve_ref(&repo, "tags", tag).ok());
-        (asset, commit)
+        }
     };
 
     let (version, verified) = asset.as_ref().map_or(("Source".to_string(), false), |a| {
         (a.tag.clone().unwrap_or_else(|| "Release".into()), a.digest.is_some())
     });
-    let fresh_only = if let Some(asset) = &asset {
-        if asset.policy.is_some() && commit.is_none() {
-            return failed("Could not resolve the source for this install policy".into());
-        }
-        match versions::fresh_only(&pkg_id, asset) {
-            Ok(fresh_only) => fresh_only,
-            Err(e) => return failed(e),
-        }
-    } else { false };
     if let Err(e) = versions::guard_update(existing || replace, prior_fresh_only, fresh_only) {
         return failed(e);
     }
@@ -1796,6 +1849,23 @@ mod tests {
             assert!(parse_search_json(bad).is_err());
         }
         assert!(pick_release_asset(b"[]oops", "clock", TargetArch::Aarch64).is_err());
+    }
+
+    #[test]
+    fn malformed_release_digest_falls_back_only_to_a_verified_candidate() {
+        let digest = "a".repeat(64);
+        let releases = format!(r#"[
+            {{"tag_name":"v3","assets":[{{"name":"clock-aarch64.elf","size":120,"browser_download_url":"https://example.com/v3.elf","digest":"sha256:invalid"}}]}},
+            {{"tag_name":"v2","assets":[{{"name":"clock-aarch64.elf","size":120,"browser_download_url":"https://example.com/v2.elf"}}]}},
+            {{"tag_name":"v1","assets":[{{"name":"clock-aarch64.elf","size":120,"browser_download_url":"https://example.com/v1.elf","digest":"sha256:{digest}"}}]}}
+        ]"#);
+        let selected = pick_release_asset(releases.as_bytes(), "clock", TargetArch::Aarch64).unwrap().unwrap();
+        assert_eq!(selected.tag.as_deref(), Some("v1"));
+        let only_bad = br#"[{"tag_name":"v3","assets":[{"name":"clock.elf","size":120,"browser_download_url":"https://example.com/v3.elf","digest":"sha256:invalid"}]}]"#;
+        assert!(pick_release_asset(only_bad, "clock", TargetArch::Aarch64).is_err(), "invalid releases cannot enable source fallback");
+        // A real artifact mismatch is terminal after selection and is not a
+        // reason to fall through to another release.
+        assert!(versions::verify_asset(&selected, 120, &"b".repeat(64)).is_err());
     }
 
     #[test]

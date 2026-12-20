@@ -2,7 +2,7 @@
 use super::*;
 use std::io::Write;
 
-const VERSION_LIMIT: usize = 8;
+pub(super) const VERSION_LIMIT: usize = 8;
 const POLICY_ASSET: &str = "violet-install.json";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,7 +56,7 @@ pub(super) fn asset_digest(value: Option<&json::Val>) -> Result<Option<String>, 
     }
 }
 
-fn safe_tag(tag: &str) -> bool {
+pub(super) fn safe_tag(tag: &str) -> bool {
     !tag.is_empty()
         && tag.len() <= 128
         && !tag.chars().any(|c| c.is_control() || c.is_whitespace())
@@ -199,6 +199,7 @@ fn candidates(data: &[u8], pkg_id: &str, arch: TargetArch) -> Result<Vec<Release
     let json = json::parse(data).map_err(|_| "Malformed GitHub release list")?;
     let releases = json.as_arr().ok_or("Malformed GitHub release list")?;
     let mut out = Vec::new();
+    let mut first_error = None;
     for release in releases.iter().take(VERSION_LIMIT) {
         if release.get("draft") == Some(&json::Val::Bool(true)) {
             continue;
@@ -210,13 +211,47 @@ fn candidates(data: &[u8], pkg_id: &str, arch: TargetArch) -> Result<Vec<Release
         {
             continue;
         }
-        if let Some(asset) = pick_asset_in_release(release, pkg_id, arch)? {
-            if asset.digest.is_some() {
-                out.push(asset);
-            }
+        match pick_asset_in_release(release, pkg_id, arch) {
+            Ok(Some(asset)) if asset.digest.is_some() => out.push(asset),
+            Ok(_) => {},
+            Err(error) => { first_error.get_or_insert(error); }
         }
     }
+    if out.is_empty() {
+        if let Some(error) = first_error { return Err(error); }
+    }
     Ok(out)
+}
+
+fn pin_versions(
+    repo: &str,
+    assets: Vec<ReleaseAsset>,
+    mut resolve: impl FnMut(&str) -> Result<String, String>,
+) -> Result<Vec<Version>, String> {
+    let mut pinned = Vec::new();
+    let mut resolved: Vec<(String, Result<String, String>)> = Vec::new();
+    let mut first_error = None;
+    for asset in assets {
+        let tag = asset.tag.clone().expect("candidate has a tag");
+        let result = match resolved.iter().find(|(key, _)| key == &tag) {
+            Some((_, result)) => result.clone(),
+            None => {
+                let result = resolve(&tag);
+                resolved.push((tag.clone(), result.clone()));
+                result
+            }
+        };
+        match result {
+            Ok(commit) => pinned.push(Version { repo: repo.into(), tag, commit, asset }),
+            Err(error) => { first_error.get_or_insert(error); }
+        }
+    }
+    if pinned.is_empty() {
+        if let Some(error) = first_error {
+            return Err(format!("Could not verify any release tags: {error}"));
+        }
+    }
+    Ok(pinned)
 }
 
 pub fn fetch_versions(repo: &str, pkg_id: &str) -> Result<Vec<Version>, String> {
@@ -231,26 +266,9 @@ pub fn fetch_versions(repo: &str, pkg_id: &str) -> Result<Vec<Version>, String> 
     if resp.status != 200 {
         return Err(format!("GitHub returned HTTP {}", resp.status));
     }
-    let mut pinned = Vec::new();
-    let mut resolved: Vec<(String, String)> = Vec::new();
-    for asset in candidates(&resp.body, pkg_id, TargetArch::current())? {
-        let tag = asset.tag.clone().expect("candidate has a tag");
-        let commit = match resolved.iter().find(|(key, _)| key == &tag) {
-            Some((_, commit)) => commit.clone(),
-            None => {
-                let commit = resolve_ref(&repo, "tags", &tag)?;
-                resolved.push((tag.clone(), commit.clone()));
-                commit
-            }
-        };
-        pinned.push(Version {
-            repo: repo.clone(),
-            tag,
-            commit,
-            asset,
-        });
-    }
-    Ok(pinned)
+    pin_versions(&repo, candidates(&resp.body, pkg_id, TargetArch::current())?, |tag| {
+        resolve_ref(&repo, "tags", tag)
+    })
 }
 
 pub(super) fn verify_asset(asset: &ReleaseAsset, length: u64, digest: &str) -> Result<(), String> {
@@ -491,6 +509,63 @@ mod tests {
         assert!(guard_update(true, false, true).is_err());
         assert!(guard_update(true, true, false).is_err());
         assert!(guard_update(false, true, true).is_ok());
+    }
+
+    #[test]
+    fn browsing_skips_bad_metadata_and_individual_unresolved_tags() {
+        let digest = "a".repeat(64);
+        let releases = format!(r#"[
+            {{"tag_name":"bad-digest","assets":[{{"name":"app.elf","browser_download_url":"https://example.com/bad.elf","size":20,"digest":"not-a-digest"}}]}},
+            {{"tag_name":"unresolved","assets":[{{"name":"app.elf","browser_download_url":"https://example.com/missing.elf","size":20,"digest":"sha256:{digest}"}}]}},
+            {{"tag_name":"good","assets":[{{"name":"app.elf","browser_download_url":"https://example.com/good.elf","size":20,"digest":"sha256:{digest}"}}]}}
+        ]"#);
+        let assets = candidates(releases.as_bytes(), "app", TargetArch::Aarch64).unwrap();
+        assert_eq!(assets.len(), 2);
+        let versions = pin_versions("owner/app", assets.clone(), |tag| {
+            if tag == "good" { Ok("b".repeat(40)) } else { Err("GitHub returned HTTP 503".into()) }
+        }).unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].tag, "good");
+        assert!(pin_versions("owner/app", assets, |_| Err("GitHub returned HTTP 503".into()))
+            .unwrap_err().contains("Could not verify any release tags"));
+    }
+
+    #[test]
+    fn plain_release_selection_recovers_from_malformed_policy_without_downgrading() {
+        let digest = "a".repeat(64);
+        let releases = format!(r#"[
+            {{"tag_name":"v4","assets":[{{"name":"app-aarch64.vbdl","browser_download_url":"https://example.com/v4.vbdl","size":20,"digest":"sha256:{digest}"}},{{"name":"violet-install.json","browser_download_url":"https://example.com/v4.json","size":20,"digest":"sha256:{digest}"}}]}},
+            {{"tag_name":"v3","assets":[{{"name":"app-aarch64.vbdl","browser_download_url":"https://example.com/v3.vbdl","size":20,"digest":"sha256:{digest}"}}]}},
+            {{"tag_name":"v2","assets":[{{"name":"app-aarch64.vbdl","browser_download_url":"https://example.com/v2.vbdl","size":20,"digest":"sha256:{digest}"}}]}}
+        ]"#);
+        let prepare = |asset: &ReleaseAsset| {
+            if asset.policy.is_some() {
+                parse_policy(b"{ malformed", "app", &digest)
+            } else { Ok(false) }
+        };
+        let choose = |updating, installed| select_release_asset(
+            releases.as_bytes(), "app", TargetArch::Aarch64, updating, installed, prepare,
+        );
+        assert_eq!(choose(false, None).unwrap().unwrap().0.tag.as_deref(), Some("v3"));
+        assert_eq!(choose(true, Some("v2")).unwrap().unwrap().0.tag.as_deref(), Some("v3"));
+        assert!(choose(true, Some("v3")).unwrap_err().contains("installed version kept"));
+        assert!(choose(true, Some("unknown")).is_err());
+        assert!(choose(true, None).is_err());
+
+        let bad_policy_digest = releases.replace(
+            &format!(r#""browser_download_url":"https://example.com/v4.json","size":20,"digest":"sha256:{digest}""#),
+            r#""browser_download_url":"https://example.com/v4.json","size":20,"digest":"sha256:invalid""#,
+        );
+        assert_eq!(select_release_asset(bad_policy_digest.as_bytes(), "app", TargetArch::Aarch64,
+            false, None, |_| Ok(())).unwrap().unwrap().0.tag.as_deref(), Some("v3"));
+
+        // The valid fresh-only policy is an authorization denial, never a
+        // malformed-candidate reason to select the previous replacement.
+        let (selected, fresh_only) = select_release_asset(
+            releases.as_bytes(), "app", TargetArch::Aarch64, true, Some("v2"), |_| Ok(true),
+        ).unwrap().unwrap();
+        assert_eq!(selected.tag.as_deref(), Some("v4"));
+        assert!(guard_update(true, false, fresh_only).is_err());
     }
 
     #[test]
