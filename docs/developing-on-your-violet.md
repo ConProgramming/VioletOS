@@ -53,11 +53,6 @@ actually needs to expose them. Snapshots are capped at 16 KiB. The runtime
 exposes only the current process while the screen is interactive. The physical
 phone uses the existing app screen-share grant.
 
-Host Python gesture tests support both tap pairs and explicit phases, so
-down/move/up or focus changes can exercise press cancellation. For example,
-`VIOLET_FAKE_EVENTS="down,300,400;move,710,1590;up,710,1590"` simulates
-dragging out of a button before release.
-
 ---
 
 ## Track 2: Modifying VioletOS Itself (Local Dev Builds)

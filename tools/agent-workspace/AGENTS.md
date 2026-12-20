@@ -29,7 +29,7 @@ An app is either **Rust** (native, fastest) or **Python** (a single script, no c
 - Colours in `violet::colors` (`BACKGROUND`, `PANEL`, `INK`, `MUTED`, `ACCENT`); `violet::rgb(r, g, b)` for others.
 - Text: `let fonts = Fonts::load(); let face = fonts.bold(40.0);` then `face.draw(c, text, x, baseline_y, color)`, `face.centered(c, text, x0, x1, baseline_y, color)`, `face.width(text)`.
 - Shapes: `c.fill(Rect::new(x0, y0, x1, y1), color)`, `c.round_rect(rect, radius, color)`, `c.circle(cx, cy, r, color)`, `c.line(x0, y0, x1, y1, width, color)`. Buttons: `violet::button(c, &face, rect, label, bg, ink)`.
-- State that should survive a restart goes in a small file directly in `/data` named after the app: `/data/NAME` or `/data/NAME.something` (NAME is the app's name; up to 255 UTF-8 bytes per filename): `std::fs::write("/data/NAME", …)`. An app cannot see or write any other name in `/data`; `std::env::args().next()` is `/apps/NAME`.
+- State that should survive a restart goes in a small file directly in `/data` named after the app: `/data/NAME` or `/data/NAME.something` (NAME is the app's name; up to 16 characters in all, up to 4 KiB): `std::fs::write("/data/NAME", …)`. An app cannot see or write any other name in `/data`; `std::env::args().next()` is `/apps/NAME`.
 
 ## What the app may use (both recipes)
 
@@ -116,11 +116,11 @@ s.show()                                # put the drawing on the panel; s.show(y
 
 for e in violet.events():               # e.kind: "down", "move", "up", "focus", "blur", "lowmemory" (free caches)
     if e.focus: redraw()                # back in front: draw everything again
-    elif e.down and e.inside(x, y, w, h): ... # capture the target; act on release
+    elif e.down and e.inside(x, y, w, h): ...
 for e in violet.events(timeout=1.0):    # e is None once a second with no touch: for clocks, timers, animation
     ...
 
-violet.save("name", value)              # JSON kept across restarts (/data/APP.name; unsafe or oversized keys use a hash)
+violet.save("name", value)              # JSON, kept across restarts (up to 4 KiB; /data/APP.name, a long name hashed)
 ok = violet.ask("net")                  # wait for the user's answer to a manifest power; True if allowed
 value = violet.load("name", default)
 violet.beep(880, 120)                   # a tone; violet.play(pcm) for 48 kHz stereo 16-bit
@@ -132,8 +132,8 @@ violet.beep(880, 120)                   # a tone; violet.play(pcm) for 48 kHz st
 ## Semantic UI and interaction checks
 
 - Give app actions stable, unique IDs. Python declarative apps can use `violet.ui.Button("Save", on_save, id="save")`; the tree publishes automatically. Custom Python drawing can use `violet.publish_ui_tree(elements)`. Rust drawing apps can publish `violet::faceplate::semantics::UiTreeSnapshot` with `UiElement::from_rect(...)` at the end of a changed layout.
-- Publish visible controls and relevant UI values, with their actual screen-space rectangles. Keep IDs stable when labels or positions change. Avoid publishing sensitive values. Buttons should activate on release within the original target and cancel on drag-away or loss of focus.
-- When the Preview tools are available, launch the app, read `emulator_ui_tree`, and use `emulator_ui_tap` with the element ID. Read the tree again to verify the state change and use a screenshot to verify the layout. Python's fake event stream supports `down,x,y;move,x,y;up,x,y` to test drag cancellation. Verify the requested behavior and persistence when relevant.
+- Publish visible controls and relevant UI values with actual screen-space rectangles. Keep IDs stable when labels or positions change, and omit sensitive values.
+- When Preview tools are available, launch the app, read `emulator_ui_tree`, use `emulator_ui_tap` with the element ID, and read the tree again to verify the state change.
 
 ## For both
 
@@ -141,5 +141,5 @@ violet.beep(880, 120)                   # a tone; violet.play(pcm) for 48 kHz st
   the rules for state). The `violet` module's own colour names (BACKGROUND, PANEL, ACCENT) are an older dark
   look: use the values in `DESIGN.md` instead.
 - Keep big touch targets (at least 120 px tall) and large text (24 px or more), with the title at the top and the home bar at the foot (DESIGN.md).
-- Keep the app small and use the provided `./build NAME` workflow. Run focused checks for the requested behavior and fix failures before installing. `get_github_app` is the way to fetch apps.
+- Be quick: the whole request should take well under a minute. Write the app in one pass, keep it to one file, and don't run anything else (no tests, no `cargo` directly, no searching the web; `get_github_app` is the one way to fetch).
 - Choose sensible defaults instead of asking.

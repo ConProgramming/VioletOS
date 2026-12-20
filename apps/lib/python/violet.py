@@ -22,8 +22,7 @@ Text comes from the same Go fonts as the Rust apps, baked at sizes 24, 32, 40,
 a panel or button of another color.
 
 On a Mac (no /dev/violet), or with VIOLET_FAKE=1, the screen is an in-memory
-buffer and events() plays VIOLET_FAKE_EVENTS ("x,y;x,y;..." taps, or explicit
-"down,x,y;move,x,y;up,x,y" gestures and "blur"/"focus") then ends
+buffer and events() plays VIOLET_FAKE_EVENTS ("x,y;x,y;..." taps) then ends
 the app, so `./build NAME` can run it once before installing.
 """
 import json
@@ -340,28 +339,16 @@ def _decode(raw):
 
 
 _swallow = False
-_home_armed = False
 
 
 def _home_tap(e):
-    """Capture a header gesture, navigating only on release inside Home."""
-    global _swallow, _home_armed
-    if e.kind in ("blur", "cancel", "focus"):
-        _swallow = False
-        _home_armed = False
+    """A press on the header's Home button (and the lift that ends it)."""
+    global _swallow
     if _swallow and e.kind in ("move", "up"):
-        _home_armed = _home_armed and e.inside(*HOME_BOX)
-        if e.up:
-            _swallow = False
-            if _home_armed:
-                home()
-            _home_armed = False
+        _swallow = e.kind != "up"
         return True
-    if e.down:
-        _swallow = _screen is not None and _screen._header and e.inside(*HOME_BOX)
-        _home_armed = _swallow
-        return _swallow
-    return False
+    _swallow = _screen is not None and _screen._header and e.down and e.inside(*HOME_BOX)
+    return _swallow
 
 
 def events(timeout=None):
@@ -391,6 +378,8 @@ def events(timeout=None):
             if e.kind == "quit":
                 return
             if _home_tap(e):
+                if e.down:
+                    home()
                 continue
             yield e
     fd = os.open("/dev/violet/events", os.O_RDONLY)
@@ -408,6 +397,8 @@ def events(timeout=None):
         if e.kind == "quit":
             return
         if _home_tap(e):
+            if e.down:
+                home()
             continue
         yield e
 
@@ -415,20 +406,10 @@ def events(timeout=None):
 def _fake_events(timeout):
     yield Event("focus", value=1)
     spec = os.environ.get("VIOLET_FAKE_EVENTS", "")
-    for token in filter(None, spec.split(";")):
-        parts = token.strip().split(",")
-        if len(parts) == 2:
-            x, y = map(int, parts)
-            gesture = [Event("down", x, y), Event("up", x, y)]
-        elif len(parts) == 3 and parts[0] in ("down", "move", "up"):
-            gesture = [Event(parts[0], int(parts[1]), int(parts[2]))]
-        elif len(parts) == 1 and parts[0] in ("focus", "blur", "cancel", "lowmemory", "quit"):
-            if parts[0] == "quit":
-                break
-            gesture = [Event(parts[0])]
-        else:
-            raise ValueError("invalid VIOLET_FAKE_EVENTS token %r" % token)
-        for e in gesture:
+    for pair in filter(None, spec.split(";")):
+        x, y = (int(v) for v in pair.split(","))
+        for kind in ("down", "up"):
+            e = Event(kind, x, y)
             if not _home_tap(e):
                 yield e
         if timeout is not None:
@@ -623,103 +604,43 @@ def _app():
     return parts[2] if len(parts) > 2 and parts[1] == "apps" else ""
 
 
-def _key_hash(key):
-    h = 0xcbf29ce484222325
-    for b in key.encode("utf-8", "surrogatepass"):
-        h = ((h ^ b) * 0x100000001b3) & 0xffffffffffffffff
-    return "%016x" % h
-
-
-def _safe_filename(name):
-    return bool(name) and name not in (".", "..") and not any(c in name for c in "/\\\0")
-
-
-def _keepable_filename(name):
-    if not _safe_filename(name):
-        return False
-    try:
-        return len(name.encode("utf-8")) <= 255
-    except UnicodeEncodeError:
-        return False
-
-
-def _app_key(name, app):
-    return name[len(app) + 1:] if name.startswith(app + ".") else name
-
-
 def _file(name):
     """The file in /data for save(name): an app may keep files only under its
     own name (/data/APP or /data/APP.something), so other names get the
-    app's name in front. VioletFS retains names up to 255 UTF-8 bytes.
-    Unsafe or longer keys use APP.~ followed by a full 64-bit hash. A key
-    beginning with '~' is hashed too, reserving that namespace."""
-    if not isinstance(name, str) or not name:
-        raise ValueError("violet: storage key must be a nonempty string")
+    app's name in front. Names in /data are kept up to 16 characters, so a
+    longer one becomes APP. and a hash of the key (never a cut-off name,
+    which two keys could share or another app could own)."""
     app = _app()
     if FAKE or not app:
-        if len(name) <= 16 and _keepable_filename(name):
-            return name
-        return "~" + _key_hash(name)
-    if not _keepable_filename(app):
-        raise ValueError("violet: invalid storage app name")
-    if name == app:
-        return app
-    key = _app_key(name, app)
-    full = app + "." + key
-    if not key.startswith("~") and _keepable_filename(full):
-        return full
-    hashed = app + ".~" + _key_hash(key)
-    if not _keepable_filename(hashed):
-        raise ValueError("violet: invalid storage app name")
-    return hashed
-
-
-def _legacy_file(name):
-    """Existing SDK filename, if it was a safe and valid path component."""
-    app = _app()
-    if FAKE or not app:
-        legacy = name[:16]
-        return legacy if _keepable_filename(legacy) else None
+        return name[:16]
     if name == app and len(app) <= 16:
-        return app if _keepable_filename(app) else None
-    key = _app_key(name, app)
+        return app
+    key = name[len(app) + 1:] if name.startswith(app + ".") else name
     full = app + "." + key
     if len(full) <= 16:
-        return full if _keepable_filename(full) else None
+        return full
     room = 16 - len(app) - 1
     if room < 3:
-        return None
-    try:
-        key.encode("utf-8")
-    except UnicodeEncodeError:
-        return None
-    legacy = app + "." + _key_hash(key)[:room]
-    return legacy if _keepable_filename(legacy) else None
+        raise ValueError("violet: app name %r is too long to keep files (at most 12 characters)" % app)
+    h = 0xcbf29ce484222325
+    for b in key.encode():
+        h = ((h ^ b) * 0x100000001b3) & 0xffffffffffffffff
+    return app + "." + ("%016x" % h)[:room]
 
 
 def save(name, value):
-    """Keep a JSON value across restarts (/data/APP.NAME)."""
+    """Keep a small JSON value across restarts (/data/APP.NAME, up to 4 KiB)."""
     with open(os.path.join(_data_dir(), _file(name)), "w") as f:
         json.dump(value, f, separators=(",", ":"))
 
 
 def load(name, default=None):
-    """What save(name, ...) kept, or default. Older SDK filenames are tried
-    if the new filename has never been saved."""
+    """What save(name, ...) kept, or default."""
     try:
-        directory = _data_dir()
-        filename = _file(name)
-        try:
-            with open(os.path.join(directory, filename)) as f:
-                return json.load(f)
-        except FileNotFoundError:
-            legacy = _legacy_file(name)
-            if legacy is not None and legacy != filename:
-                with open(os.path.join(directory, legacy)) as f:
-                    return json.load(f)
+        with open(os.path.join(_data_dir(), _file(name))) as f:
+            return json.load(f)
     except (OSError, ValueError):
-        pass
-    return default
+        return default
 
 
 # ---- Semantic UI metadata ----
@@ -873,8 +794,8 @@ class Journal:
     def __init__(self, key, default):
         self.key = key
         self._default = default
-        self._slots = (key + "_a", key + "_b")
-        self._legacy_slots = (key[:10] + "_a", key[:10] + "_b")
+        self._slot_a = key[:10] + "_a"
+        self._slot_b = key[:10] + "_b"
         self._seq = 0
         self._next_slot = 0
         self.data = self.load()
@@ -882,24 +803,18 @@ class Journal:
     def _copy(self, val):
         return json.loads(json.dumps(val))
 
-    def _read_slots(self, slots):
+    def load(self):
         best_seq = -1
         best_val = None
         best_idx = -1
-        for idx, slot in enumerate(slots):
+        for idx, slot in enumerate((self._slot_a, self._slot_b)):
             rec = load(slot, None)
-            if isinstance(rec, dict) and type(rec.get("seq")) is int and "data" in rec:
+            if isinstance(rec, dict) and isinstance(rec.get("seq"), int) and "data" in rec:
                 if rec["seq"] > best_seq:
                     best_seq = rec["seq"]
                     best_val = rec["data"]
                     best_idx = idx
-        return best_seq, best_val, best_idx
-
-    def load(self):
-        best_seq, best_val, best_idx = self._read_slots(self._slots)
-        if best_idx < 0 and self._legacy_slots != self._slots:
-            best_seq, best_val, best_idx = self._read_slots(self._legacy_slots)
-        if best_idx >= 0:
+        if best_val is not None:
             self._seq = best_seq
             self._next_slot = 1 - best_idx
             self.data = best_val
@@ -912,10 +827,10 @@ class Journal:
     def save(self, value=None):
         if value is not None:
             self.data = value
-        seq = self._seq + 1
-        save(self._slots[self._next_slot], {"seq": seq, "data": self.data})
-        self._seq = seq
+        self._seq += 1
+        slot = self._slot_b if self._next_slot else self._slot_a
         self._next_slot = 1 - self._next_slot
+        save(slot, {"seq": self._seq, "data": self.data})
         return self.data
 
 
@@ -1120,17 +1035,15 @@ class _UI:
 
     @staticmethod
     def run(title, state, view_fn, tick=None, bg=BACKGROUND):
-        """Run a declarative app with automatic layout, semantic UI metadata,
-        and callbacks on release inside the widget originally pressed. Set
-        widget id= explicitly when its identity should persist across layout changes."""
+        """Run a declarative app with automatic layout, header, hit-testing and semantic UI metadata.
+        Set widget id= explicitly when its identity should persist across layout changes."""
         scr = Screen()
         hits = []
         data = state.data if isinstance(state, Journal) else state
-        pressed = None
         last_tree = None
 
         def draw():
-            nonlocal pressed, last_tree
+            nonlocal last_tree
             hits.clear()
             elements = [{"id": "navigation.home", "role": "button", "label": "Home", "rect": HOME_BOX}]
             scr.fill(bg)
@@ -1139,14 +1052,13 @@ class _UI:
             if root is not None:
                 _render_widget(scr, root, 40, 260, W - 80, bg, hits, elements, "root")
             scr.show()
-            if pressed is not None and not any(hit == pressed for hit, _ in hits):
-                pressed = None
             if elements != last_tree:
                 try:
                     publish_ui_tree(elements)
                 except (OSError, ValueError) as error:
                     log("violet: UI tree unavailable:", error)
-                last_tree = elements
+                else:
+                    last_tree = elements
 
         draw()
         ev_iter = events(timeout=tick) if tick is not None else events()
@@ -1154,24 +1066,13 @@ class _UI:
             if e is None:
                 draw()
             elif e.focus:
-                pressed = None
                 draw()
-            elif e.kind in ("blur", "cancel", "quit"):
-                pressed = None
             elif e.down:
-                pressed = next((hit for hit, _ in hits if e.inside(*hit[0])), None)
-            elif e.move:
-                if pressed is not None and not e.inside(*pressed[0]):
-                    pressed = None
-            elif e.up:
-                hit = pressed
-                pressed = None
-                if hit is not None and e.inside(*hit[0]):
-                    for current, cb in hits:
-                        if current == hit:
-                            cb()
-                            draw()
-                            break
+                for hit, cb in hits:
+                    if e.inside(*hit[0]):
+                        cb()
+                        draw()
+                        break
 
 
 ui = _UI()
