@@ -315,12 +315,21 @@ struct BroRuntimeSnapshot: Equatable, Sendable {
     var error: String? = nil
 }
 
+enum AppBuilderChoice {
+    case local, codex
+
+    static let preferenceKey = "models.useLocalAppBuilder"
+
+    static func select(signedIn: Bool, preferLocal: Bool) -> Self {
+        signedIn && !preferLocal ? .codex : .local
+    }
+}
+
 struct LocalBuilderRuntimeSnapshot: Equatable, Sendable {
     var workerRunning: Bool = false
     var ready: Bool = false
     var building: Bool = false
-    var usingCodex: Bool = false
-    var codexSignedIn: Bool = false
+    var choice: AppBuilderChoice = .local
     var port: Int = 8080
     var modelID: String = "flint"
     var progressDetail: String? = nil
@@ -770,7 +779,7 @@ enum LocalModelInventory {
 
         let broActive = input.voiceBackendIsBro && input.bro.hasPairToken
         let isThinking = !broActive && speech.voiceReady && speech.activity == "thinking"
-        let isLocalBuilding = input.builder.building && !input.builder.usingCodex
+        let isLocalBuilding = input.builder.building && input.builder.choice == .local
         let isAnsweringApp: Bool = {
             if case .localChat = input.appModel.backend, input.appModel.activeApp != nil { return true }
             return false
@@ -1104,7 +1113,7 @@ enum LocalModelInventory {
         let activeTask: String?
         let detail: String?
 
-        if b.usingCodex || (b.codexSignedIn && !b.workerRunning && !b.building) {
+        if b.choice == .codex {
             state = .off
             isLoaded = false
             activeTask = nil
@@ -1124,7 +1133,7 @@ enum LocalModelInventory {
             isLoaded = false
             activeTask = "Starting builder"
             detail = "violet_builder on 127.0.0.1:\(b.port)"
-        } else if b.nanoReady {
+        } else if b.nanoReady || (input.inkling.checkpointInstalled && input.inkling.runtimeInstalled && !b.nanoUnavailable) {
             state = .ready
             isLoaded = false
             activeTask = nil

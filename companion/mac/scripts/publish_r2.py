@@ -32,6 +32,11 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from mac_build_utils import sha256_file
+from generate_appcast import sign_and_verify_feed
+
+SPARKLE_NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
+CHANNEL = f"{{{SPARKLE_NS}}}channel"
+VERSION = f"{{{SPARKLE_NS}}}version"
 
 DEFAULT_BUCKET = "violet-downloads"
 DEFAULT_KEY_PREFIX = "mac"
@@ -387,9 +392,20 @@ def preflight_validate(
     _sign_update_verify(sign_update, appcast_path, account=account, ed_key_file=ed_key_file)
     appcast_bytes = appcast_path.read_bytes()
     root = ET.fromstring(appcast_bytes)
-    enclosure = root.find(".//enclosure")
+    items = root.findall("./channel/item")
+    if len(items) != 1 or len(items[0].findall(CHANNEL)) > 1:
+        raise SystemExit("Publish a single signed release item at a time")
+    item = items[0]
+    channel = item.findtext(CHANNEL)
+    if channel not in (None, "beta"):
+        raise SystemExit("Unsupported release channel")
+    if item.findtext(VERSION) != str(meta["build"]):
+        raise SystemExit("Appcast build does not match release metadata")
+    enclosure = item.find("enclosure")
     if enclosure is None:
         raise SystemExit("appcast.xml missing <enclosure>")
+    if channel == "beta":
+        public_base_url = beta_base(public_base_url, meta)
     expected_url = f"{public_base_url.rstrip('/')}/{dmg_path.name}"
     if enclosure.attrib.get("url") != expected_url:
         raise SystemExit(f"appcast enclosure url {enclosure.attrib.get('url')!r} != {expected_url!r}")
@@ -399,6 +415,40 @@ def preflight_validate(
         raise SystemExit("appcast enclosure missing sparkle:edSignature")
 
     return meta, actual_sha, appcast_bytes
+
+
+def beta_base(base: str, meta: dict) -> str:
+    build = str(meta["build"])
+    if not build.isascii() or not build.isdecimal():
+        raise SystemExit("Beta builds require a numeric CFBundleVersion")
+    return f"{base.rstrip('/')}/beta/{build}"
+
+
+def combine_beta(current: bytes, beta: ET.Element, sign_update: Path,
+                 account: str | None, ed_key_file: Path | None) -> bytes:
+    # Only carry forward a stable item from a verified feed. Replace any older beta.
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "appcast.xml"
+        path.write_bytes(current)
+        _sign_update_verify(sign_update, path, account=account, ed_key_file=ed_key_file)
+        root = ET.fromstring(current)
+        channel = root.find("channel")
+        if channel is None or len(root.findall("channel")) != 1:
+            raise SystemExit("Expected one existing appcast channel")
+        for item in channel.findall("item"):
+            if int(item.findtext(VERSION)) >= int(beta.findtext(VERSION)):
+                raise SystemExit("Beta build must be newer than all published builds")
+            if item.findtext(CHANNEL) == "beta":
+                channel.remove(item)
+            elif item.find(CHANNEL) is not None:
+                raise SystemExit("Unexpected channel in published appcast")
+        if len(channel.findall("item")) != 1:
+            raise SystemExit("Expected one stable release in the published appcast")
+        channel.append(beta)
+        ET.register_namespace("sparkle", SPARKLE_NS)
+        ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
+        sign_and_verify_feed(sign_update, path, account, ed_key_file)
+        return path.read_bytes()
 
 
 def publish_release(
@@ -431,12 +481,23 @@ def publish_release(
         allow_unnotarized=allow_unnotarized,
     )
     prefix = key_prefix.strip("/")
+    appcast_key = f"{prefix}/appcast.xml"
+    feed_url = f"{public_base_url.rstrip('/')}/appcast.xml"
+    item = ET.fromstring(appcast_bytes).find("./channel/item")
+    beta = item.findtext(CHANNEL) == "beta"
+    feed_headers = {"Content-Type": "application/xml; charset=utf-8", "Cache-Control": FEED_CACHE_CONTROL}
+    if beta:
+        _, headers, current = client.request("GET", bucket, appcast_key)
+        # Fail closed if another release changed the feed while the DMG was uploading.
+        feed_headers["If-Match"] = headers["etag"]
+        appcast_bytes = combine_beta(current, item, sign_update, account, ed_key_file)
+        public_base_url = beta_base(public_base_url, meta)
+        prefix = beta_base(prefix, meta)
     dmg_key = f"{prefix}/{dmg_path.name}"
     sha_key = f"{prefix}/{sha_path.name}"
     version = str(meta["version"])
     rel_key = f"{prefix}/releases/{version}/{dmg_path.name}.json"
-    latest_key = f"{prefix}/latest.json"
-    appcast_key = f"{prefix}/appcast.xml"
+    latest_key = f"{key_prefix.strip('/')}/beta/latest.json" if beta else f"{prefix}/latest.json"
 
     latest_payload = (json.dumps(build_latest_manifest(meta, public_base_url=public_base_url), indent=2) + "\n").encode("utf-8")
     sha_bytes = sha_path.read_bytes()
@@ -495,13 +556,7 @@ def publish_release(
         content_type="application/json; charset=utf-8",
         cache_control=FEED_CACHE_CONTROL,
     )
-    client.put_bytes(
-        bucket,
-        appcast_key,
-        appcast_bytes,
-        content_type="application/xml; charset=utf-8",
-        cache_control=FEED_CACHE_CONTROL,
-    )
+    client.request("PUT", bucket, appcast_key, body=appcast_bytes, extra_headers=feed_headers)
 
     # Phase 4: Fetch back published appcast.xml and verify byte equality + EdDSA signature
     fetched_xml = client.get_object(bucket, appcast_key)
@@ -516,7 +571,7 @@ def publish_release(
         tmp_xml.unlink(missing_ok=True)
     if verify_public_http:
         req = urllib.request.Request(
-            f"{public_base_url.rstrip('/')}/appcast.xml",
+            feed_url,
             headers={"Cache-Control": "no-cache"},
         )
         with urllib.request.urlopen(req, timeout=30) as resp:

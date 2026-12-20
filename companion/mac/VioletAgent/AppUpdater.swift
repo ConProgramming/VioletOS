@@ -9,6 +9,20 @@ import Sparkle
 final class AppUpdater: NSObject, ObservableObject {
     static let shared = AppUpdater()
 
+    @Published var channel: UpdateChannel {
+        didSet {
+            guard channel != oldValue else { return }
+            defaults.set(channel.rawValue, forKey: UpdateChannel.defaultsKey)
+            availableUpdate = nil
+            statusNote = nil
+            lastCheckedAt = nil
+            phase = .idle
+            if automaticChecksEnabled { checkForUpdatesSilently() }
+        }
+    }
+    @Published private(set) var probing = false
+    var canChangeChannel: Bool { isConfigured && !probing && !phase.isActiveFlow && !showUpdateSheet }
+
     @Published var automaticChecksEnabled: Bool {
         didSet {
             guard automaticChecksEnabled != oldValue else { return }
@@ -64,6 +78,7 @@ final class AppUpdater: NSObject, ObservableObject {
 
     init(defaults: UserDefaults = AgentIsolation.defaults) {
         self.defaults = defaults
+        self.channel = UpdateChannel.saved(in: defaults)
         self.automaticChecksEnabled = Store.profile != "Dev" && UpdaterPolicy.automaticChecksDefault(in: defaults)
         super.init()
     }
@@ -135,6 +150,7 @@ final class AppUpdater: NSObject, ObservableObject {
         activeUserInitiatedFlow = false
         lastCheckAttemptAt = Date()
         recordStagingEvent("silent_check_started")
+        probing = true
         updater.checkForUpdateInformation()
     }
 
@@ -150,6 +166,7 @@ final class AppUpdater: NSObject, ObservableObject {
         lastCheckAttemptAt = Date()
         statusNote = "Checking for updates…"
         recordStagingEvent("manual_probe_started")
+        probing = true
         updater.checkForUpdateInformation()
     }
 
@@ -369,6 +386,10 @@ final class AppUpdater: NSObject, ObservableObject {
 // MARK: - SPUUpdaterDelegate
 
 extension AppUpdater: SPUUpdaterDelegate {
+    nonisolated func allowedChannels(for updater: SPUUpdater) -> Set<String> {
+        MainActor.assumeIsolated { channel.allowedChannels }
+    }
+
     nonisolated func feedURLString(for updater: SPUUpdater) -> String? {
         MainActor.assumeIsolated {
             config?.feedURL.absoluteString
@@ -415,7 +436,7 @@ extension AppUpdater: SPUUpdaterDelegate {
                     userInfo: [NSLocalizedDescriptionKey: "Updater configuration is missing."]
                 )
             }
-            let allowed = UpdaterPolicy.itemAllowed(
+            let allowed = channel.accepts(item.channel) && UpdaterPolicy.itemAllowed(
                 installationType: item.installationType,
                 isInformationOnly: item.isInformationOnlyUpdate,
                 fileURL: item.fileURL,
@@ -439,11 +460,12 @@ extension AppUpdater: SPUUpdaterDelegate {
 
     nonisolated func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {
         MainActor.assumeIsolated {
+            guard channel.accepts(item.channel) else { return }
             let candidate = UpdateCandidate(
                 version: item.displayVersionString,
                 build: item.versionString,
                 minimumSystemVersion: item.minimumSystemVersion,
-                fileURL: item.fileURL
+                fileURL: item.fileURL, channel: item.channel
             )
             let wasAlreadyKnown = availableUpdate == candidate
             availableUpdate = candidate
@@ -483,6 +505,7 @@ extension AppUpdater: SPUUpdaterDelegate {
 
     nonisolated func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: (any Error)?) {
         MainActor.assumeIsolated {
+            probing = false
             if let error {
                 let ns = error as NSError
                 let isNoUpdate = ns.domain == SUSparkleErrorDomain && ns.code == Int(SUError.noUpdateError.rawValue)
@@ -537,7 +560,7 @@ extension AppUpdater: SPUUserDriver {
                 version: appcastItem.displayVersionString,
                 build: appcastItem.versionString,
                 minimumSystemVersion: appcastItem.minimumSystemVersion,
-                fileURL: appcastItem.fileURL
+                fileURL: appcastItem.fileURL, channel: appcastItem.channel
             )
             availableUpdate = candidate
             cancelBlock = nil

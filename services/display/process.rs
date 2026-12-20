@@ -1846,6 +1846,9 @@ impl server::Board for Board {
     fn ring_live(&mut self) -> bool {
         self.shm.is_live() || ring(1) == RING_LIVE
     }
+    fn touch_ring_authoritative(&mut self) -> bool {
+        self.shm.is_live()
+    }
     fn ring_next_meta_ns(&mut self) -> Option<(i32, i32, bool, u8, u64)> {
         let now = self.now_ns();
         if let Some(v) = self.shm.next_primary(now) {

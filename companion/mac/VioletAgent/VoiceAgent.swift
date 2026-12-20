@@ -237,7 +237,8 @@ final class VoiceAgent: VoiceBackend {
                 }
             }
         }
-        recentPeak = max(peak, recentPeak * 0.97)
+        // Zero-filled silence (the phone's gate is shut) says nothing about the room: hold the gain.
+        if peak > 0 { recentPeak = max(peak, recentPeak * 0.97) }
         gain = min(20, 0.25 / max(recentPeak, 0.0125))
         frame(3, out)
     }

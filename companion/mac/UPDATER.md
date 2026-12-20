@@ -61,6 +61,25 @@ Both `UpdaterPolicy.validateConfiguration` (at runtime) and `companion/mac/scrip
    ```
    Upload `appcast.xml` to Cloudflare R2 bucket `violet-downloads` at key `mac/appcast.xml` (`Content-Type: application/xml; charset=utf-8`, short `Cache-Control`, served at `https://downloads.tellviolet.com/mac/appcast.xml`) alongside `mac/Violet-Agent-<version>-macos-arm64.dmg`.
 
+## Beta releases
+
+In **Settings → Updates → Release channel**, Stable is the default. Beta adds early builds to the stable updates offered by Sparkle. Switching back clears pending offers and waits for a newer stable build. It does not downgrade the installed app. The picker first needs to ship in a stable release, or testers can install a signed build containing it directly and select Beta.
+
+Use increasing numeric CFBundleVersion values across both channels. Sign and notarize the app and DMG as usual. For beta, replace step 4 with these commands from the repository root, using the release Mac's existing R2 environment and release signing account.
+
+```sh
+python3 companion/mac/scripts/generate_appcast.py \
+  --channel beta --artifact "$DMG" --metadata release-metadata.json \
+  --output beta-item.xml --sign-update build/sparkle/bin/sign_update
+python3 companion/mac/scripts/publish_r2.py \
+  --dmg "$DMG" --metadata release-metadata.json --appcast beta-item.xml \
+  --sign-update build/sparkle/bin/sign_update --verify-public-http --confirm-live-r2
+```
+
+Never upload `beta-item.xml` directly. The publisher verifies the current signed feed, keeps its stable item, replaces the beta item, signs the combined feed and conditionally writes it using the original ETag. If another release changed the feed, check the new build numbers before retrying. Beta artifacts live under `mac/beta/<build>/` and the beta manifest at `mac/beta/latest.json`. The stable download and `mac/latest.json` stay unchanged. Use `--dry-run` on the publisher to check local inputs without accessing R2.
+
+The next stable release should have a higher build number than all published betas. Its ordinary stable-only feed ends the beta cycle. Testers remain opted in for the next beta.
+
 ## Verification & tests
 
 ```sh
