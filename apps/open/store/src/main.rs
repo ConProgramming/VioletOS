@@ -2115,7 +2115,9 @@ impl Store {
         let keys = self.keyboard.next_tick().filter(|_| self.typing.is_some()).map(|at| at.saturating_duration_since(now));
         // a notice that stands wakes the screen when it is time for it to go
         let notice = self.notice.as_ref().and_then(|(_, _, n)| n.due(now)).filter(|_| held_ms().is_none());
-        let worker = (self.refreshing || !self.downloading.is_empty()).then_some(Duration::from_millis(60));
+        let worker = (self.refreshing || !self.downloading.is_empty()
+            || self.page.as_ref().is_some_and(|page| page.versions_loading))
+            .then_some(Duration::from_millis(60));
         // a press held back in the list, or a quick tap waiting for its flash to be over
         let held = self.held.wait(now);
         [keys, notice, worker, held].into_iter().flatten().min()
@@ -3649,6 +3651,12 @@ mod tests {
         let mut s = store();
         s.page = Some(Page::new("skybreak", 0.0));
         s.page.as_mut().unwrap().versions_loading = true;
+        assert_eq!(s.wait(), Some(Duration::from_millis(60)), "version loading wakes the redraw loop");
+        let mut cv = Canvas::new(violet::W, violet::H);
+        let f = Typography::load();
+        let entry = s.page_entry().unwrap().clone();
+        s.draw_page(&mut cv, &f, &entry, 0.0);
+        assert!(!s.page.as_ref().unwrap().action_bands.borrow().iter().any(|band| band.0 == Target::PageVersion(0)));
         let version = github::versions::Version {
             repo: "nskpaun/skybreak-arena".into(), tag: "v1".into(), commit: "a".repeat(40),
             asset: github::ReleaseAsset {
@@ -3662,11 +3670,15 @@ mod tests {
         });
         assert!(s.poll_worker());
         assert!(s.page.as_ref().unwrap().versions.is_none());
+        assert_eq!(s.wait(), Some(Duration::from_millis(60)), "an unrelated result cannot stop polling");
         let _ = s.worker_tx.send(github::WorkerMsg::Versions {
             key: "skybreak".into(), result: Ok(vec![version]),
         });
         assert!(s.poll_worker());
-        let entry = s.page_entry().unwrap().clone();
+        assert!(!s.page.as_ref().unwrap().versions_loading);
+        s.draw_page(&mut cv, &f, &entry, 0.0);
+        assert!(s.page.as_ref().unwrap().action_bands.borrow().iter().any(|band| band.0 == Target::PageVersion(0)),
+            "the result renders a selectable release on the next frame without any touch");
         s.select_version(&entry, 0);
         assert_eq!(s.page.as_ref().unwrap().confirm_version, Some(0));
         assert!(!s.fetching.contains_key("skybreak"), "first tap cannot install");
