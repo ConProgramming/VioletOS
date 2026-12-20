@@ -1150,7 +1150,7 @@ impl Display {
             self.focused = false;
             self.settle(hw, now);
         }
-        self.comp.scene.set_band(trusted::TRUST_STRIP_H);
+        self.comp.scene.set_band(0);
         self.comp.scene.set_under(false);
         self.comp.scene.set_power(true);
         // If a classic app replaces a question on the glass, its first
@@ -1160,14 +1160,16 @@ impl Display {
             return Message::error(BUSY);
         }
         let (first, end) = if replacing_question { (0, super::display::CLASSIC_H as u32) } else { (first, end) };
-        match self.comp.present_classic(hw, m.value, first, end) {
+        match self.comp.present_classic_with(hw, m.value, first, end, ui::idle_trust_row) {
             Ok(_) => {
-                let strip = Rect::new(0, 0, W, trusted::TRUST_STRIP_H);
-                // Classic apps have a separate opaque edge rather than an alpha band.
-                Pen::new(hw, strip).rect(0, 0, W, trusted::TRUST_STRIP_H,
-                    ui::trust_idle(self.band.studio, self.band.ground));
-                hw.clean(strip.y0, strip.y1);
-                hw.scanout_wrote(strip);
+                let cue = Rect::new(trusted::TRUST_RING_X - trusted::TRUST_RING_RADIUS,
+                    trusted::TRUST_RING_TOP, trusted::TRUST_RING_X + trusted::TRUST_RING_RADIUS,
+                    trusted::TRUST_RING_BOTTOM);
+                // Partial classic presents may not touch the cue. It still belongs to Display,
+                // while any presented row already had its reserved pixels masked before copy.
+                ui::trust_ring(&mut Pen::new(hw, cue), false);
+                hw.clean(cue.y0, cue.y1);
+                hw.scanout_wrote(cue);
                 hw.scanout_commit();
                 if replacing_question {
                     self.ask_out_ns = 0;
@@ -3328,10 +3330,9 @@ impl Display {
                 let mut pen = Pen { hw: &mut *hw, clip, row: Some((y, &mut row[..])) };
                 ui::paint_header(&mut pen, self.band.status, self.band.indicators, &j.voice, j.palette, self.band.studio, self.band.ground);
             }
-            if y < trusted::TRUST_STRIP_H {
+            if (trusted::TRUST_RING_TOP..trusted::TRUST_RING_BOTTOM).contains(&y) {
                 let mut pen = Pen { hw: &mut *hw, clip, row: Some((y, &mut row[..])) };
-                let ground = ui::trust_background(self.band.studio, self.band.ground, j.palette.uniform_ground);
-                ui::trust_strip(&mut pen, false, self.band.studio, Some(ground));
+                ui::trust_ring(&mut pen, false);
             }
             hw.put_row(y, a, &row[a as usize..b as usize]);
         } else if j.alpha_overlay && self.droplet.lip_p().is_some() && !j.top && y >= j.band_rows && j.now && !self.edge.visible() && j.dn.is_none() {
@@ -3360,7 +3361,7 @@ impl Display {
         } else {
             // (a board that does not let Display read the surface: the row copied into scanout and
             // painted over there, as before)
-            self.comp.recopy(hw, clip);
+            self.recopy_row_outside_cue(hw, clip);
             let mut pen = Pen::new(&mut *hw, clip);
             self.lay(&mut pen, y, j, cn);
         }
@@ -3398,10 +3399,8 @@ impl Display {
         if band_row {
             ui::paint_header(pen, self.band.status, self.band.indicators, &j.voice, j.palette, self.band.studio, self.band.ground);
         }
-        if y < trusted::TRUST_STRIP_H {
-            let sampled = if j.launching { j.palette.uniform_ground } else { j.palette.fade.or(j.palette.uniform_ground) };
-            let ground = ui::trust_background(self.band.studio, self.band.ground, sampled);
-            ui::trust_strip(pen, false, self.band.studio, Some(ground));
+        if (trusted::TRUST_RING_TOP..trusted::TRUST_RING_BOTTOM).contains(&y) {
+            ui::trust_ring(pen, false);
         }
     }
 
@@ -3474,7 +3473,6 @@ impl Display {
         let lift = ((1.0 - p) * H.saturating_sub(top) as f32 + 0.5) as u32;
         // the scrim: black at 18 % of the way there, as an integer weight of 256
         let dim = (p * ASK_SCRIM * 256.0 + 0.5) as u32;
-        let idle_ground = ui::trust_background(true, self.band.ground, self.palette.uniform_ground);
         let (status, indicators) = (self.band.status, self.band.indicators);
         // The frame that finishes leaving shows the regular over-app
         // header, so releasing the hardware plane later does not flash an
@@ -3511,13 +3509,11 @@ impl Display {
                         }
                         ui::paint_header(&mut pen, status, indicators, &closing_voice,
                             palette, self.band.studio, self.band.ground);
-                        let ground = ui::trust_background(self.band.studio, self.band.ground,
-                            palette.fade.or(palette.uniform_ground));
-                        ui::trust_strip(&mut pen, false, self.band.studio, Some(ground));
+                        ui::trust_ring(&mut pen, false);
                     } else {
                         ui::band_system_on(&mut pen, Mode::Prompt, indicators, status, true, self.band.ground);
                         if leaving || !still {
-                            ui::trust_idle_strip(&mut pen, true, Some(idle_ground), dim);
+                            ui::trust_ring(&mut pen, false);
                         }
                     }
                 }
@@ -3553,23 +3549,36 @@ impl Display {
         false
     }
 
+    /// Restore one app row while leaving the opaque cue's exact pixel span owned by Display.
+    fn recopy_row_outside_cue<B: Board>(&mut self, hw: &mut B, row: Rect) {
+        if let Some((left, right)) = trusted::trust_ring_span(row.y0) {
+            for part in row.outside(Rect::new(left, row.y0, right, row.y1)) {
+                if !part.is_empty() {
+                    self.comp.recopy(hw, part);
+                }
+            }
+        } else {
+            self.comp.recopy(hw, row);
+        }
+    }
+
     /// Restore a normal frame when the animated compositor cannot read the
     /// app's surface, or when the question uses the classic unanimated UI.
     /// Keep the opaque system band while restoring the app below it, which
     /// avoids ever copying untrusted pixels over the reserved cue.
     fn paint_closing_fallback<B: Board>(&mut self, hw: &mut B) {
         let t0 = hw.ticks();
-        let top = if self.over_app { trusted::TRUST_STRIP_H } else { BAND_H };
-        let rows = Rect::new(0, top, W, H);
+        let rows = Rect::new(0, BAND_H, W, H);
         let restored = self.comp.recopy(hw, rows);
         if !restored {
-            Pen::new(hw, rows).rect(0, top, W, H - top,
-                ui::trust_idle(self.band.studio, self.band.ground));
+            Pen::new(hw, rows).rect(0, BAND_H, W, H - BAND_H,
+                ui::band_ground(self.band.studio, self.band.ground));
         }
         if self.over_app && restored {
-            // Copy the app around, never through, the protected location.
-            self.comp.recopy(hw, Rect::new(0, 0, trusted::TRUST_STRIP_X0, top));
-            self.comp.recopy(hw, Rect::new(trusted::TRUST_STRIP_X1, 0, W, top));
+            // Restore the app around, never through, the reserved camera disk.
+            for y in 0..BAND_H {
+                self.recopy_row_outside_cue(hw, Rect::new(0, y, W, y + 1));
+            }
             let surface = hw.scanout();
             let palette = ui::header_colors(|x, y| surface.get((y * W + x) as usize).copied().unwrap_or(0),
                 self.palette, self.band.studio, self.band.ground);
@@ -3581,9 +3590,7 @@ impl Display {
             }
             ui::paint_header(&mut pen, self.band.status, self.band.indicators,
                 &self.voice.render(), palette, self.band.studio, self.band.ground);
-            let ground = ui::trust_background(self.band.studio, self.band.ground,
-                palette.fade.or(palette.uniform_ground));
-            ui::trust_strip(&mut pen, false, self.band.studio, Some(ground));
+            ui::trust_ring(&mut pen, false);
         } else {
             let mut pen = Pen::new(hw, Rect::new(0, 0, W, BAND_H));
             ui::band_app_on(&mut pen, self.band.status, self.band.indicators,

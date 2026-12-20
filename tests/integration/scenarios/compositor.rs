@@ -29,7 +29,7 @@ fn frames() -> u32 {
 }
 
 #[test]
-fn trust_idle_matches_every_shipped_theme_through_the_prompt_scrim() {
+fn fixed_trust_ring_ignores_every_shipped_theme_and_scrim() {
     use crate::open::sysui::resolve_band_look;
     let _w = phone();
     let themes = ["ivory", "signal", "grey", "paper", "sand", "sage", "slate", "concrete",
@@ -49,15 +49,15 @@ fn trust_idle_matches_every_shipped_theme_through_the_prompt_scrim() {
                                 ground, None, Some(depth), false);
                             let bg = look.ground.expect("shipped theme has a ground");
                             looks += 1;
-                            assert_eq!(ui::trust_idle(look.studio, Some(bg)), bg,
-                                "{theme}/{form}/{appearance}/{depth}/{ground:?}");
-                            // Both normal composition and every integer weight of
-                            // the Studio prompt's 18% scrim must remain seamless.
                             for dim in 0..=46 {
-                                let mut pen = ui::Pen::new(board, display::scene::Rect::new(360, 2, 361, 3));
-                                ui::trust_idle_strip(&mut pen, look.studio, Some(bg), dim);
-                                assert_eq!(board.screen[2 * WIDTH + 360], ui::scrim_pixel(bg, dim),
+                                let at = 8 * WIDTH + 360;
+                                board.screen[at] = ui::scrim_pixel(bg, dim);
+                                let mut pen = ui::Pen::new(board, display::scene::Rect::new(360, 8, 361, 9));
+                                ui::trust_ring(&mut pen, false);
+                                assert_eq!(pen.hw.screen[at], ui::BG,
                                     "{theme}/{form}/{appearance}/{depth}/{ground:?}, scrim={dim}");
+                                ui::trust_ring(&mut pen, true);
+                                assert_eq!(pen.hw.screen[at], ui::ACCENT);
                             }
                         }
                     }

@@ -205,13 +205,10 @@ pub struct HeaderColors {
     pub accent: u32,
     pub right: u32,
     pub fade: Option<u32>,
-    /// A uniformly colored surface under the center of the status band.
-    /// Used only as an optional idle background, never as trusted prompt ink.
-    pub uniform_ground: Option<u32>,
 }
 
 impl HeaderColors {
-    pub const INITIAL: Self = Self { left: colors::INK_1, accent: colors::ACCENT, right: colors::INK_1, fade: None, uniform_ground: None };
+    pub const INITIAL: Self = Self { left: colors::INK_1, accent: colors::ACCENT, right: colors::INK_1, fade: None };
 }
 
 fn near_accent(rgb: u32) -> bool {
@@ -248,15 +245,7 @@ pub fn header_colors(mut under: impl FnMut(u32, u32) -> u32, last: HeaderColors,
     let left = sample(0, last.left);
     let right = sample(W - 288, last.right);
     let accent = if orange * 8 >= total { left } else { colors::ACCENT };
-    // The same already-readable rows under the center of the band. Require
-    // uniformity so only a single background color can influence the idle cue.
-    let center = super::trusted::TRUST_STRIP_X0;
-    let first = 0xff00_0000 | under(center, GAP);
-    let uniform = (GAP..GAP + 32).step_by(4).all(|y| {
-        (center..super::trusted::TRUST_STRIP_X1).step_by(8).all(|x| (0xff00_0000 | under(x, y)) == first)
-    });
-    HeaderColors { left, accent, right, fade: (studio && matched * 4 >= total * 3).then_some(paper),
-        uniform_ground: uniform.then_some(first) }
+    HeaderColors { left, accent, right, fade: (studio && matched * 4 >= total * 3).then_some(paper) }
 }
 
 /// Light print where what lies under the band is dark, dark print where it is light: the mean
@@ -422,7 +411,7 @@ pub fn paint_over(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voic
 /// when provided and contrasting cleanly against dark/light ink.
 pub fn paint_over_on(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voice: &VoiceRender, ink: u32, studio: bool, ground: Option<u32>) {
     let accent = if ground.is_some_and(near_accent) { ink } else { colors::ACCENT };
-    paint_header(p, status, indicators, voice, HeaderColors { left: ink, accent, right: ink, fade: None, uniform_ground: None }, studio, ground);
+    paint_header(p, status, indicators, voice, HeaderColors { left: ink, accent, right: ink, fade: None }, studio, ground);
 }
 
 /// One foreground for both hardware overlays and boards with a separate status area.

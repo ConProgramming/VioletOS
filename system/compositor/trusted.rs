@@ -19,13 +19,34 @@
 //!   the secret never leave Display, except the secret to Storage.
 
 pub const BAND_H: u32 = 72;
-/// A small opaque edge is always Display's, including when an app draws under the status band.
-/// Violet here identifies trusted system UI; an app cannot paint this exact strip.
-pub const TRUST_STRIP_H: u32 = 8;
-pub const TRUST_STRIP_X0: u32 = 300;
-pub const TRUST_STRIP_X1: u32 = 420;
 pub const WIDTH: u32 = 720;
 pub const HEIGHT: u32 = 1600;
+/// The camera's reserved cue is a small, opaque disk in the centered status-bar gap.
+/// Its outer edge and center are always dark; only a real prompt lights the ring.
+pub const TRUST_RING_X: u32 = WIDTH / 2;
+pub const TRUST_RING_Y: u32 = 24;
+pub const TRUST_RING_RADIUS: u32 = 20;
+pub const TRUST_RING_TOP: u32 = TRUST_RING_Y - TRUST_RING_RADIUS;
+pub const TRUST_RING_BOTTOM: u32 = TRUST_RING_Y + TRUST_RING_RADIUS;
+
+/// The columns of a circle in the camera gap at this row, using pixel centers.
+/// Returns a half-open span: the first included column and the first outside it.
+pub fn trust_circle_span(y: u32, radius: u32) -> Option<(u32, u32)> {
+    if y < TRUST_RING_Y - radius || y >= TRUST_RING_Y + radius {
+        return None;
+    }
+    let dy = (2 * y + 1).abs_diff(2 * TRUST_RING_Y);
+    let mut half = radius;
+    let diameter = 2 * radius;
+    while half != 0 && (2 * half - 1).pow(2) + dy.pow(2) > diameter.pow(2) {
+        half -= 1;
+    }
+    (half != 0).then_some((TRUST_RING_X - half, TRUST_RING_X + half))
+}
+
+pub fn trust_ring_span(y: u32) -> Option<(u32, u32)> {
+    trust_circle_span(y, TRUST_RING_RADIUS)
+}
 
 /// The rows y0..y1 of an app's present that may reach the screen: none while
 /// an overlay is up, and never the band (scene.rs enforces the same in Display).

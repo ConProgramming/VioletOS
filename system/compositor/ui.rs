@@ -408,31 +408,9 @@ fn lamps<B: Hardware>(p: &mut Pen<B>, indicators: u32, mic_x: u32, cam_x: u32) {
     }
 }
 
-/// Reserve the system's violet family. The red/green test distinguishes it
-/// from the blue Navy and Internet theme grounds, including under the scrim.
-fn trust_violet(color: u32) -> bool {
-    let r = (color >> 16) & 255;
-    let g = (color >> 8) & 255;
-    let b = color & 255;
-    r + 4 >= g && b > g + 20
-        && [0, 8, 16].iter().all(|shift| ((color >> shift) & 255).abs_diff((ACCENT >> shift) & 255) <= 64)
-}
-
-/// The protected cue's default idle paint comes from the system status band's
-/// theme. Even an unexpected violet-like ground uses the existing neutral
-/// white Studio ground instead.
-pub fn trust_idle(studio: bool, ground: Option<u32>) -> u32 {
-    let color = status_band::background(studio, ground);
-    if trust_violet(color) { status_band::background(true, None) } else { color }
-}
-
-/// A uniform background under Studio's translucent header may be used to
-/// blend the invisible idle cue into a custom app's surface. The compositor
-/// repaints every protected pixel opaquely and rejects violet-like samples.
-/// A uniform idle color cannot reproduce the active two-color marker.
-pub fn trust_background(studio: bool, ground: Option<u32>, sampled: Option<u32>) -> u32 {
-    sampled.map(|color| 0xff00_0000 | color).filter(|color| !trust_violet(*color))
-        .unwrap_or_else(|| trust_idle(studio, ground))
+/// The ordinary status band's background, used only when restoring a missing app surface.
+pub fn band_ground(studio: bool, ground: Option<u32>) -> u32 {
+    status_band::background(studio, ground)
 }
 
 /// Apply the same integer black scrim as the system prompt animation.
@@ -443,29 +421,29 @@ pub fn scrim_pixel(pixel: u32, dim: u32) -> u32 {
     0xff00_0000 | ch(16) | ch(8) | ch(0)
 }
 
-/// The idle cue stays opaque through the prompt's entrance and departure, and
-/// receives exactly the same scrim as the ordinary system theme.
-pub fn trust_idle_strip<B: Hardware>(p: &mut Pen<B>, studio: bool, ground: Option<u32>, dim: u32) {
-    let color = scrim_pixel(trust_idle(studio, ground), dim);
-    let color = if trust_violet(color) { scrim_pixel(status_band::background(true, None), dim) } else { color };
-    p.rect(trusted::TRUST_STRIP_X0, 0, trusted::TRUST_STRIP_X1 - trusted::TRUST_STRIP_X0,
-        trusted::TRUST_STRIP_H, color);
+/// The ring is opaque and independent of any app color, including on an alpha layer.
+/// A fixed dark two-pixel border and center remain dark even during a genuine prompt.
+pub fn trust_ring<B: Hardware>(p: &mut Pen<B>, active: bool) {
+    for y in trusted::TRUST_RING_TOP.max(p.clip.y0)..trusted::TRUST_RING_BOTTOM.min(p.clip.y1) {
+        if let Some((left, right)) = trusted::trust_ring_span(y) {
+            p.rect(left, y, right - left, 1, BG);
+        }
+        if active {
+            if let Some((left, right)) = trusted::trust_circle_span(y, trusted::TRUST_RING_RADIUS - 2) {
+                p.rect(left, y, right - left, 1, ACCENT);
+            }
+            if let Some((left, right)) = trusted::trust_circle_span(y, trusted::TRUST_RING_RADIUS - 7) {
+                p.rect(left, y, right - left, 1, BG);
+            }
+        }
+    }
 }
 
-/// Paint the exact reserved location on every composition path, including
-/// the transparent hardware overlay. A real settled Studio prompt uses the
-/// existing violet accent and one logical pixel of dark system ink for contrast
-/// on both light and dark backgrounds, inside the same protected rectangle.
-pub fn trust_strip<B: Hardware>(p: &mut Pen<B>, system: bool, studio: bool, ground: Option<u32>) {
-    if !system {
-        trust_idle_strip(p, studio, ground, 0);
-        return;
-    }
-    let edge = 2;
-    p.rect(trusted::TRUST_STRIP_X0, 0, trusted::TRUST_STRIP_X1 - trusted::TRUST_STRIP_X0,
-        trusted::TRUST_STRIP_H - edge, ACCENT);
-    p.rect(trusted::TRUST_STRIP_X0, trusted::TRUST_STRIP_H - edge,
-        trusted::TRUST_STRIP_X1 - trusted::TRUST_STRIP_X0, edge, BG);
+/// Cover the same pixels in a classic app's expanded source row before it reaches scanout.
+pub fn idle_trust_row(y: u32, row: &mut [u32]) -> bool {
+    let Some((left, right)) = trusted::trust_ring_span(y) else { return false };
+    row[left as usize..right as usize].fill(BG);
+    true
 }
 
 /// The band while system UI is up: the accent colour no app can put there
@@ -480,7 +458,7 @@ pub fn band_system_on<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32, 
     #[cfg(band_over_app)]
     if studio && mode == Mode::Prompt {
         band_studio(p, status, indicators, ground);
-        trust_strip(p, true, studio, ground);
+        trust_ring(p, true);
         return;
     }
     let _ = (studio, status, ground);
@@ -497,6 +475,7 @@ pub fn band_system_on<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32, 
         p.rect(282, 40, w, 28, BG);
     }
     lamps(p, indicators, 290, 362);
+    trust_ring(p, mode == Mode::Prompt);
 }
 
 /// Studio's band while the system asks (Faceplate bars.js `fp-band[system]`, handoff/screens/
@@ -543,19 +522,19 @@ pub fn band_over_app<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32, 
         None => status_band::paint_over(p, status, indicators, voice, ink, studio),
     }
     status_band::island(p, island);
-    trust_strip(p, false, studio, None);
+    trust_ring(p, false);
 }
 
 /// The app's name and origin are also retained for system permission prompts.
 pub fn band_app<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32, voice: &VoiceRender, studio: bool) {
     status_band::paint(p, status, indicators, voice, studio);
-    trust_strip(p, false, studio, None);
+    trust_ring(p, false);
 }
 
 /// Like `band_app`, matching the band's background and adaptive ink to `ground` when supplied.
 pub fn band_app_on<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32, voice: &VoiceRender, studio: bool, ground: Option<u32>) {
     status_band::paint_with(p, status, indicators, voice, studio, ground);
-    trust_strip(p, false, studio, ground);
+    trust_ring(p, false);
 }
 
 /// The lock screen or the passcode pad, below the band. `wait`: seconds of
