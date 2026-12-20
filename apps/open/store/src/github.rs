@@ -1335,6 +1335,7 @@ fn stream_vbdl_with_ops<R: Read>(
     reader: &mut R,
     content_length: Option<u64>,
     expected: Option<&ReleaseAsset>,
+    protected: Option<&str>,
     pkg_id: &str,
     title: &str,
     write_chunk: &mut impl FnMut(&[u8]) -> Result<(), String>,
@@ -1425,7 +1426,19 @@ fn stream_vbdl_with_ops<R: Read>(
         let _ = sys_cmd(&format!("install-app .bundle-abort {pkg_id}"));
         return Err(error);
     }
-    let reply = sys_cmd(&format!("install-app .bundle-end {pkg_id} {offset} {sha256}"));
+    let mut reply = match protected {
+        Some(details) => sys_cmd(&format!("install-app .protected-end {pkg_id} {offset} {sha256} {details}")),
+        None => sys_cmd(&format!("install-app .bundle-end {pkg_id} {offset} {sha256}")),
+    };
+    if protected.is_some() && reply.trim() == "error credential migration pending" {
+        for _ in 0..480 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            reply = sys_cmd(&format!("install-app .protected-confirm {pkg_id}"));
+            // Display may still own the screen. A denial/cancellation is final.
+            if !matches!(reply.trim(), "error busy" | "error not allowed" | "error credential migration pending"
+                | "error protected release needs the trusted Store in front") { break; }
+        }
+    }
     if reply.trim() == "ok" {
         Ok((sha256, u64::from(offset)))
     } else {
@@ -1477,15 +1490,15 @@ fn install_or_update_from_github(
         if asset.policy.is_some() && commit.is_none() {
             return Err("Could not resolve the source for this install policy".into());
         }
-        versions::fresh_only(&pkg_id, asset)
+        versions::install_policy(&pkg_id, asset)
     };
-    let (asset, mut commit, fresh_only) = if let Some(version) = selected {
+    let (asset, mut commit, install_policy) = if let Some(version) = selected {
         if version.repo != repo || version.asset.digest.is_none() {
             return failed("Version no longer matches this repository".into());
         }
         match versions::resolve_ref(&repo, "tags", &version.tag) {
             Ok(commit) if commit == version.commit => match release_policy(&version.asset, Some(&commit)) {
-                Ok(fresh_only) => (Some(version.asset.clone()), Some(commit), fresh_only),
+                Ok(policy) => (Some(version.asset.clone()), Some(commit), policy),
                 Err(e) => return failed(e),
             },
             Ok(_) => return failed("Release tag moved; browse versions again".into()),
@@ -1509,11 +1522,11 @@ fn install_or_update_from_github(
             .map(|r| r.version.as_str());
         match select_release_asset(&resp.body, &pkg_id, TargetArch::current(), existing || replace, installed_tag, |asset| {
             let commit = asset.tag.as_deref().and_then(|tag| versions::resolve_ref(&repo, "tags", tag).ok());
-            let fresh_only = release_policy(asset, commit.as_deref())?;
-            Ok((commit, fresh_only))
+            let policy = release_policy(asset, commit.as_deref())?;
+            Ok((commit, policy))
         }) {
-            Ok(Some((asset, (commit, fresh_only)))) => (Some(asset), commit, fresh_only),
-            Ok(None) => (None, None, false),
+            Ok(Some((asset, (commit, policy)))) => (Some(asset), commit, policy),
+            Ok(None) => (None, None, versions::InstallPolicy::Replace),
             Err(e) => return failed(e),
         }
     };
@@ -1521,6 +1534,19 @@ fn install_or_update_from_github(
     let (version, verified) = asset.as_ref().map_or(("Source".to_string(), false), |a| {
         (a.tag.clone().unwrap_or_else(|| "Release".into()), a.digest.is_some())
     });
+    let fresh_only = install_policy == versions::InstallPolicy::FreshOnly;
+    // A valid protected policy is an authorization boundary. Publisher and
+    // release provenance failures must never fall back to ordinary packages.
+    let protected = match &install_policy {
+        versions::InstallPolicy::CredentialMigration(slots) => {
+            let Some(asset) = asset.as_ref() else { return failed("Missing protected release asset".into()); };
+            match versions::protected_release(&repo, asset, commit.as_deref().unwrap_or(""), slots) {
+                Ok(details) => Some(details),
+                Err(e) => return failed(e),
+            }
+        },
+        _ => None,
+    };
     if let Err(e) = versions::guard_update(existing || replace, prior_fresh_only, fresh_only) {
         return failed(e);
     }
@@ -1543,7 +1569,7 @@ fn install_or_update_from_github(
             };
             if status != 200 { return failed(format!("Download returned HTTP {status}")); }
             let result = stream_vbdl_with_ops(
-                &mut stream, content_len, Some(asset), &pkg_id, &title,
+                &mut stream, content_len, Some(asset), protected.as_deref(), &pkg_id, &title,
                 &mut |chunk| fs::write(BUNDLE_CHUNK_FILE, chunk).map_err(|e| format!("Chunk staging failed: {e}")),
                 &mut |cmd| violet::sys(cmd),
                 &mut || versions::begin_receipt(&pkg_id),
@@ -2103,7 +2129,7 @@ mod tests {
         let res = stream_vbdl_with_ops(
             &mut cursor,
             Some(bundle.len() as u64),
-            None,
+            None, None,
             "ladybird",
             "Browser",
             &mut |chunk| {
@@ -2135,7 +2161,7 @@ mod tests {
         let err = stream_vbdl_with_ops(
             &mut truncated,
             None,
-            None,
+            None, None,
             "ladybird",
             "Browser",
             &mut |_| Ok(()),
@@ -2156,7 +2182,7 @@ mod tests {
         assert!(stream_vbdl_with_ops(
             &mut bad_cur,
             None,
-            None,
+            None, None,
             "ladybird",
             "Browser",
             &mut |_| Ok(()),
@@ -2173,18 +2199,53 @@ mod tests {
     #[test]
     fn stream_commit_requires_the_durable_pending_marker() {
         let bundle = make_vbdl_header_blob(BUNDLE_CHUNK_BYTES + 123);
+        let metadata = "1 2 3 1.2.3 0000000000000000000000000000000000000001 account";
+        for protected in [None, Some(metadata)] {
+            let mut commands = Vec::new();
+            let mut reader = std::io::Cursor::new(&bundle);
+            let error = stream_vbdl_with_ops(
+                &mut reader, Some(bundle.len() as u64), None, protected, "example", "Example",
+                &mut |_| Ok(()),
+                &mut |cmd| { commands.push(cmd.to_string()); "ok".into() },
+                &mut || Err("pending marker could not be stored".into()),
+                &|_| {},
+            ).unwrap_err();
+            assert_eq!(error, "pending marker could not be stored");
+            assert_eq!(commands.last().unwrap(), "install-app .bundle-abort example");
+            assert!(!commands.iter().any(|cmd| {
+                cmd.starts_with("install-app .bundle-end") || cmd.starts_with("install-app .protected-end")
+            }));
+        }
+    }
+
+    #[test]
+    fn denied_protected_update_aborts_after_one_pending_marker() {
+        let bundle = make_vbdl_header_blob(BUNDLE_CHUNK_BYTES + 123);
+        let metadata = "1 2 3 1.2.3 0000000000000000000000000000000000000001 account";
         let mut commands = Vec::new();
+        let marker = std::cell::Cell::new(0);
         let mut reader = std::io::Cursor::new(&bundle);
         let error = stream_vbdl_with_ops(
-            &mut reader, Some(bundle.len() as u64), None, "example", "Example",
+            &mut reader, Some(bundle.len() as u64), None, Some(metadata), "example", "Example",
             &mut |_| Ok(()),
-            &mut |cmd| { commands.push(cmd.to_string()); "ok".into() },
-            &mut || Err("pending marker could not be stored".into()),
+            &mut |command| {
+                commands.push(command.to_string());
+                if command.starts_with("install-app .protected-end") {
+                    assert_eq!(marker.get(), 1);
+                    "error credential migration pending".into()
+                } else if command == "install-app .protected-confirm example" {
+                    "error credential migration denied".into()
+                } else {
+                    "ok".into()
+                }
+            },
+            &mut || { marker.set(marker.get() + 1); Ok(()) },
             &|_| {},
         ).unwrap_err();
-        assert_eq!(error, "pending marker could not be stored");
+        assert_eq!(error, "credential migration denied");
+        assert_eq!(marker.get(), 1);
         assert_eq!(commands.last().unwrap(), "install-app .bundle-abort example");
-        assert!(!commands.iter().any(|cmd| cmd.starts_with("install-app .bundle-end")));
+        assert_eq!(commands.iter().filter(|c| *c == "install-app .protected-confirm example").count(), 1);
     }
 
     #[test]
@@ -2200,7 +2261,7 @@ mod tests {
         let commits = std::cell::Cell::new(0);
         let mut reader = std::io::Cursor::new(&bundle);
         let success = stream_vbdl_with_ops(
-            &mut reader, Some(bundle.len() as u64), Some(&asset), "example", "Example",
+            &mut reader, Some(bundle.len() as u64), Some(&asset), None, "example", "Example",
             &mut |chunk| { bytes.set(bytes.get() + chunk.len()); Ok(()) },
             &mut |cmd| { cmds.push(cmd.to_string()); "ok".into() }, &mut || { commits.set(commits.get() + 1); Ok(()) }, &|_| {},
         );
@@ -2208,15 +2269,34 @@ mod tests {
         assert_eq!(success.unwrap(), (expected.clone(), bundle.len() as u64));
         assert_eq!(bytes.get(), bundle.len());
         assert_eq!(cmds.last().unwrap(), &format!("install-app .bundle-end example {} {expected}", bundle.len()));
+        cmds.clear();
+        let mut reader = std::io::Cursor::new(&bundle);
+        let metadata = "1 2 3 1.2.3 0000000000000000000000000000000000000001 account,messages";
+        let protected = stream_vbdl_with_ops(
+            &mut reader, Some(bundle.len() as u64), Some(&asset), Some(metadata), "example", "Example",
+            &mut |_| Ok(()), &mut |cmd| {
+                cmds.push(cmd.to_string());
+                if cmd.starts_with("install-app .protected-end") {
+                    assert_eq!(commits.get(), 2);
+                    "error credential migration pending".into()
+                } else {
+                    "ok".into()
+                }
+            }, &mut || { commits.set(commits.get() + 1); Ok(()) }, &|_| {},
+        );
+        assert!(protected.is_ok());
+        assert_eq!(commits.get(), 2);
+        assert_eq!(cmds[cmds.len() - 2], format!("install-app .protected-end example {} {expected} {metadata}", bundle.len()));
+        assert_eq!(cmds.last().unwrap(), "install-app .protected-confirm example");
 
         asset.digest = Some("0".repeat(64));
         let mut reader = std::io::Cursor::new(&bundle);
         cmds.clear();
         let failure = stream_vbdl_with_ops(
-            &mut reader, None, Some(&asset), "example", "Example",
+            &mut reader, None, Some(&asset), None, "example", "Example",
             &mut |_| Ok(()), &mut |cmd| { cmds.push(cmd.to_string()); "ok".into() }, &mut || { commits.set(commits.get() + 1); Ok(()) }, &|_| {},
         ).unwrap_err();
-        assert_eq!(commits.get(), 1);
+        assert_eq!(commits.get(), 2);
         assert_eq!(failure, "Release checksum mismatch");
         assert_eq!(cmds.last().unwrap(), "install-app .bundle-abort example");
         assert!(!cmds.iter().any(|cmd| cmd.starts_with("install-app .bundle-end")));

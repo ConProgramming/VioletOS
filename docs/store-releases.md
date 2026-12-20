@@ -49,3 +49,29 @@ consent, VBDL chunk transaction and installation service remain responsible for
 installation. Updates made by another installer require the same safeguards there;
 this descriptor does not implement executable-bound key migration. Removing an
 app through Store removes its app data.
+
+## Credential-bound updates
+
+With the corresponding credential migration runtime and Storage service,
+publish a protected native VBDL release with an install policy such as
+
+```json
+{
+  "schema": 1,
+  "package": "example",
+  "update_policy": "credential-migration",
+  "artifact_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "credential_slots": ["account", "messages"]
+}
+```
+
+A first protected installation records the verified publisher, repository,
+release, version, source commit and executable identity in the system installer.
+Later releases must retain the publisher, repository and declared credential
+slots, use a strictly increasing numeric version, and obtain genuine on-device
+approval before replacing the installed executable. The updated app migrates each
+declared key wrapper through the SDK and acknowledges the migration only after
+durable storage. A protected release cannot overwrite an existing installation
+that lacks verified original publisher provenance. Users of an older installation
+must retain that version or use a separately authenticated recovery or relinking
+flow before adopting a protected first installation.

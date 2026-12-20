@@ -154,7 +154,14 @@ pub(super) fn policy_asset(rel: &json::Val) -> Result<Option<PolicyAsset>, Strin
     }))
 }
 
-fn parse_policy(bytes: &[u8], pkg: &str, digest: &str) -> Result<bool, String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum InstallPolicy {
+    Replace,
+    FreshOnly,
+    CredentialMigration(Vec<String>),
+}
+
+fn parse_policy(bytes: &[u8], pkg: &str, digest: &str) -> Result<InstallPolicy, String> {
     let root = json::parse(bytes).map_err(|_| "Invalid install policy")?;
     if root.get("schema").and_then(json::Val::as_u64) != Some(1)
         || root.get("package").and_then(json::Val::as_str) != Some(pkg)
@@ -163,15 +170,27 @@ fn parse_policy(bytes: &[u8], pkg: &str, digest: &str) -> Result<bool, String> {
         return Err("Install policy does not match this artifact".into());
     }
     match root.get("update_policy").and_then(json::Val::as_str) {
-        Some("fresh-install-only") => Ok(true),
-        Some("replace") => Ok(false),
+        Some("fresh-install-only") => Ok(InstallPolicy::FreshOnly),
+        Some("replace") => Ok(InstallPolicy::Replace),
+        Some("credential-migration") => {
+            let list = root.get("credential_slots").and_then(json::Val::as_arr).ok_or("Missing protected slots")?;
+            if !(1..=4).contains(&list.len()) { return Err("Invalid protected slots".into()); }
+            let mut slots = Vec::new();
+            for item in list {
+                let slot = item.as_str().filter(|s| !s.is_empty() && s.len() <= 32
+                    && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))).ok_or("Invalid protected slot")?;
+                if slots.iter().any(|s| s == slot) { return Err("Repeated protected slot".into()); }
+                slots.push(slot.to_string());
+            }
+            Ok(InstallPolicy::CredentialMigration(slots))
+        },
         _ => Err("Unsupported install policy".into()),
     }
 }
 
-pub(super) fn fresh_only(pkg: &str, asset: &ReleaseAsset) -> Result<bool, String> {
+pub(super) fn install_policy(pkg: &str, asset: &ReleaseAsset) -> Result<InstallPolicy, String> {
     let Some(policy) = &asset.policy else {
-        return Ok(false);
+        return Ok(InstallPolicy::Replace);
     };
     let digest = asset
         .digest
@@ -182,6 +201,46 @@ pub(super) fn fresh_only(pkg: &str, asset: &ReleaseAsset) -> Result<bool, String
         return Err("Install policy SHA-256 or size mismatch".into());
     }
     parse_policy(&bytes, pkg, digest)
+}
+
+/// Resolve protected provenance from GitHub directly. The artifact, exact
+/// tag commit and the publisher/repository identities all come from its API.
+/// A repository transfer to a different publisher cannot inherit the account.
+pub(super) fn protected_release(repo: &str, asset: &ReleaseAsset, commit: &str, slots: &[String]) -> Result<String, String> {
+    if asset.kind != AssetKind::Vbdl || asset.digest.is_none() || !is_commit(commit) {
+        return Err("Protected installs require an exact native bundle release".into());
+    }
+    let tag = asset.tag.as_deref().ok_or("Missing protected release tag")?;
+    let version = tag.strip_prefix('v').unwrap_or(tag);
+    let parts = version.split('.').collect::<Vec<_>>();
+    if parts.len() != 3 || parts.iter().any(|v| v.is_empty() || (v.len() > 1 && v.starts_with('0'))
+        || !v.bytes().all(|b| b.is_ascii_digit()) || v.parse::<u32>().is_err()) {
+        return Err("Protected installs require a numeric major.minor.patch version".into());
+    }
+    let repository = github_json(&format!("https://api.github.com/repos/{repo}"))?;
+    let repository_id = repository.get("id").and_then(json::Val::as_u64).filter(|n| *n != 0).ok_or("Missing repository identity")?;
+    let owner = repository.get("owner").and_then(|o| o.get("id")).and_then(json::Val::as_u64).filter(|n| *n != 0).ok_or("Missing publisher identity")?;
+    if !repository.get("full_name").and_then(json::Val::as_str).is_some_and(|name| name.eq_ignore_ascii_case(repo)) {
+        return Err("Repository identity changed".into());
+    }
+    let release = github_json(&format!("https://api.github.com/repos/{repo}/releases/tags/{}", escaped_ref(tag)))?;
+    let release_id = release.get("id").and_then(json::Val::as_u64).filter(|id| *id != 0).ok_or("Missing release identity")?;
+    if release.get("tag_name").and_then(json::Val::as_str) != Some(tag)
+        || release.get("draft") == Some(&json::Val::Bool(true))
+        || release.get("prerelease") == Some(&json::Val::Bool(true))
+        || resolve_ref(repo, "tags", tag)? != commit {
+        return Err("Protected release tag changed or is not stable".into());
+    }
+    let matches = release.get("assets").and_then(json::Val::as_arr).is_some_and(|assets| assets.iter().any(|a| {
+        a.get("name").and_then(json::Val::as_str) == Some(asset.name.as_str())
+            && a.get("browser_download_url").and_then(json::Val::as_str) == Some(asset.url.as_str())
+            && a.get("size").and_then(json::Val::as_u64) == Some(asset.size)
+            && asset_digest(a.get("digest")).is_ok_and(|d| d == asset.digest)
+    }));
+    if !matches || policy_asset(&release)? != asset.policy {
+        return Err("Protected release artifact or policy changed".into());
+    }
+    Ok(format!("{owner} {repository_id} {release_id} {version} {commit} {}", slots.join(",")))
 }
 
 pub(super) fn guard_update(existing: bool, prior: bool, selected: bool) -> Result<(), String> {
@@ -503,9 +562,13 @@ mod tests {
         );
         assert_eq!(
             parse_policy(policy.as_bytes(), "checklist", &digest),
-            Ok(true)
+            Ok(InstallPolicy::FreshOnly)
         );
         assert!(parse_policy(policy.as_bytes(), "another", &digest).is_err());
+        let protected = format!(r#"{{"schema":1,"package":"checklist","update_policy":"credential-migration","artifact_sha256":"{digest}","credential_slots":["account","messages"]}}"#);
+        assert_eq!(parse_policy(protected.as_bytes(), "checklist", &digest), Ok(InstallPolicy::CredentialMigration(vec!["account".into(), "messages".into()])));
+        assert!(parse_policy(protected.replace("messages", "account").as_bytes(), "checklist", &digest).is_err());
+
         assert!(guard_update(true, false, true).is_err());
         assert!(guard_update(true, true, false).is_err());
         assert!(guard_update(false, true, true).is_ok());
@@ -541,7 +604,7 @@ mod tests {
         let prepare = |asset: &ReleaseAsset| {
             if asset.policy.is_some() {
                 parse_policy(b"{ malformed", "app", &digest)
-            } else { Ok(false) }
+            } else { Ok(InstallPolicy::Replace) }
         };
         let choose = |updating, installed| select_release_asset(
             releases.as_bytes(), "app", TargetArch::Aarch64, updating, installed, prepare,
