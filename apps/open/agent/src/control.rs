@@ -126,6 +126,16 @@ fn read_ui_tree_response(reader: impl Read) -> Value {
     if bytes.len() > MAX_UI_TREE_BYTES {
         return json!({"status": "unavailable", "errorCode": "ui_tree_too_large"});
     }
+    // The physical UI-tree request uses the same owner-approved app-share grant
+    // as screenshots. Runtime sends its refusals as one plain-text error line.
+    // Preserve that protocol's structured status, reason and error code.
+    if let Ok(raw) = std::str::from_utf8(&bytes) {
+        if raw.trim().strip_prefix("error ").is_some_and(|code| {
+            !code.is_empty() && !code.contains(['\r', '\n'])
+        }) {
+            return screenshot_error(raw);
+        }
+    }
     match serde_json::from_slice::<Value>(&bytes) {
         Ok(value) if value.is_object() => value,
         _ => json!({"status": "unavailable", "errorCode": "invalid_ui_tree"}),
@@ -343,6 +353,27 @@ mod tests {
         let huge = vec![b' '; super::MAX_UI_TREE_BYTES + 1];
         assert_eq!(super::read_ui_tree_response(Chunked(Cursor::new(huge)))["errorCode"], "ui_tree_too_large");
         assert_eq!(super::read_ui_tree_response(b"{incomplete".as_slice())["errorCode"], "invalid_ui_tree");
+    }
+
+    #[test]
+    fn ui_tree_preserves_runtime_refusal_reasons() {
+        for (input, status, code) in [
+            ("error sensitive_ui\n", "restricted", "sensitive_ui"),
+            ("error wrong_app\n", "restricted", "wrong_app"),
+            ("error revoked\n", "revoked", "revoked"),
+            ("error locked\n", "locked", "locked"),
+            ("error busy\n", "unavailable", "overlay_active"),
+            ("error denied\n", "denied", "consent_denied"),
+            ("error no_foreground_app\n", "unavailable", "no_foreground_app"),
+        ] {
+            let result = super::read_ui_tree_response(input.as_bytes());
+            assert_eq!(result["status"], status);
+            assert_eq!(result["errorCode"], code);
+            assert!(result["reason"].as_str().is_some_and(|reason| !reason.is_empty()));
+        }
+        for malformed in ["error ", "error wrong_app\nextra", "[1,2]", "not JSON"] {
+            assert_eq!(super::read_ui_tree_response(malformed.as_bytes())["errorCode"], "invalid_ui_tree");
+        }
     }
 
     #[test]

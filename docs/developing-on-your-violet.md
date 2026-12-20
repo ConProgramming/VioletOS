@@ -58,11 +58,6 @@ shares this semantic contract and the existing screen and event APIs, with a
 CPU renderer and an explicit acceleration boundary. It is outside the standard
 app workspace because the pinned Rune revision needs a newer Rust toolchain.
 
-Host Python gesture tests support both tap pairs and explicit phases, so
-down/move/up or focus changes can exercise press cancellation. For example,
-`VIOLET_FAKE_EVENTS="down,300,400;move,710,1590;up,710,1590"` simulates
-dragging out of a button before release.
-
 ---
 
 ## Track 2: Modifying VioletOS Itself (Local Dev Builds)

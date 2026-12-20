@@ -435,6 +435,7 @@ final class AgentModel: ObservableObject {
         || ProcessInfo.processInfo.environment["VIOLET_LOCAL_ONLY"] == "1"
     private var nanoServer: NanoServer?
     private var localBuilder: LocalInklingBuilder?
+    private var builderServer: NanoServer?
     /// Phone apps' questions (AppModel.swift), answered by the builder's model.
     private var appModel: AppModelService { host.appModel }
     /// The sign-in the Codex builder runs on, for the apps' Codex.
@@ -467,6 +468,7 @@ final class AgentModel: ObservableObject {
     private struct Build {
         let id = UUID()
         let task: Int
+        let choice: AppBuilderChoice
         var mission: UInt64?
         let started = Date()
         var request = ""
@@ -673,9 +675,8 @@ final class AgentModel: ObservableObject {
         let builderSnap = LocalBuilderRuntimeSnapshot(
             workerRunning: localBuilder?.isRunning == true,
             ready: localBuilder?.ready == true,
-            building: (localBuilder?.isBuilding == true) || (building != nil && !useCodexBuilder),
-            usingCodex: useCodexBuilder,
-            codexSignedIn: codexSignIn == .signedIn,
+            building: building?.choice == .local,
+            choice: building?.choice ?? nextBuilder,
             port: localBuilder?.serverPort ?? inklingSnap.port,
             modelID: localBuilder?.activeModel ?? inklingSnap.configuredModelID,
             progressDetail: localBuilder?.activeProgress,
@@ -1723,13 +1724,20 @@ final class AgentModel: ObservableObject {
         }
     }
 
-    private var useCodexBuilder: Bool { !forceLocalInkling && activeLogin != nil && builder?.thread != nil }
+    private var nextBuilder: AppBuilderChoice {
+        AppBuilderChoice.select(signedIn: activeLogin != nil,
+                                preferLocal: forceLocalInkling || AgentIsolation.defaults.bool(forKey: AppBuilderChoice.preferenceKey))
+    }
+
+    private var useCodexBuilder: Bool { building?.choice == .codex && activeLogin != nil && builder?.thread != nil }
 
     private func reapBuilder() {
         idleBuilder?.cancel()
         idleBuilder = nil
         builder?.stop()
         localBuilder?.stop()
+        builderServer?.stop()
+        builderServer = nil
         builder = nil
         localBuilder = nil
         builderArch = nil
@@ -2694,7 +2702,7 @@ final class AgentModel: ObservableObject {
         }
         idleBuilder?.cancel()
         builderReply = ""
-        let build = Build(task: task, mission: mission, request: request)
+        let build = Build(task: task, choice: nextBuilder, mission: mission, request: request)
         building = build
         setActivity("building")
         refreshLocalModels()
@@ -2741,7 +2749,11 @@ final class AgentModel: ObservableObject {
 
     private func runBuild(_ id: UUID) {
         let arch = pythonArch
-        if builderArch != arch { reapBuilder() }
+        guard let choice = building?.choice else { return }
+        let switchingBuilder = choice == .local ? builder != nil : builderServer != nil
+        if builderArch != arch || switchingBuilder || (localBuilder != nil && builderServer?.ready != true) {
+            reapBuilder()
+        }
         builderArch = arch
         let ready: (String?) -> Void = { [weak self] error in
             guard let self, let current = self.building, current.id == id else { return }
@@ -2753,14 +2765,24 @@ final class AgentModel: ObservableObject {
             if let mission = current.mission { self.log("building app mission #\(mission)") }
             else { self.log("build \(current.task): \(current.request)") }
             if self.useCodexBuilder { self.builder?.say(current.request) }
-            else if let local = self.localBuilder, local.ready { local.build(current.request) }
+            else if current.choice == .local, let local = self.localBuilder, local.ready { local.build(current.request) }
             else { self.buildEnded(false) }
         }
-        if useCodexBuilder || localBuilder?.ready == true { return ready(nil) }
-        if let login = activeLogin { launchBuilder(login: login, architecture: arch, ready: ready) }
-        else if let server = nanoServer, server.ready {
-            launchLocalBuilder(port: server.port, architecture: arch, ready: ready)
-        } else { ready("The local Inkling server is unavailable.") }
+        if choice == .codex {
+            guard let login = activeLogin else { return ready("Sign in to ChatGPT to build this app.") }
+            if useCodexBuilder { return ready(nil) }
+            return launchBuilder(login: login, architecture: arch, ready: ready)
+        }
+        if localBuilder?.ready == true && builderServer?.ready == true { return ready(nil) }
+        // Subscribe independently to the shared process so a build never restarts voice.
+        let server = NanoServer()
+        builderServer = server
+        server.onReady = { [weak self, weak server] available in
+            guard let self, let server, self.builderServer === server, self.building?.id == id else { return }
+            guard available else { return ready("The local Inkling server is unavailable. Check Inkling 2 Mini in Settings.") }
+            self.launchLocalBuilder(port: server.port, architecture: arch, ready: ready)
+        }
+        server.start(repo: repo, support: host.support)
     }
 
     private func offerCodex(for buildID: UUID) {

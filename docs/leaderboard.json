@@ -1,23 +1,70 @@
 {
   "schema_version": "1.0.0",
   "rubric_version": "1.0.0",
-  "generated_at": "2026-12-19T10:56:03Z",
+  "generated_at": "2026-12-19T21:49:56Z",
   "season_days": 90,
   "season_start": "2026-09-20",
   "season_end": "2026-12-19",
-  "total_contributors": 3,
-  "total_entries": 175,
-  "total_points": 35642,
+  "total_contributors": 4,
+  "total_entries": 404,
+  "total_points": 59098,
   "contributors": [
+    {
+      "name": "wonderdawg",
+      "handle": "wonderdawg",
+      "display_name": "Farb Nivi",
+      "url": "https://github.com/wonderdawg",
+      "points": 27913,
+      "season_points": 27913,
+      "n": 202,
+      "pr_count": 92,
+      "direct_commit_count": 99,
+      "app_count": 11,
+      "areas": ["hardware", "agent", "runtime"],
+      "made": [
+        "Fogona 8-core big.LITTLE SMP & Erratum 858921",
+        "Isolated QSEE FPC1520 fingerprint service",
+        "Swiss Home/Settings UI & Fogona camera bring-up",
+        "Standalone VioletOS apps: Kino, Afterglow, Locomo"
+      ],
+      "first": "nov 2026",
+      "stamps": [
+        {"id": "first_pr", "name": "First PR", "category": "milestone"},
+        {"id": "merged", "name": "Merged", "category": "milestone"},
+        {"id": "shipped", "name": "Shipped", "category": "apps"},
+        {"id": "remixer", "name": "Remixer", "category": "craft"},
+        {"id": "bug_hunter", "name": "Bug Hunter", "category": "quality"},
+        {"id": "field_tester", "name": "Field Tester", "category": "quality"},
+        {"id": "below_the_surface", "name": "Below the Surface", "category": "systems"},
+        {"id": "red_team", "name": "Red Team", "category": "security"},
+        {"id": "record_holder", "name": "Record Holder", "category": "milestone"},
+        {"id": "hardware_hacker", "name": "Hardware Hacker", "category": "hardware"},
+        {"id": "community_builder", "name": "Community Builder", "category": "community"}
+      ],
+      "stamp_ids": [
+        "first_pr",
+        "merged",
+        "shipped",
+        "remixer",
+        "bug_hunter",
+        "field_tester",
+        "below_the_surface",
+        "red_team",
+        "record_holder",
+        "hardware_hacker",
+        "community_builder"
+      ],
+      "rank": 1
+    },
     {
       "name": "nskpaun",
       "handle": "nskpaun",
       "display_name": "Nathan Spaun",
       "url": "https://github.com/nskpaun",
-      "points": 26176,
-      "season_points": 26176,
-      "n": 126,
-      "pr_count": 124,
+      "points": 26310,
+      "season_points": 26310,
+      "n": 130,
+      "pr_count": 128,
       "direct_commit_count": 2,
       "app_count": 0,
       "areas": ["hardware", "kernel", "radio"],
@@ -54,27 +101,25 @@
         "hardware_hacker",
         "community_builder"
       ],
-      "rank": 1
+      "rank": 2
     },
     {
-      "name": "wonderdawg",
-      "handle": "wonderdawg",
-      "display_name": "Farb Nivi",
-      "url": "https://github.com/wonderdawg",
-      "points": 8836,
-      "season_points": 8836,
-      "n": 47,
-      "pr_count": 17,
-      "direct_commit_count": 19,
-      "app_count": 11,
-      "areas": ["hardware", "app", "kernel"],
+      "name": "Leanderlorenzo",
+      "handle": "Leanderlorenzo",
+      "display_name": "Leanderlorenzo",
+      "url": "https://github.com/Leanderlorenzo",
+      "points": 4755,
+      "season_points": 4755,
+      "n": 71,
+      "pr_count": 4,
+      "direct_commit_count": 67,
+      "app_count": 0,
+      "areas": ["agent", "runtime", "app"],
       "made": [
-        "Fogona 8-core big.LITTLE SMP & Erratum 858921",
-        "Isolated QSEE FPC1520 fingerprint service",
-        "Swiss Home/Settings UI & Fogona camera bring-up",
-        "Standalone VioletOS apps: Kino, Afterglow, Locomo"
+        "Faceplate on Moto G: top-edge pull, springs & haptics",
+        "Faceplate Round 5: swipe home, layered blur & Meld"
       ],
-      "first": "nov 2026",
+      "first": "dec 2026",
       "stamps": [
         {"id": "first_pr", "name": "First PR", "category": "milestone"},
         {"id": "merged", "name": "Merged", "category": "milestone"},
@@ -83,7 +128,6 @@
         {"id": "bug_hunter", "name": "Bug Hunter", "category": "quality"},
         {"id": "field_tester", "name": "Field Tester", "category": "quality"},
         {"id": "below_the_surface", "name": "Below the Surface", "category": "systems"},
-        {"id": "red_team", "name": "Red Team", "category": "security"},
         {"id": "record_holder", "name": "Record Holder", "category": "milestone"},
         {"id": "hardware_hacker", "name": "Hardware Hacker", "category": "hardware"},
         {"id": "community_builder", "name": "Community Builder", "category": "community"}
@@ -96,51 +140,37 @@
         "bug_hunter",
         "field_tester",
         "below_the_surface",
-        "red_team",
-        "record_holder",
-        "hardware_hacker",
-        "community_builder"
-      ],
-      "rank": 2
-    },
-    {
-      "name": "Leanderlorenzo",
-      "handle": "Leanderlorenzo",
-      "display_name": "Leanderlorenzo",
-      "url": "https://github.com/Leanderlorenzo",
-      "points": 630,
-      "season_points": 630,
-      "n": 2,
-      "pr_count": 2,
-      "direct_commit_count": 0,
-      "app_count": 0,
-      "areas": ["runtime", "app"],
-      "made": [
-        "Faceplate on Moto G: top-edge pull, springs & haptics",
-        "Faceplate Round 5: swipe home, layered blur & Meld"
-      ],
-      "first": "dec 2026",
-      "stamps": [
-        {"id": "first_pr", "name": "First PR", "category": "milestone"},
-        {"id": "shipped", "name": "Shipped", "category": "apps"},
-        {"id": "remixer", "name": "Remixer", "category": "craft"},
-        {"id": "field_tester", "name": "Field Tester", "category": "quality"},
-        {"id": "below_the_surface", "name": "Below the Surface", "category": "systems"},
-        {"id": "record_holder", "name": "Record Holder", "category": "milestone"},
-        {"id": "hardware_hacker", "name": "Hardware Hacker", "category": "hardware"},
-        {"id": "community_builder", "name": "Community Builder", "category": "community"}
-      ],
-      "stamp_ids": [
-        "first_pr",
-        "shipped",
-        "remixer",
-        "field_tester",
-        "below_the_surface",
         "record_holder",
         "hardware_hacker",
         "community_builder"
       ],
       "rank": 3
+    },
+    {
+      "name": "ConProgramming",
+      "handle": "ConProgramming",
+      "display_name": "ConProgramming",
+      "url": "https://github.com/ConProgramming",
+      "points": 120,
+      "season_points": 120,
+      "n": 1,
+      "pr_count": 0,
+      "direct_commit_count": 0,
+      "app_count": 1,
+      "areas": ["app"],
+      "made": [
+        "Converter"
+      ],
+      "first": "dec 2026",
+      "stamps": [
+        {"id": "first_pr", "name": "First PR", "category": "milestone"},
+        {"id": "shipped", "name": "Shipped", "category": "apps"}
+      ],
+      "stamp_ids": [
+        "first_pr",
+        "shipped"
+      ],
+      "rank": 4
     }
   ]
 }

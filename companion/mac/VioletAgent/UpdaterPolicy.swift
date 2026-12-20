@@ -8,10 +8,11 @@ struct UpdateCandidate: Equatable, Sendable {
     let minimumSystemVersion: String?
     let fileURL: URL?
 
-    init(version: String, build: String, minimumSystemVersion: String? = nil, fileURL: URL? = nil) {
+    init(version: String, build: String, minimumSystemVersion: String? = nil, fileURL: URL? = nil, channel: String? = nil) {
         self.version = version
         self.build = build
-        self.displayVersion = version.isEmpty ? build : version
+        let label = version.isEmpty ? build : version
+        self.displayVersion = channel == "beta" ? "\(label) Beta (build \(build))" : label
         self.minimumSystemVersion = minimumSystemVersion
         self.fileURL = fileURL
     }
@@ -89,6 +90,23 @@ enum UpdaterConfigError: Error, Equatable, CustomStringConvertible {
         case .forbiddenSetting(let key):
             return "Info.plist \(key) must not be set."
         }
+    }
+}
+
+enum UpdateChannel: String {
+    case stable, beta
+
+    static let defaultsKey = "agentUpdateChannel"
+
+    static func saved(in defaults: UserDefaults) -> Self {
+        Self(rawValue: defaults.string(forKey: defaultsKey) ?? "") ?? .stable
+    }
+
+    // Sparkle always includes untagged stable releases.
+    var allowedChannels: Set<String> { self == .beta ? ["beta"] : [] }
+
+    func accepts(_ channel: String?) -> Bool {
+        channel.map(allowedChannels.contains) ?? true
     }
 }
 
