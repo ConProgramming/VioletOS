@@ -50,6 +50,7 @@ struct LocalModelsViewActions {
     var onResumeInstall: (String) -> Void
     var onRetryInstall: (String) -> Void
     var onStartModel: (String) -> Void
+    var canChooseBuilder: Bool
     var onRefresh: () -> Void
 }
 
@@ -494,11 +495,24 @@ private struct ModelRowView: View {
     let compact: Bool
     let actions: LocalModelsViewActions
     @Binding var partsShown: Bool
+    @AppStorage(AppBuilderChoice.preferenceKey, store: AgentIsolation.defaults) private var localBuilds = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private var showsBuilderSwitch: Bool { item.id == "local-builder" && actions.canChooseBuilder }
+
+    private var rowFace: ModelRowFace {
+        guard showsBuilderSwitch else { return item.face(actions) }
+        let line: String
+        if !localBuilds { line = "New builds go to ChatGPT" }
+        else if item.action == .installInkling { line = "Install Inkling 2 Mini to build locally" }
+        else if item.state == .unavailable { line = "Check Inkling 2 Mini to build locally" }
+        else { line = "New builds use Inkling 2 Mini on this Mac" }
+        return ModelRowFace(line: line, spoken: line)
+    }
+
     var body: some View {
-        let face = item.face(actions)
+        let face = rowFace
         VStack(alignment: .leading, spacing: 9) {
             HStack(alignment: .center, spacing: 12) {
                 words(face)
@@ -506,7 +520,15 @@ private struct ModelRowView: View {
                 if !compact, !item.resourceTexts.isEmpty {
                     resources
                 }
-                slot(face)
+                if showsBuilderSwitch {
+                    Toggle("Local App Builder", isOn: $localBuilds)
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                        .help("Use Inkling 2 Mini for new app builds on this Mac. Chat stays on your selected assistant.")
+                        .onChange(of: localBuilds) { _, _ in actions.onRefresh() }
+                } else {
+                    slot(face)
+                }
             }
             if face.bar {
                 LocalModelProgressBar(progress: item.install?.progress, indeterminate: face.indeterminate,
@@ -959,6 +981,7 @@ struct AgentModelDetailsView: View {
                 onResumeInstall: model.resumeInstall,
                 onRetryInstall: model.retryInstall,
                 onStartModel: model.startModel,
+                canChooseBuilder: model.codexSignIn == .signedIn,
                 onRefresh: { model.refreshLocalModels(forceProbe: true) }
             )
         )
@@ -996,6 +1019,7 @@ struct HostLocalModelsView: View {
                 onResumeInstall: host.resumeInstall,
                 onRetryInstall: host.retryInstall,
                 onStartModel: host.startModel,
+                canChooseBuilder: host.tenants.values.contains { $0.codexSignIn == .signedIn },
                 onRefresh: { host.refreshLocalModels(forceProbe: true) }
             ),
             scrolls: scrolls,

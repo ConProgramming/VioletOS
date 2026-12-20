@@ -17,7 +17,7 @@ import time
 from dataclasses import dataclass, field
 
 from . import life as journal_life
-from . import voice_identity
+from . import selfecho, voice_identity
 from .codex_client import CodexClient
 from .life_world import Conflict as LifeConflict
 from .phone import VISION_POLICY, vision_tools
@@ -217,6 +217,8 @@ class TaskAnnouncement:
 
 class CodexConductor:
     model_per_turn = False  # ChatGPT answers every turn on the owner's choice (VioletConductor)
+    barge_pause_s = 0.2  # speech this long pauses a ducked reply
+    suspect_barge_s = 1.0  # speech under Violet's own voice barges in after this long with no words to judge
 
     def __init__(self, phone, bus, speaker, transcripts, model='gpt-6.1-terra', client_factory=CodexClient,
                  identity=None, life=None, computer_link=None, emulator_tools=False):
@@ -244,6 +246,13 @@ class CodexConductor:
         self._user_speaking = False
         self._backchannel_candidate = False
         self._speech_start = 0
+        # Speech that began while Violet was audible on the phone may be her own voice in its microphone:
+        # no duck or pause until its words are not hers, or it has lasted suspect_barge_s. The number names
+        # the utterance, so a late timer or partial never acts on the next one.
+        self._barge_lock = threading.Lock()
+        self._speech_seq, self._suspect, self._suspect_words = 0, False, False
+        self._owner_confirmed = False  # this utterance's words already stopped the reply
+        self._spoken_seen, self._spoken_from = {}, 0.0  # what Violet said under this utterance: segment id -> text
         self._announcements = queue.Queue()
         self._reported_tasks = set()
         # Phone outcomes the model was told were cancelled: the bridge answers a call fail() on interrupt or timeout
@@ -1341,22 +1350,79 @@ class CodexConductor:
                     raise
                 s.busy = False
 
+    def _spoken(self):
+        """What Violet has said since 15 s before this utterance began, in order. A leaked reply's transcript
+        grows for as long as she talks, so nothing she said under it may age out before it ends."""
+        recent = getattr(self.speaker, 'recent_spoken', None)
+        if recent is None:
+            return []
+        with self._barge_lock:
+            self._spoken_seen.update(recent(window_s=time.monotonic() - self._spoken_from, with_ids=True))
+            return [text for _, text in sorted(self._spoken_seen.items())]
+
+    def _barge(self, seq, *, suspect=False, timeout=False):
+        """Duck the reply now and pause it once the speech has lasted barge_pause_s. ``suspect`` is the
+        caller that confirms a suspect utterance: it does nothing when that was confirmed or ended already.
+        ``timeout`` is the one that gave up waiting for words: it stands down once a transcript has come.
+        The player is told under the lock: the end of the utterance takes it first, then resumes, so a
+        timer that fires just then cannot leave the reply ducked with nobody speaking."""
+        def pause():
+            with self._barge_lock:
+                if self._user_speaking and seq == self._speech_seq:
+                    self.speaker.pause()
+        with self._barge_lock:
+            if seq != self._speech_seq or not self._user_speaking or suspect != self._suspect:
+                return
+            if timeout and self._suspect_words:
+                return
+            self._suspect = False
+            self._owner_confirmed = suspect and not timeout
+            self.speaker.duck()
+            wait = self.barge_pause_s - (time.monotonic() - self._speech_start)
+            if wait <= 0:
+                self.speaker.pause()
+        if wait > 0:
+            threading.Timer(wait, pause).start()
+
     def on_listen(self, ev, route=None):
         if ev.kind == 'speech_start':
             if self.life is not None:
                 self.life.user_active()
-            self._user_speaking, self._speech_start = True, time.monotonic()
+            live = bool(self.speaker and ev.data.get('live'))
+            with self._barge_lock:
+                self._speech_seq += 1
+                seq, self._suspect, self._suspect_words = self._speech_seq, live, False
+                self._owner_confirmed = False
+                self._user_speaking, self._speech_start = True, time.monotonic()
+                self._spoken_seen, self._spoken_from = {}, self._speech_start - 15
             self._backchannel_candidate = bool(self.sessions['conversation'].busy or
                                                (self.speaker and self.speaker.audible))
-            if self.speaker:
-                self.speaker.duck()
-                def pause():
-                    if self._user_speaking:
-                        self.speaker.pause()
-                threading.Timer(0.2, pause).start()
+            if live:
+                self._spoken()
+                # A streaming transcript that never comes must not disable barge-in.
+                timer = threading.Timer(self.suspect_barge_s, self._barge, args=(seq,),
+                                        kwargs=dict(suspect=True, timeout=True))
+                timer.daemon = True
+                timer.start()
+            elif self.speaker:
+                self._barge(seq)
+        elif ev.kind in ('partial', 'tentative'):
+            if self._suspect:
+                if selfecho.owner_spoke(ev.text, self._spoken()):
+                    self._barge(self._speech_seq, suspect=True)
+                elif selfecho.words(ev.text):
+                    self._suspect_words = True  # the transcript works and so far it is Violet's own
         elif ev.kind in ('noise', 'turn_end'):
-            self._user_speaking = False
-            if ev.kind == 'noise' or (self._backchannel_candidate and is_backchannel(ev.text)):
+            with self._barge_lock:
+                self._user_speaking = self._suspect = False
+                owner, self._owner_confirmed = self._owner_confirmed, False
+            # Words that already stopped the reply as the owner's are never taken back as an echo.
+            echo = (ev.kind == 'turn_end' and not owner and bool(self.speaker and ev.data.get('live'))
+                    and selfecho.is_self_echo(ev.text, self._spoken(), under=bool(ev.data.get('under'))))
+            if echo:
+                self.log(self.sessions['conversation'], 'self_echo_dropped', text=ev.text)
+                self.bus.emit('self_echo_dropped', text=redact(ev.text))
+            if echo or ev.kind == 'noise' or (self._backchannel_candidate and is_backchannel(ev.text)):
                 if self.speaker:
                     self.speaker.resume()
                     self.speaker.unduck()
@@ -1454,5 +1520,10 @@ class CodexConductor:
                     self._close_session(s)
             self._stopped.set()
             self.client.close()
+            # Wait for the loop to see the stop: a tick still in flight would reopen the journal after
+            # its release below (and, in tests, recreate it in a folder that is being removed).
+            worker = self._worker
+            if worker.is_alive() and worker is not threading.current_thread():
+                worker.join(2)
             if self.life is not None and hasattr(self.life, 'context'):
                 self.life.shutdown(timeout=2)
