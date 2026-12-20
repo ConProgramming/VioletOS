@@ -1,10 +1,8 @@
-//! Pinned release selection and bounded replay of publisher-supplied Python changes.
+//! Pinned release selection, verification and installation provenance.
 use super::*;
 use std::io::Write;
 
 const VERSION_LIMIT: usize = 8;
-const CHANGE_LIMIT: usize = 64 * 1024;
-const CHANGE_ASSET: &str = "violet-change.json";
 const POLICY_ASSET: &str = "violet-install.json";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,9 +27,8 @@ pub struct Receipt {
     pub commit: Option<String>,
     pub digest: String,
     pub bytes: u64,
-    /// A published artifact digest was checked (for a change, this is its verified result).
+    /// The downloaded artifact matches its published digest.
     pub verified: bool,
-    pub base_commit: Option<String>,
     pub fresh_only: bool,
 }
 
@@ -128,29 +125,6 @@ pub(super) fn resolve_ref(repo: &str, namespace: &str, name: &str) -> Result<Str
     Err("Too many nested source tags".into())
 }
 
-fn change_asset(rel: &json::Val) -> Option<ReleaseAsset> {
-    let tag = rel.get("tag_name")?.as_str()?.to_string();
-    let assets = rel.get("assets")?.as_arr()?;
-    let asset = assets
-        .iter()
-        .find(|asset| asset.get("name").and_then(json::Val::as_str) == Some(CHANGE_ASSET))?;
-    let url = asset.get("browser_download_url")?.as_str()?;
-    let size = asset.get("size")?.as_u64()?;
-    let digest = asset_digest(asset.get("digest")).ok()??;
-    if !valid_download_url(url) || size == 0 || size > CHANGE_LIMIT as u64 {
-        return None;
-    }
-    Some(ReleaseAsset {
-        name: CHANGE_ASSET.into(),
-        url: url.into(),
-        size,
-        kind: AssetKind::Change,
-        tag: Some(tag),
-        digest: Some(digest),
-        policy: None,
-    })
-}
-
 pub(super) fn policy_asset(rel: &json::Val) -> Result<Option<PolicyAsset>, String> {
     let Some(assets) = rel.get("assets").and_then(json::Val::as_arr) else {
         return Ok(None);
@@ -241,11 +215,6 @@ fn candidates(data: &[u8], pkg_id: &str, arch: TargetArch) -> Result<Vec<Release
                 out.push(asset);
             }
         }
-        if policy_asset(release)?.is_none() {
-            if let Some(asset) = change_asset(release) {
-                out.push(asset);
-            }
-        }
     }
     Ok(out)
 }
@@ -293,12 +262,12 @@ pub(super) fn verify_asset(asset: &ReleaseAsset, length: u64, digest: &str) -> R
         .as_ref()
         .is_some_and(|expected| expected != digest)
     {
-        return Err("Download SHA-256 does not match published asset".into());
+        return Err("Release checksum mismatch".into());
     }
     Ok(())
 }
 
-/// Bounded download for the small change manifest and exact source files.
+/// Bounded download for the published install policy.
 fn read_bounded(url: &str, limit: usize) -> Result<Option<Vec<u8>>, String> {
     let (status, length, stream) = violet::http::get_stream_follow(
         url,
@@ -327,114 +296,38 @@ fn read_bounded(url: &str, limit: usize) -> Result<Option<Vec<u8>>, String> {
     Ok(Some(bytes))
 }
 
-struct Change {
-    base: String,
-    base_sha: String,
-    result_sha: String,
-    before: String,
-    after: String,
-}
-
-impl Change {
-    fn parse(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() > CHANGE_LIMIT {
-            return Err("Change descriptor exceeds size limit".into());
-        }
-        let root = json::parse(bytes).map_err(|_| "Invalid change descriptor")?;
-        if root.get("schema").and_then(json::Val::as_u64) != Some(1) {
-            return Err("Unsupported change schema".into());
-        }
-        let field = |key| {
-            root.get(key)
-                .and_then(json::Val::as_str)
-                .ok_or_else(|| format!("Missing change field {key}"))
-        };
-        let base = field("base_commit")?;
-        let base_sha = field("base_sha256")?;
-        let result_sha = field("result_sha256")?;
-        if !is_commit(base) || !valid_sha256(base_sha) || !valid_sha256(result_sha) {
-            return Err("Invalid change provenance".into());
-        }
-        let before = field("before")?;
-        let after = field("after")?;
-        if before.is_empty() || before == after || before.len() > 16_384 || after.len() > 32_768 {
-            return Err("Invalid change replacement".into());
-        }
-        Ok(Self {
-            base: base.into(),
-            base_sha: base_sha.into(),
-            result_sha: result_sha.into(),
-            before: before.into(),
-            after: after.into(),
-        })
-    }
-
-    fn replay(&self, raw: &[u8], manifest: Option<&str>) -> Result<Vec<u8>, String> {
-        let base = prepare_python_program(raw, manifest).ok_or("Invalid base Python app")?;
-        if sha256_hex(&base) != self.base_sha {
-            return Err("Base program SHA-256 mismatch".into());
-        }
-        let text = std::str::from_utf8(raw).map_err(|_| "Invalid base source")?;
-        // windows() detects overlapping matches too, avoiding an ambiguous patch.
-        let mut hits = raw
-            .windows(self.before.len())
-            .enumerate()
-            .filter(|(_, w)| *w == self.before.as_bytes());
-        let at = hits
-            .next()
-            .map(|(at, _)| at)
-            .ok_or("Change no longer matches its base")?;
-        if hits.next().is_some() {
-            return Err("Change matches multiple locations".into());
-        }
-        let result = format!(
-            "{}{}{}",
-            &text[..at],
-            self.after,
-            &text[at + self.before.len()..]
-        );
-        let payload = prepare_python_program(result.as_bytes(), manifest)
-            .ok_or("Invalid changed Python app")?;
-        if sha256_hex(&payload) != self.result_sha {
-            return Err("Reproduced program SHA-256 mismatch".into());
-        }
-        Ok(payload)
-    }
-}
-
-pub(super) fn replay_release(
-    repo: &str,
-    asset: &ReleaseAsset,
-) -> Result<(Vec<u8>, String), String> {
-    let descriptor = read_bounded(&asset.url, CHANGE_LIMIT)?.ok_or("Missing change descriptor")?;
-    verify_asset(asset, descriptor.len() as u64, &sha256_hex(&descriptor))?;
-    let change = Change::parse(&descriptor)?;
-    let base_url = format!("https://raw.githubusercontent.com/{repo}/{}", change.base);
-    let raw = read_bounded(&format!("{base_url}/main.py"), MAX_ELF_BYTES)?
-        .ok_or("Missing base main.py")?;
-    let manifest = read_bounded(&format!("{base_url}/manifest.txt"), u16::MAX as usize)?
-        .map(String::from_utf8)
-        .transpose()
-        .map_err(|_| "Malformed base manifest")?;
-    let payload = change.replay(&raw, manifest.as_deref())?;
-    Ok((payload, change.base))
-}
-
-fn receipt_path(pkg: &str, prefix: char) -> Option<PathBuf> {
-    if is_reserved_pkg(pkg)
+fn receipt_name(pkg: &str, prefix: char) -> Option<String> {
+    if !matches!(prefix, 'p' | 'q' | 'r')
+        || is_reserved_pkg(pkg)
         || pkg.is_empty()
         || pkg.len() > 12
-        || !pkg
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+        || !pkg.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
     {
         return None;
     }
+    // Runtime permits a built-in app to write /data/OWNER and /data/OWNER.*.
+    // Neither /data/p-* nor /data/r-* belongs to Store.
+    Some(format!("store.{prefix}-{pkg}"))
+}
+
+fn receipt_path(pkg: &str, prefix: char) -> Option<PathBuf> {
     if cfg!(target_os = "macos") && std::env::var_os("VIOLET_FAKE_DATA").is_none() {
         return None;
     }
-    let parent = cache_path();
-    Some(parent.parent()?.join(format!("{prefix}-{pkg}")))
+    Some(cache_path().with_file_name(receipt_name(pkg, prefix)?))
+}
+
+fn present_or_uncertain(path: &Path) -> bool {
+    match fs::metadata(path) {
+        Ok(_) => true,
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 fn encode_receipt(r: &Receipt) -> String {
@@ -444,7 +337,6 @@ fn encode_receipt(r: &Receipt) -> String {
         ("version", r.version.as_str()),
         ("commit", r.commit.as_deref().unwrap_or("")),
         ("sha256", r.digest.as_str()),
-        ("base_commit", r.base_commit.as_deref().unwrap_or("")),
     ]
     .iter()
     .enumerate()
@@ -473,13 +365,11 @@ fn decode_receipt(bytes: &[u8]) -> Option<Receipt> {
     let version = field("version")?;
     let digest = field("sha256")?;
     let commit = field("commit")?;
-    let base_commit = field("base_commit")?;
     let size = root.get("bytes")?.as_u64()?;
     if normalize_repo(repo)?.as_str() != repo
         || !safe_tag(version)
         || !valid_sha256(digest)
         || (!commit.is_empty() && !is_commit(commit))
-        || (!base_commit.is_empty() && !is_commit(base_commit))
         || size == 0
         || size > MAX_BUNDLE_BYTES as u64
     {
@@ -491,18 +381,21 @@ fn decode_receipt(bytes: &[u8]) -> Option<Receipt> {
         digest: digest.into(),
         bytes: size,
         commit: (!commit.is_empty()).then(|| commit.to_string()),
-        base_commit: (!base_commit.is_empty()).then(|| base_commit.to_string()),
         verified: root.get("verified") == Some(&json::Val::Bool(true)),
         fresh_only: root.get("fresh_only") == Some(&json::Val::Bool(true)),
     })
 }
 
+fn read_receipt(path: &Path) -> Option<Receipt> {
+    decode_receipt(&fs::read(path).ok()?)
+}
+
 pub fn load_receipt(pkg: &str) -> Option<Receipt> {
-    decode_receipt(&fs::read(receipt_path(pkg, 'p')?).ok()?)
+    read_receipt(&receipt_path(pkg, 'p')?)
 }
 
 pub fn protected_update(pkg: &str) -> bool {
-    receipt_path(pkg, 'r').is_some_and(|path| path.exists())
+    receipt_path(pkg, 'r').is_some_and(|path| present_or_uncertain(&path))
         || load_receipt(pkg).is_some_and(|receipt| receipt.fresh_only)
 }
 
@@ -514,12 +407,19 @@ pub(super) fn persist_update_guard(pkg: &str) -> Result<(), String> {
         return Ok(());
     }
     let path = receipt_path(pkg, 'r').ok_or("Invalid update protection package")?;
-    let write = || -> std::io::Result<()> {
-        let mut file = fs::File::create(path)?;
-        file.write_all(b"fresh-install-only\n")?;
-        file.sync_all()
-    };
-    write().map_err(|e| format!("Could not record update protection: {e}"))
+    write_synced(&path, b"fresh-install-only\n")
+        .map_err(|e| format!("Could not record update protection: {e}"))
+}
+
+/// Mark a possibly mutating install before calling Runtime. A crash after the
+/// package commit cannot expose the previous receipt as the new release.
+pub(super) fn begin_receipt(pkg: &str) -> Result<(), String> {
+    if cfg!(target_os = "macos") && std::env::var_os("VIOLET_FAKE_DATA").is_none() {
+        return Ok(());
+    }
+    let path = receipt_path(pkg, 'p').ok_or("Invalid install receipt package")?;
+    write_synced(&path, b"install pending\n")
+        .map_err(|e| format!("Could not record pending install: {e}"))
 }
 
 pub(super) fn clear_update_guard(pkg: &str) {
@@ -529,24 +429,36 @@ pub(super) fn clear_update_guard(pkg: &str) {
 }
 
 pub(super) fn remove_receipt(pkg: &str) {
-    if let Some(path) = receipt_path(pkg, 'p') {
-        let _ = fs::remove_file(path);
+    for prefix in ['p', 'q'] {
+        if let Some(path) = receipt_path(pkg, prefix) {
+            let _ = fs::remove_file(path);
+        }
     }
     clear_update_guard(pkg);
 }
 
-pub(super) fn save_receipt(pkg: &str, receipt: &Receipt) {
-    let (Some(path), Some(tmp)) = (receipt_path(pkg, 'p'), receipt_path(pkg, 'q')) else {
-        return;
-    };
-    if fs::write(&tmp, encode_receipt(receipt))
-        .and_then(|_| fs::rename(&tmp, &path))
-        .is_err()
+fn commit_receipt(path: &Path, pending: &Path, receipt: &Receipt) -> bool {
+    if write_synced(pending, encode_receipt(receipt).as_bytes())
+        .and_then(|_| fs::rename(pending, path))
+        .and_then(|_| fs::File::open(path)?.sync_all())
+        .is_ok() && read_receipt(path).as_ref() == Some(receipt)
     {
-        // The app was installed successfully. An old receipt must not be shown as its replacement.
-        let _ = fs::remove_file(tmp);
-        let _ = fs::remove_file(path);
+        return true;
     }
+    // The package is installed, but its source receipt could not be confirmed.
+    // The durable marker replaced the previous receipt before mutation.
+    // The target file now contains either the marker or the new receipt,
+    // even if power is lost before the scratch-file deletion is durable.
+    let _ = write_synced(path, b"receipt unavailable\n");
+    let _ = fs::remove_file(pending);
+    false
+}
+
+pub(super) fn save_receipt(pkg: &str, receipt: &Receipt) -> bool {
+    let (Some(path), Some(pending)) = (receipt_path(pkg, 'p'), receipt_path(pkg, 'q')) else {
+        return false;
+    };
+    commit_receipt(&path, &pending, receipt)
 }
 
 #[cfg(test)]
@@ -554,58 +466,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exact_base_and_result_are_verified_before_installing() {
-        let base = b"#!/bin/python3\nprint('Checklist')\n";
-        let result = b"#!/bin/python3\nprint('Checklist Plus')\n";
-        let manifest = "caps: net\n";
-        let base_hash = sha256_hex(&prepare_python_program(base, Some(manifest)).unwrap());
-        let result_hash = sha256_hex(&prepare_python_program(result, Some(manifest)).unwrap());
-        let json = format!(
-            r#"{{"schema":1,"base_commit":"{}","base_sha256":"{base_hash}","result_sha256":"{result_hash}","before":"Checklist","after":"Checklist Plus"}}"#,
-            "a".repeat(40)
-        );
-        let change = Change::parse(json.as_bytes()).unwrap();
-        assert_eq!(
-            change.replay(base, Some(manifest)).unwrap(),
-            prepare_python_program(result, Some(manifest)).unwrap()
-        );
-        assert!(change.replay(base, None).is_err());
-        assert!(change
-            .replay(b"#!/bin/python3\nprint('different')\n", Some(manifest))
-            .is_err());
-        let wrong = Change {
-            result_sha: "0".repeat(64),
-            ..change
-        };
-        assert!(wrong.replay(base, Some(manifest)).is_err());
-    }
-
-    #[test]
-    fn ambiguous_and_overlapping_changes_are_rejected() {
-        let base = b"#!/bin/python3\nprint('aaa')\n";
-        let change = Change {
-            base: "a".repeat(40),
-            base_sha: sha256_hex(base),
-            result_sha: "b".repeat(64),
-            before: "aa".into(),
-            after: "b".into(),
-        };
-        assert_eq!(
-            change.replay(base, None).unwrap_err(),
-            "Change matches multiple locations"
-        );
-    }
-
-    #[test]
     fn browsable_versions_require_published_digest_and_valid_tag() {
         let digest = "a".repeat(64);
         let release = format!(
-            r#"[{{"tag_name":"v1","assets":[{{"name":"checklist-aarch64.elf","browser_download_url":"https://example.com/a.elf","size":200,"digest":"sha256:{digest}"}},{{"name":"violet-change.json","browser_download_url":"https://example.com/change.json","size":120,"digest":"sha256:{digest}"}}]}},{{"tag_name":"v0","assets":[{{"name":"checklist.elf","browser_download_url":"https://example.com/a.elf","size":100}}]}}]"#
+            r#"[{{"tag_name":"v1","assets":[{{"name":"checklist-aarch64.elf","browser_download_url":"https://example.com/a.elf","size":200,"digest":"sha256:{digest}"}}]}},{{"tag_name":"v0","assets":[{{"name":"checklist.elf","browser_download_url":"https://example.com/a.elf","size":100}}]}}]"#
         );
         let found = candidates(release.as_bytes(), "checklist", TargetArch::Aarch64).unwrap();
-        assert_eq!(found.len(), 2);
+        assert_eq!(found.len(), 1);
         assert_eq!(found[0].tag.as_deref(), Some("v1"));
-        assert_eq!(found[1].kind, AssetKind::Change);
         assert!(verify_asset(&found[0], 200, &digest).is_ok());
         assert!(verify_asset(&found[0], 201, &digest).is_err());
         assert!(verify_asset(&found[0], 200, &"b".repeat(64)).is_err());
@@ -626,6 +494,46 @@ mod tests {
     }
 
     #[test]
+    fn receipts_and_guards_are_owned_and_pending_hides_stale_provenance() {
+        for prefix in ['p', 'q', 'r'] {
+            assert_eq!(receipt_name("checklist", prefix).unwrap(), format!("store.{prefix}-checklist"));
+            assert_eq!(receipt_name("abcdefghijkl", prefix).unwrap().len(), 20);
+            assert!(receipt_name("abcdefghijklm", prefix).is_none());
+            assert!(receipt_name("../other", prefix).is_none());
+            assert!(receipt_name("store", prefix).is_none());
+        }
+        assert!(receipt_name("checklist", '/').is_none());
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("store-receipt-{}-{unique}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join(receipt_name("checklist", 'p').unwrap());
+        let pending = root.join(receipt_name("checklist", 'q').unwrap());
+        let guard = root.join(receipt_name("checklist", 'r').unwrap());
+        let mut receipt = Receipt {
+            repo: "example/checklist".into(), version: "v1".into(), commit: Some("a".repeat(40)),
+            digest: "b".repeat(64), bytes: 50, verified: true, fresh_only: true,
+        };
+        write_synced(&path, encode_receipt(&receipt).as_bytes()).unwrap();
+        assert_eq!(read_receipt(&path), Some(receipt.clone()));
+        write_synced(&guard, b"fresh-install-only\n").unwrap();
+        write_synced(&path, b"install pending\n").unwrap();
+        assert!(read_receipt(&path).is_none());
+        assert!(present_or_uncertain(&guard));
+        receipt.version = "v2".into();
+        // Force a failed scratch write after the durable marker. It must never reveal the old receipt.
+        fs::create_dir(&pending).unwrap();
+        assert!(!commit_receipt(&path, &pending, &receipt));
+        assert!(read_receipt(&path).is_none());
+        assert!(present_or_uncertain(&guard));
+        assert!(write_synced(&pending, b"fresh-install-only\n").is_err());
+        fs::remove_dir(&pending).unwrap();
+        assert!(commit_receipt(&path, &pending, &receipt));
+        assert_eq!(read_receipt(&path), Some(receipt));
+        assert!(present_or_uncertain(&guard));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn receipt_round_trip_and_tamper_rejection() {
         let receipt = Receipt {
             repo: "example/checklist".into(),
@@ -634,7 +542,6 @@ mod tests {
             digest: "b".repeat(64),
             bytes: 50,
             verified: true,
-            base_commit: Some("c".repeat(40)),
             fresh_only: true,
         };
         let encoded = encode_receipt(&receipt);

@@ -71,7 +71,6 @@ pub struct RemoteRepo {
 pub enum AssetKind {
     Elf,
     Vbdl,
-    Change,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,6 +96,7 @@ pub enum InstallOutcome {
     Ok {
         key: String,
         pkg_id: String,
+        receipt_saved: bool,
     },
     Uninstalled {
         key: String,
@@ -1304,6 +1304,7 @@ fn stream_vbdl_with_ops<R: Read>(
     title: &str,
     write_chunk: &mut impl FnMut(&[u8]) -> Result<(), String>,
     sys_cmd: &mut impl FnMut(&str) -> String,
+    before_commit: &mut impl FnMut() -> Result<(), String>,
     progress: &impl Fn(InstallStage),
 ) -> Result<(String, u64), String> {
     if let Some(cl) = content_length {
@@ -1385,6 +1386,10 @@ fn stream_vbdl_with_ops<R: Read>(
             return Err(err);
         }
     }
+    if let Err(error) = before_commit() {
+        let _ = sys_cmd(&format!("install-app .bundle-abort {pkg_id}"));
+        return Err(error);
+    }
     let reply = sys_cmd(&format!("install-app .bundle-end {pkg_id} {offset} {sha256}"));
     if reply.trim() == "ok" {
         Ok((sha256, u64::from(offset)))
@@ -1463,7 +1468,7 @@ fn install_or_update_from_github(
         (asset, commit)
     };
 
-    let (version, mut verified) = asset.as_ref().map_or(("Source".to_string(), false), |a| {
+    let (version, verified) = asset.as_ref().map_or(("Source".to_string(), false), |a| {
         (a.tag.clone().unwrap_or_else(|| "Release".into()), a.digest.is_some())
     });
     let fresh_only = if let Some(asset) = &asset {
@@ -1479,7 +1484,6 @@ fn install_or_update_from_github(
         return failed(e);
     }
 
-    let mut base_commit = None;
     let mut title = default_title;
     let outcome = match asset {
         Some(ref asset) if asset.kind == AssetKind::Vbdl => {
@@ -1501,6 +1505,7 @@ fn install_or_update_from_github(
                 &mut stream, content_len, Some(asset), &pkg_id, &title,
                 &mut |chunk| fs::write(BUNDLE_CHUNK_FILE, chunk).map_err(|e| format!("Chunk staging failed: {e}")),
                 &mut |cmd| violet::sys(cmd),
+                &mut || versions::begin_receipt(&pkg_id),
                 &progress,
             );
             let _ = fs::remove_file(BUNDLE_CHUNK_FILE);
@@ -1508,13 +1513,6 @@ fn install_or_update_from_github(
         }
         _ => {
             let payload = match asset {
-                Some(ref asset) if asset.kind == AssetKind::Change => {
-                    progress(InstallStage::Downloading);
-                    match versions::replay_release(&repo, asset) {
-                        Ok((bytes, base)) => { base_commit = Some(base); verified = true; bytes }
-                        Err(e) => return failed(e),
-                    }
-                }
                 Some(ref asset) => {
                     progress(InstallStage::Downloading);
                     let resp = match http_get_follow(&asset.url, &[("Accept", "application/octet-stream"), ("User-Agent", "VioletOS")]) {
@@ -1545,10 +1543,10 @@ fn install_or_update_from_github(
     match outcome {
         Ok((digest, bytes)) => {
             if !fresh_only && !existing && !replace { versions::clear_update_guard(&pkg_id); }
-            versions::save_receipt(&pkg_id, &versions::Receipt {
-                repo, version, commit, digest, bytes, verified, base_commit, fresh_only,
+            let receipt_saved = versions::save_receipt(&pkg_id, &versions::Receipt {
+                repo, version, commit, digest, bytes, verified, fresh_only,
             });
-            InstallOutcome::Ok { key: key.to_string(), pkg_id }
+            InstallOutcome::Ok { key: key.to_string(), pkg_id, receipt_saved }
         }
         Err(message) => failed(message),
     }
@@ -1562,6 +1560,10 @@ fn install_payload(pkg_id: &str, title: &str, payload: &[u8], replace: bool, fre
     if let Err(e) = fs::write(&staged_path, payload) {
         let _ = fs::remove_file(&staged_path);
         return Err(format!("Staging failed: {e}"));
+    }
+    if let Err(error) = versions::begin_receipt(pkg_id) {
+        let _ = fs::remove_file(&staged_path);
+        return Err(error);
     }
     let cmd = if replace {
         format!("install-app .update {pkg_id} {digest} {title}")
@@ -2053,6 +2055,7 @@ mod tests {
                 cmds.push(cmd.to_string());
                 "ok\n".into()
             },
+            &mut || Ok(()),
             &|st| stages.borrow_mut().push(st),
         );
         assert!(res.is_ok(), "{res:?}");
@@ -2081,6 +2084,7 @@ mod tests {
                 abort_cmds.push(cmd.to_string());
                 "ok\n".into()
             },
+            &mut || Ok(()),
             &|_| {},
         )
         .unwrap_err();
@@ -2101,11 +2105,29 @@ mod tests {
                 bad_cmds.push(cmd.to_string());
                 "ok\n".into()
             },
+            &mut || Ok(()),
             &|_| {},
         )
         .is_err());
         assert!(bad_cmds.is_empty());
     }
+    #[test]
+    fn stream_commit_requires_the_durable_pending_marker() {
+        let bundle = make_vbdl_header_blob(BUNDLE_CHUNK_BYTES + 123);
+        let mut commands = Vec::new();
+        let mut reader = std::io::Cursor::new(&bundle);
+        let error = stream_vbdl_with_ops(
+            &mut reader, Some(bundle.len() as u64), None, "example", "Example",
+            &mut |_| Ok(()),
+            &mut |cmd| { commands.push(cmd.to_string()); "ok".into() },
+            &mut || Err("pending marker could not be stored".into()),
+            &|_| {},
+        ).unwrap_err();
+        assert_eq!(error, "pending marker could not be stored");
+        assert_eq!(commands.last().unwrap(), "install-app .bundle-abort example");
+        assert!(!commands.iter().any(|cmd| cmd.starts_with("install-app .bundle-end")));
+    }
+
     #[test]
     fn published_digest_is_checked_before_large_bundle_commit() {
         let bundle = make_vbdl_header_blob(25 * 1024 * 1024 + 123);
@@ -2116,12 +2138,14 @@ mod tests {
         };
         let mut cmds = Vec::new();
         let bytes = std::cell::Cell::new(0);
+        let commits = std::cell::Cell::new(0);
         let mut reader = std::io::Cursor::new(&bundle);
         let success = stream_vbdl_with_ops(
             &mut reader, Some(bundle.len() as u64), Some(&asset), "example", "Example",
             &mut |chunk| { bytes.set(bytes.get() + chunk.len()); Ok(()) },
-            &mut |cmd| { cmds.push(cmd.to_string()); "ok".into() }, &|_| {},
+            &mut |cmd| { cmds.push(cmd.to_string()); "ok".into() }, &mut || { commits.set(commits.get() + 1); Ok(()) }, &|_| {},
         );
+        assert_eq!(commits.get(), 1);
         assert_eq!(success.unwrap(), (expected.clone(), bundle.len() as u64));
         assert_eq!(bytes.get(), bundle.len());
         assert_eq!(cmds.last().unwrap(), &format!("install-app .bundle-end example {} {expected}", bundle.len()));
@@ -2131,9 +2155,10 @@ mod tests {
         cmds.clear();
         let failure = stream_vbdl_with_ops(
             &mut reader, None, Some(&asset), "example", "Example",
-            &mut |_| Ok(()), &mut |cmd| { cmds.push(cmd.to_string()); "ok".into() }, &|_| {},
+            &mut |_| Ok(()), &mut |cmd| { cmds.push(cmd.to_string()); "ok".into() }, &mut || { commits.set(commits.get() + 1); Ok(()) }, &|_| {},
         ).unwrap_err();
-        assert_eq!(failure, "Download SHA-256 does not match published asset");
+        assert_eq!(commits.get(), 1);
+        assert_eq!(failure, "Release checksum mismatch");
         assert_eq!(cmds.last().unwrap(), "install-app .bundle-abort example");
         assert!(!cmds.iter().any(|cmd| cmd.starts_with("install-app .bundle-end")));
     }

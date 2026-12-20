@@ -15,7 +15,7 @@ Violet is built for people who both **use** their phone every day and **modify**
 
 If you are building or modifying apps through the **Violet Agent** Mac app, the **Store**, or your own GitHub repo:
 
-For the Store’s release provenance, install policy and reproducible Python-change metadata, see [Store versions and app changes](store-releases.md).
+See [Store versions and provenance](store-releases.md) for release metadata and install policy.
 
 - You do **not** need to flash your handset or leave the official release channel.
 - Your phone keeps running the signed **Release** image (`VIOLET_RELEASE=1`), stays paired with your Mac, and continues receiving official over-the-air updates automatically from `https://downloads.tellviolet.com/os/fogona/feed.json`.

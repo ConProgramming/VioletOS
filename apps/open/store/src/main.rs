@@ -687,7 +687,7 @@ impl Store {
                     self.downloading.insert(key, stage);
                 }
                 github::WorkerMsg::InstallDone(outcome) => match outcome {
-                    github::InstallOutcome::Ok { key, pkg_id } => {
+                    github::InstallOutcome::Ok { key, pkg_id, receipt_saved } => {
                         // (9 Dec, night) one of your own applications: Home's hold menu then offers its
                         // Open source (hold.rs `rows_for` reads `fp.mineApps`)
                         if self.entries.iter().any(|e| e.key == key && e.mine()) {
@@ -698,7 +698,7 @@ impl Store {
                         self.removing.remove(&key);
                         self.no_release.remove(&key);
                         if let Some(page) = self.page.as_mut().filter(|p| p.id == key) {
-                            page.receipt = github::versions::load_receipt(&pkg_id);
+                            page.receipt = if receipt_saved { github::versions::load_receipt(&pkg_id) } else { None };
                             page.protected_update = github::versions::protected_update(&pkg_id);
                             page.confirm_version = None;
                         }
@@ -715,6 +715,7 @@ impl Store {
                         }
                         self.message.clear();
                         self.rebuild_catalog();
+                        if !receipt_saved { self.tell("Installed; source receipt unavailable"); }
                     }
                     github::InstallOutcome::Uninstalled { key, pkg_id } => {
                         self.fetching.remove(&key);
@@ -750,6 +751,12 @@ impl Store {
                         self.removing.remove(&key);
                         if key == SHEET_KEY {
                             self.sheet_busy = false;
+                        }
+                        if let Some(page) = self.page.as_mut().filter(|page| page.id == key) {
+                            if let Some(entry) = self.entries.iter().find(|entry| entry.key == key) {
+                                page.receipt = github::versions::load_receipt(&entry.id);
+                                page.protected_update = github::versions::protected_update(&entry.id);
+                            }
                         }
                         self.message = message;
                     }
@@ -2571,9 +2578,6 @@ impl Store {
                 Row::new(if receipt.verified { "Verified SHA-256" } else { "Downloaded SHA-256" }).caption(wrap(&receipt.digest)),
                 Row::new("Artifact size").value(format_size(receipt.bytes)),
             ];
-            if let Some(base) = &receipt.base_commit {
-                provenance.push(Row::new("Change base commit").caption(wrap(base)));
-            }
             if receipt.fresh_only {
                 provenance.push(Row::new("Fresh installs only").caption("Updating could lose access to app data"));
             }
@@ -2613,8 +2617,8 @@ impl Store {
         }
         if !entry.built_in && self.page_repo(entry).is_some() {
             let word = if page.is_some_and(|p| p.versions_loading) { "Checking versions…" }
-                else if page.is_some_and(|p| matches!(p.versions, Some(Ok(_)))) { "Hide versions and changes" }
-                else { "Browse versions and changes" };
+                else if page.is_some_and(|p| matches!(p.versions, Some(Ok(_)))) { "Hide versions" }
+                else { "Browse versions" };
             action_targets.push(Target::PageVersions);
             action_rows.push(Row::new(word).icon("download"));
             if let Some(page) = page {
@@ -2625,15 +2629,14 @@ impl Store {
                     }
                     Some(Ok(versions)) => {
                         for (at, version) in versions.iter().enumerate() {
-                            let change = version.asset.kind == github::AssetKind::Change;
                             let locked = entry.installed && page.protected_update;
                             let action = if locked { "Fresh installs only" }
                                 else if page.confirm_version == Some(at) {
                                     if entry.installed { "Tap again to replace app" } else { "Tap again to install" }
-                                } else if change { "Apply verified change" } else { "Install version" };
+                                } else { "Install version" };
                             let caption = format!("{} · {} · {}", action, &version.commit[..12], format_size(version.asset.size));
                             action_targets.push(if locked { Target::PageBody } else { Target::PageVersion(at) });
-                            action_rows.push(Row::new(format!("{} {}", if change { "Change" } else { "Release" }, version.tag)).caption(caption));
+                            action_rows.push(Row::new(format!("Release {}", version.tag)).caption(caption));
                         }
                     }
                     Some(Err(message)) => {
@@ -3560,12 +3563,27 @@ mod tests {
         let _ = s.worker_tx.send(github::WorkerMsg::InstallDone(github::InstallOutcome::Ok {
             key: SHEET_KEY.into(),
             pkg_id: "hypernova".into(),
+            receipt_saved: true,
         }));
         assert!(s.poll_worker());
         assert!(!s.sheet_open);
         assert!(!s.sheet_busy);
         assert!(s.address.is_empty());
         assert!(s.message.is_empty());
+    }
+
+    #[test]
+    fn installed_without_receipt_reports_success_and_missing_provenance() {
+        let mut s = store();
+        s.show_sheet();
+        s.sheet_busy = true;
+        let _ = s.worker_tx.send(github::WorkerMsg::InstallDone(github::InstallOutcome::Ok {
+            key: SHEET_KEY.into(), pkg_id: "hypernova".into(), receipt_saved: false,
+        }));
+        assert!(s.poll_worker());
+        assert!(!s.sheet_busy);
+        assert!(!s.sheet_open);
+        assert_eq!(s.message, "Installed; source receipt unavailable");
     }
 
     #[test]
