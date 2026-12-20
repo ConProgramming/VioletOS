@@ -81,6 +81,7 @@ def render_appcast_xml(
     ed_signature: str,
     length: int,
     pub_date: str,
+    beta: bool = False,
 ) -> str:
     esc_title = html.escape(title)
     esc_version = html.escape(str(version))
@@ -89,6 +90,7 @@ def render_appcast_xml(
     esc_url = html.escape(enclosure_url, quote=True)
     esc_sig = html.escape(ed_signature, quote=True)
     esc_date = html.escape(pub_date)
+    channel = "      <sparkle:channel>beta</sparkle:channel>\n" if beta else ""
 
     return (
         '<?xml version="1.0" encoding="utf-8"?>\n'
@@ -97,6 +99,7 @@ def render_appcast_xml(
         f"    <title>{esc_title}</title>\n"
         "    <item>\n"
         f"      <title>Version {esc_version}</title>\n"
+        f"{channel}"
         f"      <pubDate>{esc_date}</pubDate>\n"
         f"      <sparkle:version>{esc_build}</sparkle:version>\n"
         f"      <sparkle:shortVersionString>{esc_version}</sparkle:shortVersionString>\n"
@@ -122,6 +125,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--version", default=None, help="CFBundleShortVersionString (overrides metadata.version)")
     ap.add_argument("--build", default=None, help="CFBundleVersion (overrides metadata.build)")
     ap.add_argument("--min-macos", default=None, help="Minimum macOS version (overrides metadata.min_macos, default 15.0)")
+    ap.add_argument("--channel", choices=("stable", "beta"), default="stable")
     ap.add_argument("--base-url", default=PRODUCTION_BASE_URL, help="Base URL for enclosure if --enclosure-url is not given")
     ap.add_argument("--enclosure-url", default=None, help="Explicit full URL to the artifact")
     ap.add_argument("--pub-date", default=None, help="ISO-8601 timestamp (overrides metadata.published_at)")
@@ -148,6 +152,10 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("Both --version and --build (or metadata.version and metadata.build) are required")
 
     enclosure_url = args.enclosure_url or meta.get("download_url")
+    if args.channel == "beta":
+        if not build.isascii() or not build.isdecimal():
+            raise SystemExit("Beta builds require a numeric CFBundleVersion")
+        enclosure_url = args.enclosure_url or f"{args.base_url.rstrip('/')}/beta/{build}/{artifact.name}"
     if not enclosure_url:
         filename = str(meta.get("filename") or artifact.name)
         enclosure_url = f"{args.base_url.rstrip('/')}/{filename}"
@@ -167,6 +175,7 @@ def main(argv: list[str] | None = None) -> int:
         ed_signature=ed_sig,
         length=artifact.stat().st_size,
         pub_date=pub_date,
+        beta=args.channel == "beta",
     )
 
     out_path: Path = args.output.resolve()

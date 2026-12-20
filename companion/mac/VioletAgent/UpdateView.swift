@@ -300,6 +300,25 @@ private struct UpdateProgressBar: View {
     }
 }
 
+struct UpdateChannelPicker: View {
+    @ObservedObject var updater: AppUpdater
+
+    var body: some View {
+        Picker("Release channel", selection: $updater.channel) {
+            Text("Stable").tag(UpdateChannel.stable)
+            Text("Beta").tag(UpdateChannel.beta)
+        }
+        .pickerStyle(.menu)
+        .fixedSize()
+        .disabled(!updater.canChangeChannel)
+        .accessibilityIdentifier("settings.updates.channel")
+        Text("Beta includes early builds that may have bugs. Switching back to Stable waits for a newer stable build.")
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 /// Update controls and status on the Settings page.
 struct UpdateSettingsSection: View {
     @ObservedObject var updater: AppUpdater
@@ -307,6 +326,7 @@ struct UpdateSettingsSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            UpdateChannelPicker(updater: updater)
             Toggle("Check for updates automatically", isOn: updater.isConfigured ? $updater.automaticChecksEnabled : .constant(false))
                 .toggleStyle(.switch)
                 .disabled(!updater.isConfigured || Store.profile == "Dev")

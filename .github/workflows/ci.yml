@@ -7,8 +7,9 @@ name: Build and test
 
 on:
   pull_request:
+  # Every branch push, so a fork shows green or red before a pull request is opened (CONTRIBUTING.md).
+  # In this repository only main runs on push (see `if` on each job): a branch here is tested by its pull request.
   push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -21,6 +22,7 @@ concurrency:
 jobs:
   linux:
     name: seL4 build and unit tests
+    if: github.event_name != 'push' || github.ref == 'refs/heads/main' || github.repository != 'Immortal-Protocols/VioletOS'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -60,6 +62,7 @@ jobs:
 
   mac:
     name: QEMU tests
+    if: github.event_name != 'push' || github.ref == 'refs/heads/main' || github.repository != 'Immortal-Protocols/VioletOS'
     runs-on: macos-15
     timeout-minutes: 15
     env:

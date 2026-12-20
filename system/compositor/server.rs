@@ -188,6 +188,9 @@ pub trait Board: Hardware {
     }
     /// Touch's interrupt ring is running.
     fn ring_live(&mut self) -> bool;
+    /// A host input ring may be the authoritative contact source. Sample its events only;
+    /// the separate legacy controller cannot report the state of a held host contact.
+    fn touch_ring_authoritative(&mut self) -> bool { false }
     /// The controller's state now, from Touch: x, y, finger down.
     fn sample(&mut self) -> Option<(i32, i32, bool)>;
     /// Multi-touch controller snapshot (`TOUCH_SLOTS` max). Defaults to wrapping `sample()`.
@@ -1822,7 +1825,8 @@ impl Display {
             ring_mt_seen = true;
             self.route_mt_slots(&ms, now);
         }
-        if m.value & TOUCH_SAMPLE != 0 && room(n, self.band_press.is_some()) && !(hw.ring_live() && (ring_primary_seen || ring_mt_seen)) {
+        if m.value & TOUCH_SAMPLE != 0 && room(n, self.band_press.is_some())
+            && !hw.touch_ring_authoritative() && !(hw.ring_live() && (ring_primary_seen || ring_mt_seen)) {
             if let Some(ms) = hw.sample_multi() {
                 let meta = (ms.primary_id & 0x0f) | 0x80;
                 if let Some(s) = self.primary_changed((ms.x, ms.y, ms.down)) {

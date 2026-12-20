@@ -56,8 +56,7 @@ enum LocalModelsStatusHost {
             workerRunning: true,
             ready: true,
             building: true,
-            usingCodex: false,
-            codexSignedIn: false,
+            choice: .local,
             port: 8080,
             modelID: "flint",
             progressDetail: "Compiling Python app",
@@ -277,7 +276,7 @@ enum LocalModelsStatusHost {
         input.locomo = LocomoRuntimeSnapshot(appInstalled: false, setupPhase: "failed", setupMessage: "Out of disk space")
         input.dictation = DictationRuntimeSnapshot(active: false, authorized: true, available: true, supportsOnDevice: true)
         input.appModel = AppModelRuntimeSnapshot(enabled: false, backend: .codex)
-        input.builder = LocalBuilderRuntimeSnapshot(codexSignedIn: true)
+        input.builder = LocalBuilderRuntimeSnapshot(choice: .select(signedIn: true, preferLocal: false))
 
         let entries = LocalModelInventory.build(input)
         precondition(entry("violet-shield", in: entries).state == .unavailable)
@@ -286,6 +285,19 @@ enum LocalModelsStatusHost {
         precondition(entry("handset-dictation", in: entries).state == .ready)
         precondition(entry("phone-app-llm", in: entries).state == .paused)
         precondition(entry("local-builder", in: entries).state == .off)
+        precondition(AppBuilderChoice.select(signedIn: false, preferLocal: false) == .local)
+        input.builder.choice = .select(signedIn: true, preferLocal: true)
+        input.builder.nanoUnavailable = true
+        precondition(entry("local-builder", in: LocalModelInventory.build(input)).action == .installInkling)
+        input.builder.nanoUnavailable = false
+        input.inkling.checkpointInstalled = true
+        input.inkling.runtimeInstalled = true
+        let local = entry("local-builder", in: LocalModelInventory.build(input))
+        precondition(local.state == .ready && !local.isLoaded)
+        input.builder.workerRunning = true
+        input.builder.ready = true
+        input.builder.choice = .select(signedIn: true, preferLocal: false)
+        precondition(entry("local-builder", in: LocalModelInventory.build(input)).state == .off)
     }
 
     private static func testModelActionsAndInklingInstaller() throws {

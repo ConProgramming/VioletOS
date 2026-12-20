@@ -112,6 +112,12 @@ class MockR2Server:
                         self.send_header("Content-Length", "0")
                         self.end_headers()
                         return
+                    if "If-Match" in self.headers:
+                        etag = hashlib.md5(srv.objects[key]).hexdigest()
+                        if self.headers["If-Match"] != f'"{etag}"':
+                            self.send_response(412)
+                            self.end_headers()
+                            return
                     srv.objects[key] = body
                     srv.headers[key] = {
                         "content-type": self.headers.get("Content-Type", ""),
@@ -148,6 +154,7 @@ class MockR2Server:
                     srv.events.append(("GET", key))
                     data = srv.objects[key]
                     self.send_response(200)
+                    self.send_header("ETag", f'"{hashlib.md5(data).hexdigest()}"')
                     self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
                     self.wfile.write(data)
@@ -269,6 +276,41 @@ class PublishR2Tests(unittest.TestCase):
             self.assertLess(idx_complete, idx_head)
             self.assertLess(idx_head, idx_latest)
             self.assertLess(idx_latest, idx_appcast)
+
+    def test_signed_beta_preserves_stable_and_replaces_only_previous_beta(self) -> None:
+        srv = MockR2Server()
+        self.addCleanup(srv.close)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dmg, sha, meta, appcast, signer, key = self._make_release_bundle(root)
+            client = publish_r2.S3Client(endpoint_url=srv.url, access_key="AKTEST", secret_key="SKTEST")
+            def publish():
+                return publish_r2.publish_release(
+                    client=client, bucket="downloads", key_prefix="mac",
+                    public_base_url=publish_r2.DEFAULT_PUBLIC_BASE, dmg_path=dmg, sha_path=sha,
+                    meta_path=meta, appcast_path=appcast, sign_update=signer, ed_key_file=key)
+
+            publish()
+            stable = srv.objects["downloads/mac/latest.json"]
+            feed = "downloads/mac/appcast.xml"
+            first = ET.fromstring(srv.objects[feed]).find("./channel/item/enclosure").attrib
+            for build in ("9", "10"):
+                data = json.loads(meta.read_text())
+                data["build"] = build
+                meta.write_text(json.dumps(data))
+                generate_appcast.main(["--channel", "beta", "--artifact", str(dmg),
+                                       "--metadata", str(meta), "--output", str(appcast),
+                                       "--sign-update", str(signer), "--ed-key-file", str(key)])
+                result = publish()
+                self.assertEqual(result["dmg_key"], f"mac/beta/{build}/{dmg.name}")
+                self.assertEqual(srv.objects["downloads/mac/latest.json"], stable)
+                self.assertEqual(json.loads(srv.objects["downloads/mac/beta/latest.json"])["build"], build)
+                items = ET.fromstring(srv.objects[feed]).findall("./channel/item")
+                self.assertEqual([i.findtext(publish_r2.CHANNEL) for i in items], [None, "beta"])
+                self.assertEqual(items[0].find("enclosure").attrib, first)
+                self.assertEqual(items[1].findtext(publish_r2.VERSION), build)
+            with self.assertRaisesRegex(SystemExit, "newer"):
+                publish()
 
     def test_aborts_multipart_and_never_touches_appcast_on_failure(self) -> None:
         srv = MockR2Server(abort_on_complete=True)
