@@ -10,6 +10,8 @@ const SEALED_START: usize = 65;
 const FRAME_BYTES: usize = SEALED_START + SEALED_BYTES;
 const WRAP: libc::c_ulong = 0x56b0;
 const UNWRAP: libc::c_ulong = 0x56b1;
+const MIGRATE: libc::c_ulong = 0x56b2;
+const ACK_MIGRATION: libc::c_ulong = 0x56b3;
 
 fn buffer(slot: &str) -> io::Result<[u8; FRAME_BYTES]> {
     if slot.is_empty() || slot.len() > SLOT_MAX
@@ -58,4 +60,54 @@ pub fn unwrap(slot: &str, sealed: &[u8; SEALED_BYTES]) -> io::Result<[u8; KEY_BY
     });
     wipe(&mut frame);
     result
+}
+
+/// Reseal a previous release's wrapper after a trusted installer-approved
+/// upgrade. The OS chooses the previous and current executable bindings.
+/// Persist this result transactionally, then acknowledge it.
+pub fn migrate(slot: &str, previous: &[u8; SEALED_BYTES]) -> io::Result<[u8; SEALED_BYTES]> {
+    let mut frame = buffer(slot)?;
+    frame[SEALED_START..].copy_from_slice(previous);
+    let result = ioctl(MIGRATE, &mut frame).and_then(|_| {
+        let sealed = &frame[SEALED_START..];
+        let valid = frame[..SEALED_START].iter().all(|b| *b == 0)
+            && sealed.starts_with(b"vss1.")
+            && sealed[5..].iter().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+        if valid { Ok(sealed.try_into().unwrap()) }
+        else { Err(io::Error::new(io::ErrorKind::InvalidData, "invalid credential migration response")) }
+    });
+    wipe(&mut frame);
+    result
+}
+
+/// Retire the old binding for this slot after the new wrapper's file and
+/// parent directory have been durably synchronized. Retrying is idempotent.
+pub fn acknowledge_migration(slot: &str, sealed: &[u8; SEALED_BYTES]) -> io::Result<()> {
+    let mut frame = buffer(slot)?;
+    frame[SEALED_START..].copy_from_slice(sealed);
+    let result = ioctl(ACK_MIGRATION, &mut frame).and_then(|_| {
+        if frame.iter().all(|b| *b == 0) { Ok(()) }
+        else { Err(io::Error::new(io::ErrorKind::InvalidData, "invalid credential migration acknowledgment")) }
+    });
+    wipe(&mut frame);
+    result
+}
+
+/// Open the normal wrapper, or recover an approved predecessor through Storage.
+/// The caller must durably replace the wrapped-key file with `persist` before
+/// attempting acknowledgment. Existing host/storage fixtures can keep using
+/// `unwrap` directly.
+pub fn unwrap_or_migrate(
+    slot: &str,
+    sealed: &[u8; SEALED_BYTES],
+    persist: impl FnOnce(&[u8; SEALED_BYTES]) -> io::Result<()>,
+) -> io::Result<[u8; KEY_BYTES]> {
+    if let Ok(key) = unwrap(slot, sealed) { return Ok(key); }
+    let replacement = migrate(slot, sealed)?;
+    let mut key = unwrap(slot, &replacement)?;
+    if let Err(error) = persist(&replacement) {
+        wipe(&mut key);
+        return Err(error);
+    }
+    Ok(key)
 }

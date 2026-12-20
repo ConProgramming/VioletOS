@@ -7,7 +7,11 @@ pub const VAULT_WRAP: u32 = 0x40;
 pub const VAULT_UNWRAP: u32 = 0x41;
 pub const VAULT_LOCK: u32 = 0x42;
 pub const VAULT_EPOCH: u32 = 0x43;
-pub const MAX_REQUEST: usize = proto::HEAD + SLOT_END + SEALED_BYTES;
+/// Runtime-only rewrap to a committed protected release.
+pub const VAULT_REWRAP: u32 = 0x44;
+pub const VAULT_VALIDATE: u32 = 0x45;
+pub const REWRAP_BYTES: usize = 32 + SEALED_BYTES;
+pub const MAX_REQUEST: usize = proto::HEAD + SLOT_END + REWRAP_BYTES;
 pub const DIGEST_END: usize = 36;
 pub const OWNER_END: usize = DIGEST_END + OWNER_MAX;
 pub const SLOT_END: usize = OWNER_END + SLOT_MAX;
@@ -15,7 +19,8 @@ pub const SLOT_END: usize = OWNER_END + SLOT_MAX;
 fn payload_size(op: u32) -> Option<usize> {
     match op {
         VAULT_WRAP => Some(KEY_BYTES),
-        VAULT_UNWRAP => Some(SEALED_BYTES),
+        VAULT_UNWRAP | VAULT_VALIDATE => Some(SEALED_BYTES),
+        VAULT_REWRAP => Some(REWRAP_BYTES),
         _ => None,
     }
 }
@@ -29,7 +34,7 @@ pub fn encode_request(
     if payload_size(op) != Some(value.len()) || epoch == 0 {
         return Err(Refusal::Invalid);
     }
-    let mut buffer = [0u8; SLOT_END + SEALED_BYTES];
+    let mut buffer = [0u8; SLOT_END + REWRAP_BYTES];
     let data = &mut buffer[..SLOT_END + value.len()];
     data[0] = 1;
     data[1] = binding.origin() as u8;
@@ -127,5 +132,5 @@ pub fn decode(window: &[u8], len: usize) -> Result<Decoded<'_>> {
 /// Add only these exact relayed forms to File Bridge; never forward the
 /// Display-only lock operation through the Runtime lane.
 pub fn relay_allowed(window: &[u8], len: usize) -> bool {
-    decode(window, len).is_ok_and(|r| matches!(r.op, VAULT_WRAP | VAULT_UNWRAP | VAULT_EPOCH))
+    decode(window, len).is_ok_and(|r| matches!(r.op, VAULT_WRAP | VAULT_UNWRAP | VAULT_EPOCH | VAULT_REWRAP | VAULT_VALIDATE))
 }

@@ -34,24 +34,50 @@ impl Runtime {
             if n==0||n>32||frame[1+n..abi::KEY_START].iter().any(|b|*b!=0){return Err(EINVAL);}
             let slot=core::str::from_utf8(&frame[1..1+n]).map_err(|_|EINVAL)?.to_string();
             let binding=self.credential_binding(i,&slot).ok_or(EACCES)?;
+            if binding.origin() == Origin::Installed
+                && !self.store.permits_credential(binding.owner(), binding.digest(), &slot) { return Err(EACCES); }
+            let mut migration_value = [0u8; wire::REWRAP_BYTES];
+            let mut previous = None;
             let (op,value,expected)=match cmd {
                 abi::IOCTL_WRAP if frame[abi::SEALED_START..].iter().all(|b|*b==0)=>(wire::VAULT_WRAP,&frame[abi::KEY_START..abi::SEALED_START],abi::SEALED_BYTES),
                 abi::IOCTL_UNWRAP if frame[abi::KEY_START..abi::SEALED_START].iter().all(|b|*b==0)=>(wire::VAULT_UNWRAP,&frame[abi::SEALED_START..],abi::KEY_BYTES),
+                abi::IOCTL_MIGRATE if binding.origin() == Origin::Installed
+                    && frame[abi::KEY_START..abi::SEALED_START].iter().all(|b|*b==0) => {
+                    let digest = self.store.previous_credential(binding.owner(), binding.digest(), &slot).ok_or(EACCES)?;
+                    migration_value[..32].copy_from_slice(&digest);
+                    migration_value[32..].copy_from_slice(&frame[abi::SEALED_START..]);
+                    previous = Some(digest);
+                    (wire::VAULT_REWRAP, migration_value.as_slice(), abi::SEALED_BYTES)
+                },
+                abi::IOCTL_ACK_MIGRATION if binding.origin() == Origin::Installed
+                    && frame[abi::KEY_START..abi::SEALED_START].iter().all(|b|*b==0) => {
+                    (wire::VAULT_VALIDATE, &frame[abi::SEALED_START..], 0)
+                },
                 _=>return Err(EINVAL),
             };
             let (epoch,_)=data::credential_call(wire::VAULT_EPOCH,0,&[],0).ok_or(EACCES)?;
             let mut packet=[0u8;wire::MAX_REQUEST];
             let n=wire::encode_request(&mut packet,epoch,op,&binding,value).map_err(|_|EINVAL)?;
+            abi::wipe(&mut migration_value);
             let result=data::credential_call(op,epoch,&packet[abi::proto::HEAD..n],expected);
             abi::wipe(&mut packet);
             let (_,mut response)=result.ok_or(EACCES)?;
-            // Fresh trusted Display confirmation and same actual app identity
-            // immediately before the direct key copyout.
-            let permitted=self.credential_binding(i,&slot).is_some_and(|current|current==binding);
+            // Fresh trusted Display confirmation and exact committed release
+            // identity immediately before returning a key or a new wrapper.
+            let permitted=self.credential_binding(i,&slot).is_some_and(|current|current==binding)
+                && (binding.origin() != Origin::Installed || self.store.permits_credential(binding.owner(), binding.digest(), &slot))
+                && previous.is_none_or(|digest| self.store.previous_credential(binding.owner(), binding.digest(), &slot) == Some(digest));
             abi::wipe(&mut frame);
             if !permitted {abi::wipe(&mut response);return Err(EACCES);}
-            let at=if cmd==abi::IOCTL_WRAP{abi::SEALED_START}else{abi::KEY_START};
-            frame[at..at+expected].copy_from_slice(&response);
+            if cmd == abi::IOCTL_ACK_MIGRATION {
+                let _lowered = super::sys::Lowered::new();
+                if !self.store.acknowledge_credential(&mut data::AppWindow, binding.owner(), binding.digest(), &slot) {
+                    return Err(EACCES);
+                }
+            } else {
+                let at=if cmd==abi::IOCTL_UNWRAP{abi::KEY_START}else{abi::SEALED_START};
+                frame[at..at+expected].copy_from_slice(&response);
+            }
             abi::wipe(&mut response);
             Ok(())
         })();

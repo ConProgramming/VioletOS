@@ -1178,9 +1178,14 @@ impl Display {
                     // The Bluetooth service asks for its own pairings: a
                     // pairing prompt from the Open Runtime is a forgery.
                     false
-                } else if (trusted::is_screen_share_cap(m.value) || trusted::is_background_session_cap(m.value)) && !self.screen_share_prompt_allowed(m.arg) {
+                } else if (trusted::is_screen_share_cap(m.value) || trusted::is_background_session_cap(m.value)
+                    || m.value == trusted::CAP_CREDENTIAL_MIGRATION) && !self.screen_share_prompt_allowed(m.arg) {
                     false
-                } else if trusted::is_background_session_cap(m.value) && (!self.vault_ready || !self.ui.pass.opened) {
+                } else if (trusted::is_background_session_cap(m.value) || m.value == trusted::CAP_CREDENTIAL_MIGRATION)
+                    && (!self.vault_ready || !self.ui.pass.opened) {
+                    false
+                } else if m.value == trusted::CAP_CREDENTIAL_MIGRATION
+                    && (self.events & EV_ANSWER != 0 || self.ui.prompt.is_some()) {
                     false
                 } else {
                     let name = m.text();
@@ -1201,7 +1206,7 @@ impl Display {
                     // A previous uncollected answer for this PID cannot
                     // authorize a new background request.
                     self.answered = 0;
-                    self.events &= !(EV_ANSWER | EV_ALLOW | EV_BACKGROUND_ANSWER | EV_BACKGROUND_LOCKED_ANSWER);
+                    self.events &= !(EV_ANSWER | EV_ALLOW | EV_BACKGROUND_ANSWER | EV_BACKGROUND_LOCKED_ANSWER | EV_CREDENTIAL_MIGRATION);
                 }
                 if ok { Message::result(0) } else { Message::error(DENIED) }
             }
@@ -2198,7 +2203,7 @@ impl Display {
         // The answer to the prompt before, not collected yet, is not this one's.
         if self.answered == pid {
             self.answered = 0;
-            self.events &= !(EV_ANSWER | EV_ALLOW | EV_BACKGROUND_ANSWER | EV_BACKGROUND_LOCKED_ANSWER);
+            self.events &= !(EV_ANSWER | EV_ALLOW | EV_BACKGROUND_ANSWER | EV_BACKGROUND_LOCKED_ANSWER | EV_CREDENTIAL_MIGRATION);
         }
         Ok(())
     }
@@ -2259,7 +2264,7 @@ impl Display {
             m.data = s.manifest;
             hw.owner_os(m).op == OK
         };
-        self.events = self.events & !(EV_ALLOW | EV_BACKGROUND_ANSWER | EV_BACKGROUND_LOCKED_ANSWER) | EV_ANSWER | if allow { EV_ALLOW } else { 0 };
+        self.events = self.events & !(EV_ALLOW | EV_BACKGROUND_ANSWER | EV_BACKGROUND_LOCKED_ANSWER | EV_CREDENTIAL_MIGRATION) | EV_ANSWER | if allow { EV_ALLOW } else { 0 };
         self.answered = s.pid;
     }
 
@@ -2362,12 +2367,15 @@ impl Display {
                         self.revoke_screen_share(false);
                     }
                 }
-                let allow = allow && (!trusted::is_background_session_cap(cap)
+                let migration = cap == trusted::CAP_CREDENTIAL_MIGRATION;
+                let background = trusted::is_background_session_cap(cap);
+                let allow = allow && (!(migration || background)
                     || (self.screen_share_prompt_allowed(pid) && self.vault_ready && self.ui.pass.opened));
-                self.events = self.events & !(EV_ALLOW | EV_BACKGROUND_ANSWER | EV_BACKGROUND_LOCKED_ANSWER) | EV_ANSWER
+                self.events = self.events & !(EV_ALLOW | EV_BACKGROUND_ANSWER | EV_BACKGROUND_LOCKED_ANSWER | EV_CREDENTIAL_MIGRATION) | EV_ANSWER
                     | if allow { EV_ALLOW } else { 0 }
-                    | if trusted::is_background_session_cap(cap) { EV_BACKGROUND_ANSWER } else { 0 }
-                    | if cap == trusted::CAP_BACKGROUND_LOCKED_SESSION { EV_BACKGROUND_LOCKED_ANSWER } else { 0 };
+                    | if background { EV_BACKGROUND_ANSWER } else { 0 }
+                    | if cap == trusted::CAP_BACKGROUND_LOCKED_SESSION { EV_BACKGROUND_LOCKED_ANSWER } else { 0 }
+                    | if migration { EV_CREDENTIAL_MIGRATION } else { 0 };
                 self.answered = pid;
             }
         }
@@ -2379,8 +2387,11 @@ impl Display {
             self.bt_state = PROMPT_GONE;
         }
         // Screen-share prompts stay bound to the foreground app while unlocked and awake.
-        if let Some(p) = self.ui.prompt.filter(|p| p.by == 0 && (trusted::is_screen_share_cap(p.cap) || trusted::is_background_session_cap(p.cap))) {
-            if !self.screen_share_prompt_allowed(p.pid) {
+        if let Some(p) = self.ui.prompt.filter(|p| p.by == 0 && (trusted::is_screen_share_cap(p.cap)
+            || trusted::is_background_session_cap(p.cap) || p.cap == trusted::CAP_CREDENTIAL_MIGRATION)) {
+            if !self.screen_share_prompt_allowed(p.pid)
+                || ((trusted::is_background_session_cap(p.cap) || p.cap == trusted::CAP_CREDENTIAL_MIGRATION)
+                    && (!self.vault_ready || !self.ui.pass.opened)) {
                 self.ui.withdraw(p.pid);
             }
         }

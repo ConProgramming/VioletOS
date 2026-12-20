@@ -254,7 +254,7 @@ impl Server {
         let n = (m.arg as usize).min(vfs::WINDOW).min(win.len());
         let Some((r, parts)) = vfs::decode(win, n) else { return answer(Err(EINVAL)) };
         use credential::wire::*;
-        if matches!(r.op, VAULT_WRAP | VAULT_UNWRAP | VAULT_EPOCH | VAULT_LOCK) {
+        if matches!(r.op, VAULT_WRAP | VAULT_UNWRAP | VAULT_EPOCH | VAULT_LOCK | VAULT_REWRAP | VAULT_VALIDATE) {
             let mut frame = [0u8; MAX_REQUEST];
             if n > frame.len() {
                 credential::wipe(win);
@@ -267,7 +267,7 @@ impl Server {
                 return answer(Err(EINVAL));
             }
             let decoded = credential::wire::decode(&frame, n).expect("validated credential request");
-            let expected = match decoded.op { VAULT_WRAP => credential::SEALED_BYTES, VAULT_UNWRAP => credential::KEY_BYTES, _ => 0 };
+            let expected = match decoded.op { VAULT_WRAP | VAULT_REWRAP => credential::SEALED_BYTES, VAULT_UNWRAP => credential::KEY_BYTES, _ => 0 };
             let epoch = decoded.epoch;
             super::data::settle();
             let storage = super::data::storage_window();

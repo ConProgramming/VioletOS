@@ -273,6 +273,37 @@ pub fn list(who: &Who, path: &str) -> Vec<(String, bool)> {
         from = r.value;
     }
 }
+/// Unlike the ordinary UI listing, an installer erasure may not interpret
+/// a failed or truncated listing as an empty namespace.
+pub fn list_checked(who: &Who, path: &str) -> Option<Vec<(String, bool)>> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    loop {
+        let r = about(LIST, who, path, "", &[], from, &[]);
+        if r.op != 0 { return None; }
+        let n = word(&r, 0) as usize;
+        if n > DATA_MAX { return None; }
+        let page = window(|win| {
+            let mut at = 0;
+            let mut page = Vec::new();
+            while at < n {
+                let dir = *win.get(at)?;
+                let len = *win.get(at + 1)? as usize;
+                if dir > 1 || len == 0 || at + 2 + len > n { return None; }
+                let name = core::str::from_utf8(&win[at + 2..at + 2 + len]).ok()?;
+                if name == "." || name == ".." || name.contains('/') || name.contains('\0') { return None; }
+                page.push((String::from(name), dir != 0));
+                at += 2 + len;
+            }
+            Some(page)
+        })?;
+        out.extend(page);
+        if r.value == 0 { return Some(out); }
+        if r.value <= from || n == 0 { return None; }
+        from = r.value;
+    }
+}
+
 /// Does the volume hold exactly `data` for the runtime's own file `path`?
 pub fn stored(path: &str, data: &[u8]) -> bool {
     data.len() <= DATA_MAX && about(STORED, &Who::RUNTIME, path, "", data, 0, &[]).value == 1

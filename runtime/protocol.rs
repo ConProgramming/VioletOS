@@ -785,6 +785,9 @@ pub const EV_SCREEN_REVOKED: u32 = 4096;
 pub const EV_BACKGROUND_ANSWER: u32 = 8192;
 /// Together with EV_BACKGROUND_ANSWER, answers the locked session scope.
 pub const EV_BACKGROUND_LOCKED_ANSWER: u32 = 16384;
+/// Consent answer belonging to a protected app update, never an ordinary grant.
+pub const EV_CREDENTIAL_MIGRATION: u32 = 1 << 15;
+pub const CAP_CREDENTIAL_MIGRATION: u32 = 1 << 23;
 /// Voice glow state flags in SCREEN_SYNC request tail[4].
 pub const VOICE_ACTIVE: u8 = 1;
 pub const VOICE_MUTED: u8 = 2;

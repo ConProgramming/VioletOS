@@ -111,6 +111,8 @@ struct HostMedium {
     sealed_gen: Option<u32>,
     sealed_digest: [u8; 32],
     sealed_tag: [u8; 32],
+    write_budget: Option<usize>,
+    refuse_check: bool,
 }
 
 impl HostMedium {
@@ -120,6 +122,8 @@ impl HostMedium {
             sealed_gen: None,
             sealed_digest: [0u8; 32],
             sealed_tag: [0u8; 32],
+            write_budget: None,
+            refuse_check: false,
         }
     }
 
@@ -147,6 +151,10 @@ impl appstore::Medium for HostMedium {
         true
     }
     fn write(&mut self, first: u32, data: &[u8]) -> bool {
+        if let Some(left) = &mut self.write_budget {
+            if *left == 0 { return false; }
+            *left -= 1;
+        }
         for (i, chunk) in data.chunks(512).enumerate() {
             let Some(sec) = self.sectors.get_mut(first as usize + i) else { return false };
             sec.fill(0);
@@ -158,18 +166,25 @@ impl appstore::Medium for HostMedium {
         true
     }
     fn seal(&mut self, generation: u32, digest: &[u8; 32]) -> Option<[u8; 32]> {
-        let tag = Self::tag_for(generation, digest);
-        self.sealed_gen = Some(generation);
-        self.sealed_digest = *digest;
-        self.sealed_tag = tag;
-        Some(tag)
+        if self.sealed_gen.is_some_and(|g| generation <= g) { return None; }
+        Some(Self::tag_for(generation, digest))
     }
     fn check(&mut self, generation: u32, digest: &[u8; 32], tag: Option<&[u8; 32]>) -> Option<(u64, u32, bool)> {
-        let valid = tag == Some(&Self::tag_for(generation, digest))
-            && self.sealed_gen == Some(generation)
-            && self.sealed_digest == *digest;
-        let gen = self.sealed_gen.unwrap_or(0);
-        Some((0, gen, valid))
+        if self.refuse_check { return None; }
+        let verdict = match tag {
+            Some(tag) if tag != &Self::tag_for(generation, digest) => appstore::CHECK_BAD,
+            _ if self.sealed_gen.is_some_and(|g| generation < g) => appstore::CHECK_STALE,
+            Some(tag) => {
+                self.sealed_gen = Some(generation);
+                self.sealed_digest = *digest;
+                self.sealed_tag = *tag;
+                appstore::CHECK_OK
+            },
+            None if self.sealed_gen.is_none() => appstore::CHECK_FIRST,
+            None if self.sealed_gen.is_some_and(|g| generation < g) => appstore::CHECK_STALE,
+            None => appstore::CHECK_NEWER,
+        };
+        Some((verdict, self.sealed_gen.unwrap_or(0), self.sealed_gen.is_some()))
     }
 }
 
@@ -403,4 +418,83 @@ fn update_app_and_verified_chunked_bundle_replace_in_place_and_abort_cleanly() {
     assert_eq!(fs.resolve_app_entry("/apps/kino"), Some("/apps/kino/bin/kino"));
     assert_eq!(store.remove(&mut fs, &mut medium, "kino"), Ok(()));
     assert_eq!(fs.resolve_app_entry("/apps/kino"), None);
+}
+
+#[test]
+fn protected_release_approval_is_bound_to_the_stage_and_directory_survives_cut() {
+    let mut medium = HostMedium::new(4096);
+    let image = leaked_cpio(&[("apps", &[], 0o040755), ("apps/.home", b"", 0o100644)]);
+    let mut fs = fs::Fs::new(image);
+    let mut store = appstore::Store::load(&mut fs, &mut medium);
+    fn stage(store: &mut appstore::Store, fs: &mut fs::Fs, medium: &mut HostMedium, version: u32) -> (appstore::Provenance, u32, [u8; 32]) {
+        let program = [version as u8; 512];
+        let bundle = bundle::encode_with("bin/chat", "caps: net\n", &[("bin/chat", 0o755, &program)], true).unwrap();
+        for (i, chunk) in bundle.chunks(65536).enumerate() {
+            assert_eq!(store.push_bundle_chunk(fs, medium, "chat", "Chat", (i * 65536) as u32, chunk, 0), Ok(false));
+        }
+        let provenance = appstore::Provenance { publisher: 456, repository: 123, release: version.into(), version: [0, 0, version], commit: [version as u8; 20],
+            artifact: sha256(&bundle), slots: vec!["account".into(), "messages".into()] };
+        (provenance, bundle.len() as u32, sha256(&program))
+    }
+    let (p1, len1, d1) = stage(&mut store, &mut fs, &mut medium, 1);
+    let initial = store.prepare_release(&mut medium, "chat", len1, p1).unwrap();
+    assert!(!initial.requires_migration_approval());
+    store.commit_release(&mut fs, &mut medium, initial, 1).unwrap();
+    assert_eq!(store.previous_credential("chat", &d1, "account"), None);
+    let (p2, len2, d2) = stage(&mut store, &mut fs, &mut medium, 2);
+    let prepared = store.prepare_release(&mut medium, "chat", len2, p2.clone()).unwrap();
+    assert!(prepared.requires_migration_approval());
+    let (p3, len3, _) = stage(&mut store, &mut fs, &mut medium, 3);
+    assert!(store.commit_release(&mut fs, &mut medium, prepared, 2).is_err());
+    assert!(store.prepare_release(&mut medium, "chat", len3, appstore::Provenance { repository: 456, ..p3.clone() }).is_err());
+    assert!(store.push_bundle_finish_verified(&mut fs, &mut medium, "chat", len3, p3.artifact, 3).is_err());
+    let (p2, len2, _) = stage(&mut store, &mut fs, &mut medium, 2);
+    let prepared = store.prepare_release(&mut medium, "chat", len2, p2.clone()).unwrap();
+    medium.write_budget = Some(1); // New table durable, cut before new directory.
+    assert!(store.commit_release(&mut fs, &mut medium, prepared, 2).is_err());
+    medium.write_budget = None;
+    let mut fs = fs::Fs::new(image);
+    let mut store = appstore::Store::load(&mut fs, &mut medium);
+    assert_eq!(store.entries[0].protected.as_ref().unwrap().executable, d1);
+    let (p2, len2, _) = stage(&mut store, &mut fs, &mut medium, 2);
+    let prepared = store.prepare_release(&mut medium, "chat", len2, p2.clone()).unwrap();
+    medium.refuse_check = true; // New directory durable, anchor check response lost.
+    store.commit_release(&mut fs, &mut medium, prepared, 2).unwrap();
+    medium.refuse_check = false;
+    let mut fs = fs::Fs::new(image);
+    let mut store = appstore::Store::load(&mut fs, &mut medium);
+    assert_eq!(store.previous_credential("chat", &d2, "account"), Some(d1));
+    assert_eq!(store.previous_credential("chat", &d1, "account"), None);
+    assert_eq!(store.previous_credential("other", &d2, "account"), None);
+    assert!(!store.acknowledge_credential(&mut medium, "chat", &d1, "account"));
+    medium.write_budget = Some(1);
+    assert!(!store.acknowledge_credential(&mut medium, "chat", &d2, "account"));
+    medium.write_budget = None;
+    assert_eq!(store.previous_credential("chat", &d2, "account"), Some(d1));
+    assert!(store.acknowledge_credential(&mut medium, "chat", &d2, "account"));
+    let mut fs = fs::Fs::new(image);
+    let mut store = appstore::Store::load(&mut fs, &mut medium);
+    assert_eq!(store.previous_credential("chat", &d2, "account"), None);
+    assert_eq!(store.previous_credential("chat", &d2, "messages"), Some(d1));
+    let (p3, len3, _) = stage(&mut store, &mut fs, &mut medium, 3);
+    assert!(store.prepare_release(&mut medium, "chat", len3, p3.clone()).is_err());
+    assert!(store.acknowledge_credential(&mut medium, "chat", &d2, "messages"));
+    assert!(store.prepare_release(&mut medium, "chat", len3, p3).is_ok());
+    store.abort_bundle_upload("chat");
+    assert!(store.remove(&mut fs, &mut medium, "chat").is_err());
+    let overlay = leaked_cpio(&[("apps", &[], 0o040755), ("apps/.home", b"chat\tChat\n", 0o100644),
+        ("apps/chat", b"image app", 0o100755)]);
+    let mut over_fs = fs::Fs::new(overlay);
+    let mut over_store = appstore::Store::load(&mut over_fs, &mut medium);
+    assert!(over_store.is_protected("chat"));
+    assert_eq!(over_fs.contents("/apps/chat"), Some(b"image app".as_slice()));
+    assert!(over_store.remove_erased_protected(&mut over_fs, &mut medium, "chat").is_err());
+    let mut fs = fs::Fs::new(image);
+    let mut store = appstore::Store::load(&mut fs, &mut medium);
+    assert!(store.is_protected("chat"));
+    assert_eq!(fs.resolve_app_entry("/apps/chat"), Some("/apps/chat/bin/chat"));
+    // The test's trusted installer models the namespace having been erased.
+    assert!(store.remove_erased_protected(&mut fs, &mut medium, "chat").is_ok());
+    assert!(!store.is_protected("chat"));
+
 }

@@ -709,6 +709,19 @@ fn live_mount_credential_wire_checks_badges_and_reboot() {
     assert_eq!(sealed.len(),165);
     assert!(!b.win.windows(key.len()).any(|w|w==key));
     assert_eq!(call(&mut b,VAULT_UNWRAP,epoch,Caller::Runtime,Some(&binding),&sealed),Some(Ok(key.to_vec())));
+    let mut request = binding.digest().to_vec();
+    request.extend_from_slice(&sealed);
+    let replacement = call(&mut b, VAULT_REWRAP, epoch, Caller::Runtime, Some(&other_digest), &request).unwrap().unwrap();
+    assert_ne!(replacement, sealed);
+    assert!(!b.win.windows(key.len()).any(|w| w == key));
+    assert_eq!(call(&mut b, VAULT_REWRAP, epoch, Caller::Runtime, Some(&other_digest), &request), Some(Ok(replacement.clone())));
+    assert_eq!(call(&mut b, VAULT_VALIDATE, epoch, Caller::Runtime, Some(&other_digest), &replacement), Some(Ok(vec![])));
+    assert!(!b.win.windows(key.len()).any(|w| w == key));
+    assert_eq!(call(&mut b, VAULT_UNWRAP, epoch, Caller::Runtime, Some(&other_digest), &replacement), Some(Ok(key.to_vec())));
+    assert_eq!(call(&mut b, VAULT_UNWRAP, epoch, Caller::Runtime, Some(&binding), &replacement), Some(Err(-13)));
+    assert_eq!(call(&mut b, VAULT_REWRAP, epoch, Caller::Runtime, Some(&other_owner), &request), Some(Err(-22)));
+    assert_eq!(call(&mut b, VAULT_REWRAP, epoch, Caller::Display, Some(&other_digest), &request), None);
+    assert_eq!(call(&mut b, VAULT_REWRAP, epoch, Caller::Fingerprint, Some(&other_digest), &request), None);
     for different in [&other_owner,&other_digest,&other_slot] {
         assert_eq!(call(&mut b,VAULT_UNWRAP,epoch,Caller::Runtime,Some(different),&sealed),Some(Err(-13)));
     }
@@ -718,6 +731,7 @@ fn live_mount_credential_wire_checks_badges_and_reboot() {
     assert_eq!(call(&mut b,VAULT_LOCK,0,Caller::Runtime,None,&[]),None);
     assert_eq!(call(&mut b,VAULT_LOCK,0,Caller::Display,None,&[]),Some(Ok(vec![])));
     assert_eq!(call(&mut b,VAULT_EPOCH,0,Caller::Runtime,None,&[]),Some(Err(-13)));
+    assert_eq!(call(&mut b, VAULT_REWRAP, epoch, Caller::Runtime, Some(&other_digest), &request), Some(Err(-13)));
     assert_eq!(b.unlock_as(None,Caller::Runtime).state,crate::vfsproto::OPEN);
     assert_eq!(call(&mut b,VAULT_UNWRAP,epoch,Caller::Runtime,Some(&binding),&sealed),Some(Err(-13)));
     assert_eq!(b.unlock(None).state,crate::vfsproto::OPEN);

@@ -74,6 +74,7 @@ pub const CAP_BACKGROUND_LOCKED_SESSION: u32 = 1 << 22;
 pub fn is_background_session_cap(cap: u32) -> bool {
     cap == CAP_BACKGROUND_SESSION || cap == CAP_BACKGROUND_LOCKED_SESSION
 }
+pub const CAP_CREDENTIAL_MIGRATION: u32 = 1 << 23;
 pub const PAIR_NUMERIC: u8 = 1;
 pub const PAIR_JUST_WORKS: u8 = 2;
 pub const PAIR_PASSKEY: u8 = 3;
@@ -83,6 +84,7 @@ pub const PAIR_PASSKEY: u8 = 3;
 pub fn cap_words(cap: u32) -> Option<&'static str> {
     Some(match cap {
         CAP_INSTALL_APPS => "install apps",
+        CAP_CREDENTIAL_MIGRATION => "move protected data to its new version",
         CAP_NET => "use the internet",
         CAP_MIC => "use the microphone",
         CAP_CAMERA => "use the camera",

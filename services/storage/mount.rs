@@ -270,7 +270,7 @@ pub enum Caller {
 
 pub fn may(who: Caller, r: &proto::Req, data: usize) -> bool {
     use credential::wire::*;
-    if matches!(r.op, VAULT_WRAP | VAULT_UNWRAP | VAULT_EPOCH) { return who == Caller::Runtime; }
+    if matches!(r.op, VAULT_WRAP | VAULT_UNWRAP | VAULT_EPOCH | VAULT_REWRAP | VAULT_VALIDATE) { return who == Caller::Runtime; }
     if r.op == VAULT_LOCK { return who == Caller::Display; }
     let key = matches!(r.op, proto::UNLOCK | proto::SETPIN | proto::USB_ACCESS);
     let apps = r.op == proto::APPS_SEAL || r.op == proto::APPS_CHECK || r.op == proto::DISK_INFO;
@@ -367,7 +367,7 @@ impl Mount {
         if !may(who, &r, b - a) {
             return false;
         }
-        if matches!(r.op, credential::wire::VAULT_WRAP | credential::wire::VAULT_UNWRAP | credential::wire::VAULT_LOCK | credential::wire::VAULT_EPOCH) {
+        if matches!(r.op, credential::wire::VAULT_WRAP | credential::wire::VAULT_UNWRAP | credential::wire::VAULT_LOCK | credential::wire::VAULT_EPOCH | credential::wire::VAULT_REWRAP | credential::wire::VAULT_VALIDATE) {
             let badge = match who {
                 Caller::Runtime => credential_store::Badge::Runtime,
                 Caller::Display => credential_store::Badge::Display,

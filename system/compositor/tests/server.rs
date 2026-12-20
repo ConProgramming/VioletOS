@@ -4639,3 +4639,33 @@ fn in_studio_dark_a_prompt_keeps_light_band_ink() {
     let bright: usize = (16..48).map(|y| (30..130).filter(|&x| ui::luma(p.pixel(x, y)) > 200).count()).sum();
     assert!(bright > 150, "Studio dark prompt band must keep light ink ({bright})");
 }
+
+#[test]
+fn protected_migration_prompt_checks_foreground_and_distinguishes_its_answer() {
+    let (mut d, mut p) = phone(None);
+    let sync_pid = |d: &mut Display, p: &mut Phone, pid: u32| {
+        let mut m = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP);
+        m.put_text(b"Store");
+        m.tail[..4].copy_from_slice(&pid.to_le_bytes());
+        d.call(p, OPEN, m)
+    };
+    sync_pid(&mut d, &mut p, 42);
+    let mut ask = Message::new(EXECUTE, SCREEN_PROMPT, CAP_CREDENTIAL_MIGRATION).with_arg(42);
+    ask.put_text(b"Signal");
+    let mut bad = ask;
+    bad.arg = 43;
+    assert_eq!(d.call(&mut p, OPEN, bad).op, DENIED);
+    assert_eq!(d.call(&mut p, OPEN, ask).op, OK);
+    let [x, y, w, h] = trusted::prompt_rect(trusted::ALLOW);
+    p.now += 2_000_000_000;
+    tap(&mut d, &mut p, (x + w / 2) as i32, (y + h / 2) as i32);
+    assert_eq!(d.call(&mut p, OPEN, ask).op, DENIED, "an uncollected answer cannot approve another migration");
+    let r = sync_pid(&mut d, &mut p, 42);
+    assert_eq!(r.arg & (EV_ANSWER | EV_ALLOW | EV_CREDENTIAL_MIGRATION), EV_ANSWER | EV_ALLOW | EV_CREDENTIAL_MIGRATION);
+    assert_eq!(d.call(&mut p, OPEN, ask).op, OK);
+    sync_pid(&mut d, &mut p, 99);
+    p.now += 1_000_000_000;
+    tap(&mut d, &mut p, (x + w / 2) as i32, (y + h / 2) as i32);
+    let r = sync_pid(&mut d, &mut p, 99);
+    assert_eq!(r.arg & EV_ALLOW, 0, "focus loss withdraws credential migration");
+}

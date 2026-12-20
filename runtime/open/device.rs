@@ -4029,6 +4029,16 @@ impl Runtime {
         }
     }
 
+    /// Stop every process in the protected owner's namespace, including
+    /// detached helpers holding old executable pages or credential material.
+    fn reap_protected_owner(&mut self, name: &str) {
+        for i in 0..MAX_APPS {
+            if self.apps[i].as_ref().is_some_and(|app| app.owner == name) {
+                self.reap(i);
+            }
+        }
+    }
+
     #[inline(never)]
     pub(super) fn finish_app_change(&mut self, name: &str, wipe_data: bool) {
         if wipe_data {
@@ -4407,9 +4417,17 @@ impl Runtime {
         if blocked_name || (!has_store_entry && (has_image || image || self.book.reserved(name))) {
             return Err("a built-in app has that name");
         }
-        self.reap_named(name);
-        self.store.remove(self.fs.local_mut(), &mut super::data::AppWindow, name)?;
-        self.finish_app_change(name, !(has_image || self.book.reserved(name)));
+        if self.store.is_protected(name) {
+            if has_image || self.book.reserved(name) { return Err("protected name belongs to the system image"); }
+            self.reap_protected_owner(name);
+            if !self.erase_protected_data(name) { return Err("could not durably erase protected app data"); }
+            self.store.remove_erased_protected(self.fs.local_mut(), &mut super::data::AppWindow, name)?;
+            self.finish_app_change(name, false);
+        } else {
+            self.reap_named(name);
+            self.store.remove(self.fs.local_mut(), &mut super::data::AppWindow, name)?;
+            self.finish_app_change(name, !(has_image || self.book.reserved(name)));
+        }
         Ok(())
     }
 
@@ -4469,6 +4487,7 @@ impl Runtime {
         let owner = self.apps[i].as_ref().map_or(String::new(), |a| a.owner.clone());
         if first == Some(".bundle-abort") {
             if let Some(name) = words.next() {
+                self.cancel_protected_release(name);
                 self.store.abort_bundle_upload(name);
             }
             let _ = self.fs.unlink(&chunk_path(&owner), false);
@@ -4501,6 +4520,37 @@ impl Runtime {
                     return Err("bad chunk size");
                 }
                 self.store.push_bundle_chunk(self.fs.local_mut(), &mut super::data::AppWindow, name, &title, offset, &data, now)?;
+                Ok(())
+            }
+            Some(".protected-end") => {
+                // Only the boot-image Store may assert independently verified
+                // publisher/release provenance. Other installers may not make
+                // an unrelated executable a successor of a protected release.
+                if !self.apps[i].as_ref().is_some_and(|app| app.path == super::STORE_APP
+                    && !app.new_hash && !self.fs.from_layer(&app.path)) {
+                    return Err("protected release requires the image Store");
+                }
+                let (Some(name), Some(len), Some(digest), Some(publisher), Some(repository), Some(release),
+                     Some(version), Some(commit), Some(slots)) = (words.next(), words.next(), words.next(), words.next(), words.next(),
+                        words.next(), words.next(), words.next(), words.next()) else { return Err("bad arguments"); };
+                if words.next().is_some() || !self.can_install_name(name) { return Err("invalid app details"); }
+                let total_len = len.parse::<u32>().map_err(|_| "invalid length")?;
+                let digest = super::appstore::parse_hex32(digest).ok_or("bad download digest")?;
+                let provenance = super::appstore::Provenance::parse(publisher, repository, release, version, commit, digest, slots)
+                    .ok_or("invalid protected release details")?;
+                let candidate = self.store.prepare_release(&mut super::data::AppWindow, name, total_len, provenance)?;
+                self.protected_release_consent(i, &candidate)?;
+                self.reap_protected_owner(name);
+                self.store.commit_release(self.fs.local_mut(), &mut super::data::AppWindow, candidate, now)?;
+                self.finish_app_change(name, false);
+                Ok(())
+            }
+            Some(".protected-confirm") => {
+                let name = words.next().filter(|n| super::appstore::valid_name(n) && words.next().is_none()).ok_or("bad arguments")?;
+                let candidate = self.confirmed_protected_release(i, name)?;
+                self.reap_protected_owner(name);
+                self.store.commit_release(self.fs.local_mut(), &mut super::data::AppWindow, candidate, now)?;
+                self.finish_app_change(name, false);
                 Ok(())
             }
             Some(".bundle-end") => {

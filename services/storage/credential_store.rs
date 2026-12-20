@@ -154,6 +154,17 @@ impl StorageVault {
         if opened.expose().iter().all(|b|*b==0){return Err(Refusal::Authentication);}
         Ok(opened)
     }
+    /// Reseal inside Storage; never return the old plaintext key. Runtime
+    /// supplies the previous digest from its authenticated installation receipt.
+    pub fn rewrap(&self, badge: Badge, mounted: Option<&VolumeKey>, binding: &Binding,
+                  previous: &[u8; 32], wrapped: &[u8]) -> Result<[u8; SEALED_BYTES]> {
+        if binding.origin() != credential::Origin::Installed || previous == binding.digest() {
+            return Err(Refusal::Invalid);
+        }
+        let old = Binding::from_runtime(binding.owner(), previous, binding.origin(), binding.slot())?;
+        let key = self.unwrap(badge, mounted, &old, wrapped)?;
+        self.wrap(badge, mounted, binding, key.expose())
+    }
 }
 fn unlock_token(volume: &VolumeKey) -> Secret<32> {
     Secret::take(&mut crypt::hmac(
@@ -183,6 +194,11 @@ pub fn serve(window:&mut [u8], len:usize, epoch:u32, badge:Badge, volume:Option<
         match req.op{
             wire::VAULT_WRAP=>Ok(Answer::Wrapped(vault.wrap(badge,volume,binding,req.value.try_into().map_err(|_|Refusal::Invalid)?)?)),
             wire::VAULT_UNWRAP=>Ok(Answer::Key(vault.unwrap(badge,volume,binding,req.value)?)),
+            wire::VAULT_REWRAP=>{
+                let (previous, wrapped) = req.value.split_at(32);
+                Ok(Answer::Wrapped(vault.rewrap(badge,volume,binding,previous.try_into().map_err(|_|Refusal::Invalid)?,wrapped)?))
+            },
+            wire::VAULT_VALIDATE=>{vault.unwrap(badge,volume,binding,req.value)?;Ok(Answer::Empty)},
             _=>Err(Refusal::Invalid),
         }
     })();
