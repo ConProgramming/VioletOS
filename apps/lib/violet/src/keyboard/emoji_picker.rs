@@ -213,6 +213,10 @@ impl Picker {
         let style = fp::t().body;
         let query = if self.query.is_empty() { "Search emoji".to_owned() } else { fonts.fit(style, &self.query, 224.0) };
         fonts.label(c, style, &query, 20.0, top + 14.0, if self.query.is_empty() { muted } else { ink });
+        if self.searching {
+            let width = if self.query.is_empty() { 0.0 } else { fonts.width(style, &query) };
+            c.fill(fp::bounds(20.0 + width.min(222.0), top + 14.0, 1.0, style.line), ink);
+        }
         if !self.query.is_empty() { label(c, "×", 252.0, 8.0, 28.0, 32.0, 18.0, muted); }
         for (target, x, y, w, h) in self.controls() {
             let down = self.pressed == Some(target);
@@ -229,9 +233,13 @@ impl Picker {
                     }
                     label(c, ICONS[group as usize], x, y, w, h, 18.0, ink);
                 }
+                Target::Back => {
+                    c.round_rect(fp::bounds(x + 1.0, top + y + 1.0, w - 2.0, h - 2.0), 8.0 * fp::SCALE, if down { pressed } else { field });
+                    super::delete_glyph(c, x + w / 2.0, top + y + h / 2.0, ink);
+                }
                 _ => {
                     let mut one = [0; 4];
-                    let text = match target { Target::Previous => "‹", Target::Next => "›", Target::Letters => "ABC", Target::Back => "⌫",
+                    let text = match target { Target::Previous => "‹", Target::Next => "›", Target::Letters => "ABC",
                         Target::Done => "Done", Target::Char(' ') => "space", Target::Char(ch) => ch.encode_utf8(&mut one), _ => "" };
                     c.round_rect(fp::bounds(x + 1.0, top + y + 1.0, w - 2.0, h - 2.0), 8.0 * fp::SCALE, if down { pressed } else { field });
                     let disabled = (target == Target::Previous && self.page == 0) ||
