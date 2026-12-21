@@ -42,6 +42,8 @@ pub enum Kind {
     Hci { client: u8 },
     /// The system's Bluetooth host (btlink.rs): command lines in, event lines out.
     Bluetooth { client: u8 },
+    /// One framed packet descriptor owned by the image WireGuard service.
+    Vpn { owner: u32, claim: u32 },
     Events,
     Sys { pending: Vec<u8> },
     /// Biometrics control & status (/dev/violet/bio; Sentinel `biometrics` cap).
@@ -115,6 +117,9 @@ impl Drop for OpenFile {
         }
         if let Kind::Bluetooth { client } = self.kind {
             super::btlink::close(client);
+        }
+        if let Kind::Vpn { owner, claim } = self.kind {
+            super::net::vpn_close(owner, claim);
         }
         if let Kind::Tcp { slot: Some(slot), .. } | Kind::Udp { slot: Some(slot), .. } = self.kind {
             super::net::close(slot);
@@ -2982,6 +2987,9 @@ impl Runtime {
             }
             Kind::Hci { client } => super::hci::readable(*client) as u32 | if super::hci::writable(*client) { 4 } else { 0 },
             Kind::Bluetooth { client } => super::btlink::readable(*client) as u32 | 4,
+            Kind::Vpn { owner, claim } => {
+                if app.pid == *owner && self.vpn_service(i) { super::net::vpn_poll(*owner, *claim) } else { 0x18 }
+            },
             Kind::Udp { replies, slot, .. } => 4 | (!replies.is_empty() || slot.is_some_and(|s| self.net.rx_ready(s) > 0)) as u32,
             // A listener or a loopback connection (sockets.rs): a listener is
             // readable when a connection waits here or in Radio.
@@ -3119,6 +3127,19 @@ impl Runtime {
                     return EIO;
                 }
                 v
+            }
+            Kind::Vpn { owner, claim } => {
+                if write_only || !self.vpn_service(i) || self.apps[i].as_ref().map(|a| a.pid) != Some(*owner) {
+                    return EACCES;
+                }
+                if self.quarantined(i) {
+                    super::net::vpn_close(*owner, *claim);
+                    return EACCES;
+                }
+                match super::net::vpn_read(*owner, *claim, len as usize) {
+                    Ok(packet) => packet,
+                    Err(e) => return e,
+                }
             }
             Kind::Events => {
                 let app = self.apps[i].as_mut().unwrap();
@@ -3293,6 +3314,16 @@ impl Runtime {
         let mut f = f.borrow_mut();
         let Kind::Audio { channels, pending, at } = &mut f.kind else { return EBADF };
         audio_write(*channels, pending, at, &data) as i32
+    }
+
+    /// Only the authentic executable built into the image can carry the
+    /// decrypted IP traffic. Installed apps cannot gain access via manifests
+    /// or by inheriting a descriptor into another process.
+    pub(super) fn vpn_service(&self, i: usize) -> bool {
+        self.apps[i].as_ref().is_some_and(|a| {
+            a.path == "/apps/wireguard" && a.owner == "wireguard" &&
+                !a.new_hash && (!self.fs.from_layer(&a.path) || self.is_authentic_layer(&a.path, &a.digest))
+        }) && self.holds(i, Cap::System)
     }
 
     fn is_trusted_installer(&self, i: usize) -> bool {
@@ -3771,6 +3802,31 @@ impl Runtime {
                 None => String::from("error usage: launch PATH\n"),
             },
             // Wi-Fi: scan, list, join and leave (runtime/open/wifi.rs).
+            Some("vpn") => {
+                // Only Settings and the authentic service may manage this.
+                let settings = self.apps[i].as_ref().is_some_and(|a| {
+                    a.path == super::wifi::SETTINGS_APP && !a.new_hash &&
+                        (!self.fs.from_layer(&a.path) || self.is_authentic_layer(&a.path, &a.digest))
+                });
+                if !settings && !self.vpn_service(i) { return String::from("error not allowed\n"); }
+                match (words.next(), words.next()) {
+                    (Some("status"), None) => {
+                        let state = match super::net::vpn_status() {
+                            1 => "off", 2 => "starting", 3 => "routing",
+                            4 => "locked", _ => "unsupported",
+                        };
+                        alloc::format!("{state}\n")
+                    }
+                    (Some("stop"), None) if self.foreground == Some(i) && self.focused &&
+                        !super::trusted_ui::locked() && !super::trusted_ui::covers() => {
+                        match super::net::vpn_stop() {
+                            Ok(_) => String::from("ok\n"),
+                            Err(_) => String::from("error unavailable\n"),
+                        }
+                    }
+                    _ => String::from("error not allowed\n"),
+                }
+            }
             Some("wifi") => {
                 let admin = self.holds(i, Cap::WifiAdmin);
                 self.wifi.command(admin, &mut words)

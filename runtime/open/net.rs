@@ -34,6 +34,8 @@
 //! Runtime still maps them and runs this file itself.
 use super::names::{self, Lookup, Names};
 use super::slots;
+#[path = "vpn_mailbox.rs"]
+pub mod vpn_mailbox;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -88,6 +90,22 @@ pub mod host {
         }
     }
 }
+#[cfg(target_arch = "arm")]
+pub fn vpn_open(_: u32) -> Result<u32, i32> { Err(-19) }
+#[cfg(target_arch = "arm")]
+pub fn vpn_write(_: u32, _: u32, _: &[u8]) -> Result<u32, i32> { Err(-19) }
+#[cfg(target_arch = "arm")]
+pub fn vpn_read(_: u32, _: u32, _: usize) -> Result<Vec<u8>, i32> { Err(-19) }
+#[cfg(target_arch = "arm")]
+pub fn vpn_poll(_: u32, _: u32) -> u32 { 0x18 }
+#[cfg(target_arch = "arm")]
+pub fn vpn_close(_: u32, _: u32) {}
+#[cfg(target_arch = "arm")]
+pub fn vpn_release(_: u32) {}
+#[cfg(target_arch = "arm")]
+pub fn vpn_status() -> u32 { 0 }
+#[cfg(target_arch = "arm")]
+pub fn vpn_stop() -> Result<u32, i32> { Err(-19) }
 pub const SLOTS: usize = slots::SLOTS;
 #[cfg(not(any(wide_sockets, fogona_wide_sockets)))]
 const TX: u32 = 8192;

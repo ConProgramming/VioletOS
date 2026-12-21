@@ -55,6 +55,16 @@ pub const HOST_OF: u32 = 14;
 pub const FORGET: u32 = 15;
 /// Close every slot the owner holds (its app ended).
 pub const RELEASE: u32 = 16;
+/// Privileged packet service; the Open Runtime checks the image identity.
+/// Requests use the exact process ID and a generation returned by VPN_OPEN.
+pub const VPN_OPEN: u32 = 17;
+pub const VPN_WRITE: u32 = 18;
+pub const VPN_READ: u32 = 19;
+pub const VPN_POLL: u32 = 20;
+pub const VPN_CLOSE: u32 = 21;
+pub const VPN_STATUS: u32 = 22;
+pub const VPN_STOP: u32 = 23;
+pub const VPN_RELEASE: u32 = 24;
 /// Emulator test images only (cfg net_fault_probe, never the handset nor a
 /// release): the bridge panics while serving it, to show the supervisor
 /// restarts it alone and the Open Runtime gets EIO (runtime/open/mod.rs).

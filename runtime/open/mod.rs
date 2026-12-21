@@ -1339,6 +1339,7 @@ impl Runtime {
         // active, so an exiting background listener cannot leave MIC_KEEP_ASLEEP set.
         let had_mic = app.fds.iter().flatten().any(|f| matches!(f.borrow().kind, device::Kind::Mic { .. }));
         app.fds.clear();
+        net::vpn_release(app.pid);
         if had_mic {
             self.sync_mic_keep_asleep();
         }
@@ -3058,7 +3059,7 @@ impl Runtime {
             .any(|t| t.index == i && t.pid == app.pid && (t.pending > 0 || now.wrapping_sub(t.last_ns) < lifecycle::GRACE_NS));
         let reason = app.path == appstore::INSTALLER || sending
             || app.fds.iter().flatten().any(|f| match f.borrow().kind {
-                Audio { .. } | Mic { revoked: false, .. } | Hci { .. } | Bluetooth { .. } => true,
+                Audio { .. } | Mic { revoked: false, .. } | Hci { .. } | Bluetooth { .. } | Vpn { .. } => true,
                 Tcp { slot: Some(s), .. } if self.net.state(s).0 == net::CONNECTING => true,
                 // A connection offered or bytes sent to it lately (sockets.rs), so a server's clients do not hang.
                 ref k => self.socket_wakes(k, now),

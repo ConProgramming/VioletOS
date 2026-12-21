@@ -198,6 +198,7 @@ pub fn device_cap(path: &str) -> Result<Option<Cap>, ()> {
         "bluetooth" => Ok(Some(Cap::Bluetooth)),
         "bio" => Ok(Some(Cap::Biometrics)),
         "agent" => Ok(Some(Cap::Llm)),
+        "vpn" => Ok(Some(Cap::System)),
         _ => Err(()),
     }
 }
@@ -209,6 +210,7 @@ pub fn sys_cap(line: &str) -> Option<Cap> {
     match (w.next()?, w.next()) {
         ("open" | "launch" | "install" | "uninstall" | "shield-agent" | "shield-link" | "shield-mode" | "shield-release" | "update" | "consents" | "consent-set" | "twin-state" | "twin-apps" | "twin-prefs", _) => Some(Cap::System),
         ("wifi", Some("join" | "leave" | "forget")) | ("relay", Some(_)) | ("cellular", Some("on" | "off" | "probe" | "apn" | "pin")) => Some(Cap::WifiAdmin),
+        ("vpn", _) => Some(Cap::System),
         ("install-app", _) => Some(Cap::InstallApps),
         ("mic", _) => Some(Cap::Mic),
         ("location", _) => Some(Cap::Location),

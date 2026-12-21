@@ -822,7 +822,7 @@ impl Runtime {
                 }
                 let blocking_socket = r == EAGAIN && self.file(i, a[0] as i32).map_or(false, |f| {
                     let f = f.borrow();
-                    matches!(f.kind, Kind::Tcp { .. } | Kind::Hci { .. } | Kind::Pipe { write: true, .. }) && f.flags & O_NONBLOCK == 0
+                    matches!(f.kind, Kind::Tcp { .. } | Kind::Hci { .. } | Kind::Vpn { .. } | Kind::Pipe { write: true, .. }) && f.flags & O_NONBLOCK == 0
                 });
                 if blocking_socket {
                     return Block(Wait::Send { fd: a[0] as i32, buf: v[1], len: a[2] }, None);
@@ -1506,6 +1506,16 @@ impl Runtime {
             }
             "/dev/violet/events" => Kind::Events,
             "/dev/violet/sys" => Kind::Sys { pending: Vec::new() },
+            "/dev/violet/vpn" => {
+                if flags & O_ACCMODE != 2 || !self.vpn_service(i) || self.quarantined(i) {
+                    return Done(EACCES);
+                }
+                let owner = self.apps[i].as_ref().unwrap().pid;
+                match super::net::vpn_open(owner) {
+                    Ok(claim) => Kind::Vpn { owner, claim },
+                    Err(e) => return Done(e),
+                }
+            }
             // The paired Agent's model (capability `llm`): a socket to the Agent.
             "/dev/violet/agent" => match self.agent_channel(i) {
                 Ok(k) => k,
@@ -1721,6 +1731,7 @@ impl Runtime {
             // Commands are lines: a batch longer than RW_SLICE is refused
             // whole, never cut inside a line and run as two commands.
             Kind::Sys { .. } | Kind::Bio { .. } if len > super::device::RW_SLICE => return EINVAL,
+            Kind::Vpn { .. } if len > 1473 => return -90,
             // One call moves at most RW_SLICE: the count comes back short and
             // the app calls again, behind whatever other apps have asked for.
             _ => len.min(super::device::RW_SLICE),
@@ -1738,6 +1749,19 @@ impl Runtime {
                 len as i32
             }
             Kind::Null | Kind::Random => len as i32,
+            Kind::Vpn { owner, claim } => {
+                if !self.vpn_service(i) || self.apps[i].as_ref().map(|a| a.pid) != Some(*owner) {
+                    return EACCES;
+                }
+                if self.quarantined(i) {
+                    super::net::vpn_close(*owner, *claim);
+                    return EACCES;
+                }
+                match super::net::vpn_write(*owner, *claim, &data) {
+                    Ok(n) => n as i32,
+                    Err(e) => e,
+                }
+            }
             Kind::Bluetooth { client } => {
                 super::btlink::write(*client, &data);
                 len as i32
