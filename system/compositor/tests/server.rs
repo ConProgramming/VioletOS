@@ -4623,7 +4623,7 @@ fn screen_sync_ground_matches_studio_light_dark_and_elfenbein_with_zero_seam() {
         show(&mut d, &mut p, Rect::new(0, 0, W, H));
         send_sync(&mut d, &mut p, studio, Some(0xffe0_dfd8));
         assert_eq!(p.pixel(200, 0), 0xffe0_dfd8, "studio={studio}: row 0 stays #E0DFD8");
-        assert_eq!(p.pixel(360, 0), 0xffe0_dfd8);
+        assert_eq!(p.pixel(360, 0), if cfg!(band_over_app) { ui::BG } else { 0xffe0_dfd8 });
         assert_eq!(p.pixel(360, 35), ui::BG, "studio={studio}: the camera ring stays dark");
     }
 
@@ -4645,12 +4645,13 @@ fn screen_sync_ground_matches_studio_light_dark_and_elfenbein_with_zero_seam() {
 // Independently evaluate each protected pixel, including both fixed dark
 // edges of the lit ring. Adjacent app pixels can still use any ordinary color.
 fn assert_trust_ring(p: &Phone, active: bool) {
+    let guard_diameter = if cfg!(band_over_app) { 64 } else { 40 };
     for y in 0..BAND_H {
-        for x in 340..380 {
+        for x in 328..392 {
             let dx = 2 * x + 1 - 720;
             let dy = 2 * y as i32 + 1 - 48;
             let distance = dx * dx + dy * dy;
-            if distance <= 40 * 40 {
+            if distance <= guard_diameter * guard_diameter {
                 let expected = if active && distance <= 36 * 36 && distance > 26 * 26 {
                     ui::ACCENT
                 } else { ui::BG };
@@ -4706,6 +4707,48 @@ fn idle_camera_ring_is_fixed_and_cannot_be_spoofed_by_theme_or_app() {
                 assert_trust_ring(&p, false);
                 assert_eq!(p.pixel(360, 800), ui::ACCENT, "the app may still use violet");
             }
+        }
+    }
+}
+
+#[cfg(band_over_app)]
+#[test]
+fn transparent_band_separates_the_camera_ring_from_larger_app_rings() {
+    for layer in [false, true] {
+        let (mut d, mut p) = phone_with(None, layer);
+        let mut theme = Message::new(EXECUTE, SCREEN_SYNC,
+            SYNC_FOCUSED | SYNC_APP | sync_ground_bits(0xfff0_f0f0));
+        theme.put_text(b"Notes");
+        theme.tail[7] = 2;
+        assert_eq!(call(&mut d, &mut p, theme).op, OK);
+        p.surface.fill(0xfff0_f0f0);
+        // A slightly larger imitation just outside the original protected disk,
+        // and a second ring outside even the new margin.
+        for y in 0..64 {
+            for x in 320..400 {
+                let dx = 2 * x as i32 + 1 - 720;
+                let dy = 2 * y as i32 + 1 - 48;
+                let distance = dx * dx + dy * dy;
+                if (44 * 44 < distance && distance <= 56 * 56) ||
+                    (64 * 64 < distance && distance <= 74 * 74) {
+                    p.surface[(y * W + x) as usize] = ui::ACCENT;
+                }
+            }
+        }
+        for damage in [Rect::new(0, 0, W, H), Rect::new(320, 0, 400, 64),
+            Rect::new(381, 20, 388, 29), Rect::new(355, 0, 365, 5)] {
+            assert_eq!(show(&mut d, &mut p, damage).op, OK);
+            pass(&mut d, &mut p, 100);
+            assert_eq!(p.pixel(384, 24), ui::BG, "the slightly larger fake must disappear");
+            assert_trust_ring(&p, false);
+        }
+        // In the copied path the hostile outer ring is still visible beyond the
+        // protected area, separated from the true cue by the dark margin.
+        if !layer {
+            assert_eq!(p.pixel(391, 24), ui::BG);
+            let outside = p.pixel(394, 24);
+            assert_ne!(outside, ui::BG);
+            assert_ne!(outside, p.pixel(400, 24), "the app's outside ring remains visible through the band fade");
         }
     }
 }

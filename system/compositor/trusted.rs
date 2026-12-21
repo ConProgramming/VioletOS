@@ -3,8 +3,9 @@
 //! runtime/open/tests/sysui_host.rs (which reaches them through sysui.rs)
 //! and in tests/integration against the shipped Storage.
 //!
-//! - The band: the top BAND_H rows of the screen are Display's while the
-//!   Open Runtime is in front; its surface never reaches them (scene.rs).
+//! - The band: Display owns the top BAND_H rows while the Open Runtime is
+//!   in front. On Play its header is drawn over the app; Display still owns
+//!   the opaque camera cue and its margin on every frame.
 //! - Secure prompts (`Ask`), the passcode pad (`Pass`) and the lock screen
 //!   own every touch while they are up: Display reads the touch controller
 //!   first and the Open Runtime is handed none of these touches. A tap
@@ -22,17 +23,19 @@ pub const BAND_H: u32 = 72;
 pub const WIDTH: u32 = 720;
 pub const HEIGHT: u32 = 1600;
 /// The camera's reserved cue is a small, opaque disk in the centered status-bar gap.
-/// Its outer edge and center are always dark; only a real prompt lights the ring.
+/// The lit ring keeps the same size. On the board with a transparent band, reserve
+/// another twelve pixels around the disk so a larger app-drawn ring sits apart.
 pub const TRUST_RING_X: u32 = WIDTH / 2;
 pub const TRUST_RING_Y: u32 = 24;
 pub const TRUST_RING_RADIUS: u32 = 20;
-pub const TRUST_RING_TOP: u32 = TRUST_RING_Y - TRUST_RING_RADIUS;
-pub const TRUST_RING_BOTTOM: u32 = TRUST_RING_Y + TRUST_RING_RADIUS;
+pub const TRUST_RING_GUARD_RADIUS: u32 = if cfg!(band_over_app) { 32 } else { TRUST_RING_RADIUS };
+pub const TRUST_RING_TOP: u32 = TRUST_RING_Y.saturating_sub(TRUST_RING_GUARD_RADIUS);
+pub const TRUST_RING_BOTTOM: u32 = TRUST_RING_Y + TRUST_RING_GUARD_RADIUS;
 
 /// The columns of a circle in the camera gap at this row, using pixel centers.
 /// Returns a half-open span: the first included column and the first outside it.
 pub fn trust_circle_span(y: u32, radius: u32) -> Option<(u32, u32)> {
-    if y < TRUST_RING_Y - radius || y >= TRUST_RING_Y + radius {
+    if y < TRUST_RING_Y.saturating_sub(radius) || y >= TRUST_RING_Y + radius {
         return None;
     }
     let dy = (2 * y + 1).abs_diff(2 * TRUST_RING_Y);
@@ -44,8 +47,9 @@ pub fn trust_circle_span(y: u32, radius: u32) -> Option<(u32, u32)> {
     (half != 0).then_some((TRUST_RING_X - half, TRUST_RING_X + half))
 }
 
+/// The full span owned by Display, including the guard on a transparent band.
 pub fn trust_ring_span(y: u32) -> Option<(u32, u32)> {
-    trust_circle_span(y, TRUST_RING_RADIUS)
+    trust_circle_span(y, TRUST_RING_GUARD_RADIUS)
 }
 
 /// The rows y0..y1 of an app's present that may reach the screen: none while

@@ -422,7 +422,7 @@ pub fn scrim_pixel(pixel: u32, dim: u32) -> u32 {
 }
 
 /// The ring is opaque and independent of any app color, including on an alpha layer.
-/// A fixed dark two-pixel border and center remain dark even during a genuine prompt.
+/// The center and protected margin remain dark even during a genuine prompt.
 pub fn trust_ring<B: Hardware>(p: &mut Pen<B>, active: bool) {
     for y in trusted::TRUST_RING_TOP.max(p.clip.y0)..trusted::TRUST_RING_BOTTOM.min(p.clip.y1) {
         if let Some((left, right)) = trusted::trust_ring_span(y) {

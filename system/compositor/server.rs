@@ -1162,8 +1162,8 @@ impl Display {
         let (first, end) = if replacing_question { (0, super::display::CLASSIC_H as u32) } else { (first, end) };
         match self.comp.present_classic_with(hw, m.value, first, end, ui::idle_trust_row) {
             Ok(_) => {
-                let cue = Rect::new(trusted::TRUST_RING_X - trusted::TRUST_RING_RADIUS,
-                    trusted::TRUST_RING_TOP, trusted::TRUST_RING_X + trusted::TRUST_RING_RADIUS,
+                let cue = Rect::new(trusted::TRUST_RING_X - trusted::TRUST_RING_GUARD_RADIUS,
+                    trusted::TRUST_RING_TOP, trusted::TRUST_RING_X + trusted::TRUST_RING_GUARD_RADIUS,
                     trusted::TRUST_RING_BOTTOM);
                 // Partial classic presents may not touch the cue. It still belongs to Display,
                 // while any presented row already had its reserved pixels masked before copy.
@@ -3549,7 +3549,7 @@ impl Display {
         false
     }
 
-    /// Restore one app row while leaving the opaque cue's exact pixel span owned by Display.
+    /// Restore one app row while leaving the opaque cue and its margin owned by Display.
     fn recopy_row_outside_cue<B: Board>(&mut self, hw: &mut B, row: Rect) {
         if let Some((left, right)) = trusted::trust_ring_span(row.y0) {
             for part in row.outside(Rect::new(left, row.y0, right, row.y1)) {
