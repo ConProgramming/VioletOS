@@ -13,13 +13,14 @@ const ICONS: [&str; 10] = ["😀", "👋", "🐻", "🍎", "🚗", "⚽", "💡"
 const NAMES: [&str; 10] = ["Smileys", "People", "Animals", "Food", "Travel", "Activities", "Objects", "Symbols", "Flags", "Recent"];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Target { Search, Clear, Previous, Next, Result(usize), Group(u8), Letters, Back, Done, Char(char) }
+enum Target { Search, Clear, Previous, Next, Result(usize), Group(u8), Letters, Back, Done, Numbers, Char(char) }
 
 #[derive(Default)]
 pub(super) struct Picker {
     group: u8,
     query: String,
     searching: bool,
+    numbers: bool,
     page: usize,
     results: Vec<Entry>,
     recent: Vec<Entry>,
@@ -32,6 +33,7 @@ impl Picker {
     pub(super) fn open(&mut self) {
         self.query.clear();
         self.searching = false;
+        self.numbers = false;
         self.group = if self.recent.is_empty() { 0 } else { RECENT };
         self.cancel_touch();
         self.refresh();
@@ -40,7 +42,7 @@ impl Picker {
     fn refresh(&mut self) {
         self.page = 0;
         self.results.clear();
-        let words: Vec<_> = self.query.split_whitespace().collect();
+        let words: Vec<_> = self.query.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).collect();
         if words.is_empty() && self.group == RECENT {
             self.results.extend_from_slice(&self.recent);
             return;
@@ -81,7 +83,9 @@ impl Picker {
                 46.0 + (i / COLUMNS) as f32 * 40.0, cell, 40.0));
         }
         if self.searching {
-            for (row, letters) in ["qwertyuiop", "asdfghjkl", "zxcvbnm"].into_iter().enumerate() {
+            let rows = if self.numbers { ["1234567890", "-/:;()&@\"", ".,?!'#+*"] }
+                else { ["qwertyuiop", "asdfghjkl", "zxcvbnm"] };
+            for (row, letters) in rows.into_iter().enumerate() {
                 let width = 34.0;
                 let mut x = (WIDTH - letters.len() as f32 * width) / 2.0;
                 for ch in letters.chars() {
@@ -89,8 +93,9 @@ impl Picker {
                     x += width;
                 }
             }
-            keys.extend([(Target::Done, 8.0, BOTTOM - 31.0, 76.0, 28.0),
-                (Target::Char(' '), 88.0, BOTTOM - 31.0, 184.0, 28.0),
+            keys.extend([(Target::Done, 8.0, BOTTOM - 31.0, 64.0, 28.0),
+                (Target::Numbers, 76.0, BOTTOM - 31.0, 55.0, 28.0),
+                (Target::Char(' '), 135.0, BOTTOM - 31.0, 137.0, 28.0),
                 (Target::Back, 276.0, BOTTOM - 31.0, 76.0, 28.0)]);
         } else {
             let (edge, cell) = (34.0, (WIDTH - 68.0) / 10.0);
@@ -142,7 +147,7 @@ impl Picker {
 
     fn act(&mut self, target: Target) -> Option<Key> {
         match target {
-            Target::Search => { self.searching = true; self.page = 0; }
+            Target::Search => { self.searching = true; self.numbers = false; self.page = 0; }
             Target::Clear => { self.query.clear(); self.refresh(); }
             Target::Previous => self.move_page(false),
             Target::Next => self.move_page(true),
@@ -155,6 +160,7 @@ impl Picker {
             Target::Back if self.searching => { self.query.pop(); self.refresh(); }
             Target::Back => return Some(Key::Back),
             Target::Done => { self.searching = false; self.page = 0; }
+            Target::Numbers => self.numbers = !self.numbers,
             Target::Char(ch) => {
                 if !ch.is_control() && self.query.len() + ch.len_utf8() <= 80 {
                     self.query.extend(ch.to_lowercase()); self.refresh();
@@ -240,11 +246,12 @@ impl Picker {
                 _ => {
                     let mut one = [0; 4];
                     let text = match target { Target::Previous => "‹", Target::Next => "›", Target::Letters => "ABC",
-                        Target::Done => "Done", Target::Char(' ') => "space", Target::Char(ch) => ch.encode_utf8(&mut one), _ => "" };
+                        Target::Done => "Done", Target::Numbers => if self.numbers { "ABC" } else { "123" },
+                        Target::Char(' ') => "space", Target::Char(ch) => ch.encode_utf8(&mut one), _ => "" };
                     c.round_rect(fp::bounds(x + 1.0, top + y + 1.0, w - 2.0, h - 2.0), 8.0 * fp::SCALE, if down { pressed } else { field });
                     let disabled = (target == Target::Previous && self.page == 0) ||
                         (target == Target::Next && (self.page + 1) * self.per_page() >= self.results.len());
-                    label(c, text, x, y, w, h, if matches!(target, Target::Letters | Target::Done | Target::Char(' ')) { 13.0 } else { 18.0 }, if disabled { muted } else { ink });
+                    label(c, text, x, y, w, h, if matches!(target, Target::Letters | Target::Done | Target::Numbers | Target::Char(' ')) { 13.0 } else { 18.0 }, if disabled { muted } else { ink });
                 }
             }
         }
@@ -276,5 +283,10 @@ mod tests {
         picker.open();
         assert_eq!(picker.group, RECENT);
         assert_eq!(picker.visible()[0].text, "❤️");
+        picker.act(Target::Search);
+        picker.act(Target::Numbers);
+        assert!(picker.controls().iter().any(|key| key.0 == Target::Char('1')));
+        for ch in "100".chars() { picker.act(Target::Char(ch)); }
+        assert!(picker.results.iter().any(|entry| entry.text == "💯"));
     }
 }
