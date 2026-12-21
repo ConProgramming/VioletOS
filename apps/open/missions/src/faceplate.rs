@@ -969,6 +969,7 @@ impl Face {
         self.pressed = None;
         self.presses.clear();
         self.on_keys = false;
+        self.keyboard.cancel_emoji_touch();
     }
 
     fn spin_turn(&self) -> f32 {

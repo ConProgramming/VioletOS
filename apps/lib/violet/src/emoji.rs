@@ -103,6 +103,8 @@ fn atlas() -> Option<&'static Atlas> {
     }).as_ref()
 }
 
+pub(crate) fn available() -> bool { atlas().is_some() }
+
 pub(crate) fn entries() -> &'static [Entry] {
     atlas().map_or(&[], |a| &a.entries)
 }
@@ -183,6 +185,10 @@ mod tests {
             assert!(pixels.iter().any(|&p| p != 0));
             assert!(pixels.iter().all(|&p| p as usize <= palette.len() / 3));
             assert!(!e.name.is_empty());
+            assert_eq!(prefix(e.text), Some((e.text.len(), e.glyph)));
+            let mut text = format!("a{}", e.text);
+            assert!(pop(&mut text));
+            assert_eq!(text, "a");
         }
         for s in ["😀", "👍🏽", "🇺🇸", "1️⃣", "👨‍👩‍👧‍👦", "❤️"] {
             assert!(matches!(units(s).collect::<Vec<_>>().as_slice(), [Unit::Emoji(_)]), "{s}");

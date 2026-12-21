@@ -1712,6 +1712,7 @@ fn main() {
             }
             Ok(e) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::FOCUS_LOST => {
                 focused = false;
+                home.keyboard.cancel_emoji_touch();
                 pull = None;
                 drag = None;
                 drag_was_scroll = None;

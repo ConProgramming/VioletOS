@@ -800,6 +800,7 @@ impl Store {
         // Store is seen again)
         self.presses.clear();
         self.on_keys = false;
+        self.keyboard.cancel_emoji_touch();
     }
 
     /// What the list shows: the search's finds, or the chosen kind; on Studio's first page the

@@ -355,7 +355,7 @@ impl Keyboard {
     /// Keep the original keyboard layout for fields which only accept ordinary text.
     pub fn without_emoji(mut self) -> Self { self.emoji_disabled = true; self }
 
-    fn emoji_allowed(&self) -> bool { !self.exact && !self.address && !self.emoji_disabled }
+    fn emoji_allowed(&self) -> bool { !self.exact && !self.address && !self.emoji_disabled && crate::emoji::available() }
 
     /// Exact targets: the key under a point, with no weighing (device pixels).
     pub fn key_at(&self, x: i32, y: i32) -> Option<Key> {
@@ -554,7 +554,7 @@ impl Keyboard {
                 text.push_str(value);
                 self.emoji.remember(value);
             }
-            Key::Back => return crate::emoji::pop(text),
+            Key::Back => return if self.emoji_allowed() { crate::emoji::pop(text) } else { text.pop().is_some() },
             Key::Go => return false,
             Key::Shift => self.shift = if self.shift == Shift::Off { Shift::Once } else { Shift::Off },
             Key::Page(Page::Emoji) => {
@@ -826,6 +826,9 @@ mod tests {
         let mut secure = Keyboard::default().without_emoji();
         assert!(!secure.press(Key::Page(Page::Emoji), &mut text, 128));
         assert!(!secure.press(Key::Emoji("😀"), &mut text, 128));
+        text = "❤️".to_string();
+        assert!(secure.press(Key::Back, &mut text, 128));
+        assert_eq!(text, "❤");
     }
 
     #[test]

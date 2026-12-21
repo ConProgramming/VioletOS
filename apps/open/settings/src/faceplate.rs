@@ -1760,6 +1760,8 @@ impl Menu {
         self.keys = Keyboard::with_action("search");
     }
 
+    pub fn cancel_emoji_touch(&mut self) { self.keys.cancel_emoji_touch(); }
+
     /// Search is left: the keyboard goes down.
     fn stop_typing(&mut self) {
         if self.typing {

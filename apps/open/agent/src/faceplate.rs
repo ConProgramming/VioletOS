@@ -2294,9 +2294,9 @@ impl Agent {
     /// screen is not found pressed or held when it comes back.
     pub fn let_go(&mut self) {
         let edit = &mut self.composer;
+        edit.keys.cancel_emoji_touch();
         if edit.emoji_gesture {
             edit.emoji_gesture = false;
-            edit.keys.cancel_emoji_touch();
             self.dirty = true;
         }
         let pressed = edit.press.take().is_some() | edit.keys.pressed.take().is_some();

@@ -1128,6 +1128,7 @@ fn main() {
             next = events.try_recv().ok();
             if e.kind == device::LIFECYCLE && e.value == device::FOCUS_LOST {
                 active = false;
+                app.keyboard.cancel_emoji_touch();
                 app.pressed = None;
                 app.down = None;
                 drag = Drag::default();

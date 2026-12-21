@@ -629,6 +629,7 @@ impl Music {
     /// as it went is at rest when it is seen again (not springing up then, nor pressing
     /// itself on a later lift).
     pub fn leave(&mut self) {
+        self.keys.cancel_emoji_touch();
         self.pressed = None;
         self.presses.clear();
     }

@@ -1358,6 +1358,7 @@ impl Notes {
         // (a key held as it went is at rest when the screen is seen again, not springing up)
         self.presses.clear();
         self.on_keys = false;
+        self.keys.cancel_emoji_touch();
         if let Some(i) = self.swipe.committed() {
             self.erase(i);
         }
@@ -1617,6 +1618,23 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         notes.let_go();
         assert!(!notes.presses.moving() && notes.travel(Press::Back) == 0.0);
+    }
+
+    #[test]
+    fn losing_focus_cancels_a_held_emoji_delete() {
+        let _look = dressed(&[]);
+        let mut notes = fresh("emoji-delete-focus");
+        let mut text = "Draft❤️".to_string();
+        notes.keys.press(Key::Page(keyboard::Page::Emoji), &mut text, NOTE_MAX);
+        let x = fp::px(343.0);
+        let y = fp::px(H - fp::tokens::device::HANDSET.safe_bottom - 20.0);
+        assert_eq!(notes.keys.touch(device::TOUCH_DOWN, x, y, &text), vec![Key::Back]);
+        assert!(notes.keys.next_tick().is_some());
+
+        notes.let_go();
+        assert!(notes.keys.next_tick().is_none());
+        assert!(notes.keys.tick().0.is_empty());
+        assert!(notes.keys.touch(device::TOUCH_UP, x, y, &text).is_empty());
     }
 
     #[test]

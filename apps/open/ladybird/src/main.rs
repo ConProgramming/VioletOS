@@ -4307,6 +4307,7 @@ impl Browser {
     }
 
     fn let_go(&mut self) {
+        self.keys.cancel_emoji_touch();
         self.down = None;
         self.pressed = None;
         self.presses.clear();

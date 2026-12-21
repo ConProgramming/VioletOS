@@ -923,6 +923,7 @@ fn main() {
         while let Some(e) = next {
             if e.kind == violet::device::LIFECYCLE && e.value == violet::device::FOCUS_LOST {
                 behind = true;
+                app.menu.cancel_emoji_touch();
                 if app.section == Section::Fingerprint {
                     app.fp.set_behind(true, app.status.passcode);
                 }

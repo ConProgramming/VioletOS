@@ -1067,6 +1067,7 @@ impl Recorder {
     /// The application went behind another, or came back: nothing is held, a bar swiped
     /// away is gone, and a key held as it went is at rest when it is seen again.
     fn let_go(&mut self) {
+        self.keyboard.cancel_emoji_touch();
         self.down = None;
         self.pressed = None;
         self.presses.clear();
