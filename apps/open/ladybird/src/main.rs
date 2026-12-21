@@ -3460,6 +3460,7 @@ impl Browser {
     }
 
     fn apply_key(&mut self, key: Key) {
+        if self.keys.emoji_search_input(key) { return; }
         match &mut self.edit {
             EditMode::Address(text) => {
                 if key == Key::Go {

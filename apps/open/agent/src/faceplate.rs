@@ -182,6 +182,7 @@ pub struct Composer {
     pub typing: bool,
     pub menu: bool,
     pub keys: Keyboard,
+    emoji_gesture: bool,
     pub message: String,
     /// Where the live grain of the orange key stood when it was last drawn (`grain_step`).
     grain_drawn: std::cell::Cell<usize>,
@@ -293,6 +294,7 @@ impl Composer {
             typing: false,
             menu: false,
             keys: Keyboard::with_action("send"),
+            emoji_gesture: false,
             message: String::new(),
             grain_drawn: std::cell::Cell::new(0),
             pair: PairView::new(),
@@ -2125,6 +2127,25 @@ fn menu(a: &Agent) -> Vec<String> {
 impl Agent {
     /// A finger came down (device pixels; `t_us` the runtime's stamp): a key under it takes its
     /// pressed tone; in the conversation's window the finger may become a scroll.
+    /// The picker uses the shared keyboard's complete gesture handling, including paging.
+    pub fn emoji_touch(&mut self, event: &violet::Event) -> bool {
+        use violet::device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
+        if !matches!(event.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP) { return false; }
+        if event.kind == TOUCH_DOWN {
+            self.composer.emoji_gesture = self.paired() && self.composer.typing &&
+                self.composer.keys.emoji_open() && event.y >= violet::keyboard::TOP &&
+                !self.composer.menu && !self.composer.attachment_menu &&
+                self.composer.dictation.is_none() && self.sheet.is_none() && !self.models.open;
+        }
+        if !self.composer.emoji_gesture { return false; }
+        let edit = &mut self.composer;
+        let keys = edit.keys.touch(event.kind, event.x, event.y, &edit.draft);
+        if event.kind == TOUCH_UP { edit.emoji_gesture = false; }
+        for key in keys { self.typed_key(key); }
+        self.dirty = true;
+        true
+    }
+
     pub fn touch_down(&mut self, x: i32, y: i32, t_us: u64, f: &Typography) {
         if self.sheet.is_some() {
             return self.sheet_down(f, x, y);
@@ -2273,6 +2294,11 @@ impl Agent {
     /// screen is not found pressed or held when it comes back.
     pub fn let_go(&mut self) {
         let edit = &mut self.composer;
+        if edit.emoji_gesture {
+            edit.emoji_gesture = false;
+            edit.keys.cancel_emoji_touch();
+            self.dirty = true;
+        }
         let pressed = edit.press.take().is_some() | edit.keys.pressed.take().is_some();
         if let Some(touch) = edit.touch.take() {
             if touch.scrolling {
@@ -2361,6 +2387,7 @@ impl Agent {
         if self.composer.dictation.is_some() {
             return;
         }
+        if self.composer.keys.emoji_search_input(key) { self.dirty = true; return; }
         if key == Key::Go {
             self.send_draft()
         } else {

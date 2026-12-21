@@ -1396,6 +1396,7 @@ impl Store {
 
     fn input(&mut self, key: Key) {
         let Some(field) = self.typing else { return };
+        if self.keyboard.emoji_search_input(key) { return; }
         if key == Key::Go {
             // "search" and "done" both put the keyboard away; the sheet's own key hands over
             self.typing = None;

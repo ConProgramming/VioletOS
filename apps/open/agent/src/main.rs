@@ -2761,6 +2761,7 @@ fn main() {
                     touch_start=None;
                     agent_focus_lost(&mut a);
                 }
+                Msg::Ui(e) if a.emoji_touch(&e) => { touched = true; touch_start = None; }
                 Msg::Ui(e) if e.kind == violet::device::TOUCH_DOWN => { touched = true; touch_start=Some((e.x,e.y)); a.touch_down(e.x, e.y, e.t_us, &typography); }
                 Msg::Ui(e) if e.kind == violet::device::TOUCH_MOVE => {
                     touched = true;

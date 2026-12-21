@@ -887,6 +887,7 @@ impl Icons {
     /// A key of the keyboard, the screen's or one that is plugged in.
     fn input(&mut self, key: Key) {
         let Some(field) = self.typing else { return };
+        if self.keyboard.emoji_search_input(key) { return; }
         if key == Key::Go {
             self.go(field);
             return;

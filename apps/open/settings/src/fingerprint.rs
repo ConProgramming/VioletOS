@@ -685,6 +685,7 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
 
     pub fn hardware_key(&mut self, key: Key) {
         if let Screen::Rename(id) = self.screen {
+            if self.keyboard.emoji_search_input(key) { return; }
             if key == Key::Go {
                 self.commit_rename(id);
             } else {

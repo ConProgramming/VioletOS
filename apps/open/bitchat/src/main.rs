@@ -464,6 +464,7 @@ impl App {
         let mut any = false;
         for k in keys {
             any = true;
+            if self.keys.emoji_search_input(k) { continue; }
             if k == violet::keyboard::Key::Go {
                 if self.can_send() {
                     fp::feel::haptic("press");

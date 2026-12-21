@@ -2049,6 +2049,7 @@ impl Recorder {
     }
 
     fn type_key(&mut self, key: Key) {
+        if self.keyboard.emoji_search_input(key) { return; }
         if self.sheet != Sheet::Rename {
             // the search field: the list narrows at once, from its top
             if key == Key::Go {

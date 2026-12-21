@@ -692,6 +692,7 @@ impl Music {
 
     /// A key of the keyboard, the screen's or one that is plugged in.
     fn type_key(&mut self, key: Key) {
+        if self.keys.emoji_search_input(key) { return; }
         if key == Key::Go {
             self.set_typing(false)
         } else {

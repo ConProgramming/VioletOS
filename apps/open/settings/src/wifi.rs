@@ -234,7 +234,7 @@ impl App {
             touch: None,
             pressed: None,
             presses: violet::faceplate::parts::Presses::default(),
-            keyboard: Keyboard::default(),
+            keyboard: Keyboard::default().without_emoji(),
             held_back: None,
             closing: false,
         };
@@ -277,7 +277,7 @@ impl App {
         if self.closing && !self.keyboard.moving() {
             self.closing = false;
             self.page = Page::List;
-            self.keyboard = Keyboard::default();
+            self.keyboard = Keyboard::default().without_emoji();
         }
     }
 
@@ -416,18 +416,18 @@ impl App {
         // in one frame)
         self.closing = false;
         self.keyboard = if super::studio::on() {
-            let mut kb = Keyboard::with_action("done").carrying(ui::PW_CARRY);
+            let mut kb = Keyboard::with_action("done").without_emoji().carrying(ui::PW_CARRY);
             kb.show();
             kb
         } else {
-            Keyboard::default()
+            Keyboard::default().without_emoji()
         };
         self.page = Page::Password { net, text, show: false, error };
     }
 
     /// The Enterprise page, filled in from `form` (a failed attempt) or empty.
     fn ask_sign_in(&mut self, net: Network, form: Option<Form>, error: Option<String>) {
-        self.keyboard = Keyboard::default();
+        self.keyboard = Keyboard::default().without_emoji();
         let mut form = form.unwrap_or_default();
         form.certs = wifi::certificates();
         let authorities: Vec<usize> = (0..form.certs.len()).collect();
@@ -699,6 +699,7 @@ impl App {
         if self.closing {
             return;
         }
+        if self.keyboard.emoji_search_input(key) { return; }
         if key == Key::Go {
             if matches!(self.page, Page::Password { .. }) {
                 self.activate(Hit::Connect);
@@ -1023,7 +1024,7 @@ mod preview {
             net(12, "Cafe 2", 11, Security::Wpa2Wpa3),
             net(13, "Old router", 6, Security::Other),
         ];
-        let kb = Keyboard::default();
+        let kb = Keyboard::default().without_emoji();
         let presses = violet::faceplate::parts::Presses::default();
         let joined = wifi::State { connected: 7, ssid: b"LouieDog".to_vec(), ..Default::default() };
         let idle = wifi::State::default();

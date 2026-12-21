@@ -251,8 +251,8 @@ fn lay(fonts: &Typography, style: Style, text: &str, width: f32) -> Vec<(usize, 
             }
             while fonts.width(style, &para[start..end]) > width {
                 let mut cut = start;
-                for (offset, ch) in para[start..end].char_indices() {
-                    let next = start + offset + ch.len_utf8();
+                for offset in violet::text::cluster_ends(&para[start..end]) {
+                    let next = start + offset;
                     if cut > start && fonts.width(style, &para[start..next]) > width {
                         break;
                     }
@@ -1081,6 +1081,7 @@ impl Notes {
     // ------------------------------------------------------------ keys
 
     fn input(&mut self, k: Key) {
+        if self.keys.emoji_search_input(k) { return; }
         match self.page {
             Page::Edit(i) => {
                 let note = &mut self.book.notes[i];
@@ -1757,6 +1758,10 @@ mod tests {
         let parts = lay(&f, style, &long, 312.0);
         assert!(parts.len() > 1 && parts.iter().all(|&(a, b)| f.width(style, &long[a..b]) <= 312.0));
         assert_eq!(parts.iter().map(|&(a, b)| b - a).sum::<usize>(), long.len());
+        let family = "👨‍👩‍👧‍👦";
+        let emojis = family.repeat(4);
+        let parts = lay(&f, style, &emojis, f.width(style, family) + 0.1);
+        assert_eq!(parts.iter().map(|&(a, b)| &emojis[a..b]).collect::<Vec<_>>(), [family; 4]);
     }
 
     #[test]

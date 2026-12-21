@@ -1,0 +1,272 @@
+use super::{tray_top, Key, Page, HEIGHT};
+use std::time::Instant;
+use crate::device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
+use crate::emoji::{self, Entry};
+use crate::faceplate::{self as fp, tokens::device, Typography};
+use crate::{Canvas, Color};
+
+const WIDTH: f32 = device::HANDSET.width;
+const BOTTOM: f32 = HEIGHT - device::HANDSET.safe_bottom;
+const COLUMNS: usize = 8;
+const RECENT: u8 = 9;
+const ICONS: [&str; 10] = ["😀", "👋", "🐻", "🍎", "🚗", "⚽", "💡", "❤️", "🇺🇸", "🕘"];
+const NAMES: [&str; 10] = ["Smileys", "People", "Animals", "Food", "Travel", "Activities", "Objects", "Symbols", "Flags", "Recent"];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Target { Search, Clear, Previous, Next, Result(usize), Group(u8), Letters, Back, Done, Char(char) }
+
+#[derive(Default)]
+pub(super) struct Picker {
+    group: u8,
+    query: String,
+    searching: bool,
+    page: usize,
+    results: Vec<Entry>,
+    recent: Vec<Entry>,
+    down: Option<(Target, f32, f32)>,
+    pressed: Option<Target>,
+    repeat: Option<Instant>,
+}
+
+impl Picker {
+    pub(super) fn open(&mut self) {
+        self.query.clear();
+        self.searching = false;
+        self.group = if self.recent.is_empty() { 0 } else { RECENT };
+        self.cancel_touch();
+        self.refresh();
+    }
+
+    fn refresh(&mut self) {
+        self.page = 0;
+        self.results.clear();
+        let words: Vec<_> = self.query.split_whitespace().collect();
+        if words.is_empty() && self.group == RECENT {
+            self.results.extend_from_slice(&self.recent);
+            return;
+        }
+        self.results.extend(emoji::entries().iter().copied().filter(|entry| {
+            if words.is_empty() { return entry.group == self.group; }
+            words.iter().all(|word| entry.name.split(|c: char| !c.is_alphanumeric()).any(|part| part.starts_with(word)) ||
+                entry.keywords.split_whitespace().any(|part| part.starts_with(word)))
+        }));
+        // Prefer the named base emoji to its tone and gender variants, then keep Unicode order.
+        if !words.is_empty() {
+            self.results.sort_by_key(|entry| {
+                (!entry.name.starts_with(&self.query), entry.text.chars().filter(|c| !matches!(c, '\u{fe0f}')).count())
+            });
+        }
+    }
+
+    fn per_page(&self) -> usize { if self.searching { COLUMNS } else { COLUMNS * 3 } }
+
+    fn move_page(&mut self, next: bool) {
+        let last = self.results.len().saturating_sub(1) / self.per_page();
+        self.page = if next { (self.page + 1).min(last) } else { self.page.saturating_sub(1) };
+    }
+
+    fn visible(&self) -> &[Entry] {
+        let start = (self.page * self.per_page()).min(self.results.len());
+        &self.results[start..(start + self.per_page()).min(self.results.len())]
+    }
+
+    fn controls(&self) -> Vec<(Target, f32, f32, f32, f32)> {
+        let mut keys = vec![(Target::Search, 8.0, 8.0, if self.query.is_empty() { 272.0 } else { 244.0 }, 32.0),
+            (Target::Previous, 284.0, 8.0, 32.0, 32.0),
+            (Target::Next, 320.0, 8.0, 32.0, 32.0)];
+        if !self.query.is_empty() { keys.push((Target::Clear, 252.0, 8.0, 28.0, 32.0)); }
+        let cell = (WIDTH - 12.0) / COLUMNS as f32;
+        for i in 0..self.visible().len() {
+            keys.push((Target::Result(i), 6.0 + (i % COLUMNS) as f32 * cell,
+                46.0 + (i / COLUMNS) as f32 * 40.0, cell, 40.0));
+        }
+        if self.searching {
+            for (row, letters) in ["qwertyuiop", "asdfghjkl", "zxcvbnm"].into_iter().enumerate() {
+                let width = 34.0;
+                let mut x = (WIDTH - letters.len() as f32 * width) / 2.0;
+                for ch in letters.chars() {
+                    keys.push((Target::Char(ch), x, 90.0 + row as f32 * 31.0, width - 3.0, 28.0));
+                    x += width;
+                }
+            }
+            keys.extend([(Target::Done, 8.0, BOTTOM - 31.0, 76.0, 28.0),
+                (Target::Char(' '), 88.0, BOTTOM - 31.0, 184.0, 28.0),
+                (Target::Back, 276.0, BOTTOM - 31.0, 76.0, 28.0)]);
+        } else {
+            let (edge, cell) = (34.0, (WIDTH - 68.0) / 10.0);
+            keys.push((Target::Letters, 0.0, BOTTOM - 40.0, edge, 40.0));
+            for (i, group) in std::iter::once(RECENT).chain(0..9).enumerate() {
+                keys.push((Target::Group(group), edge + i as f32 * cell, BOTTOM - 40.0, cell, 40.0));
+            }
+            keys.push((Target::Back, WIDTH - edge, BOTTOM - 40.0, edge, 40.0));
+        }
+        keys
+    }
+
+    fn hit(&self, x: f32, y: f32) -> Option<Target> {
+        self.controls().into_iter().find(|&(_, a, b, w, h)| x >= a && x < a + w && y >= b && y < b + h).map(|key| key.0)
+    }
+
+    pub(super) fn touch(&mut self, kind: u16, x: f32, y: f32) -> Option<Key> {
+        let y = y - tray_top();
+        match kind {
+            TOUCH_DOWN => {
+                self.repeat = None;
+                self.pressed = self.hit(x, y);
+                self.down = self.pressed.map(|hit| (hit, x, y));
+                if self.pressed.is_some() { fp::feel::haptic("tick"); }
+                if self.pressed == Some(Target::Back) {
+                    self.repeat = Some(Instant::now() + super::REPEAT_AFTER);
+                    return self.act(Target::Back);
+                }
+            }
+            TOUCH_MOVE => {
+                self.pressed = self.down.map(|d| d.0).filter(|&hit| self.hit(x, y) == Some(hit));
+                if self.pressed != Some(Target::Back) { self.repeat = None; }
+            }
+            TOUCH_UP => {
+                let (hit, sx, sy) = self.down.take()?;
+                self.pressed = None;
+                self.repeat = None;
+                if matches!(hit, Target::Result(_)) && (x - sx).abs().max((y - sy).abs()) > 28.0 {
+                    self.move_page(if (x - sx).abs() > (y - sy).abs() { x < sx } else { y < sy });
+                    return None;
+                }
+                if hit == Target::Back || self.hit(x, y) != Some(hit) { return None; }
+                return self.act(hit);
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn act(&mut self, target: Target) -> Option<Key> {
+        match target {
+            Target::Search => { self.searching = true; self.page = 0; }
+            Target::Clear => { self.query.clear(); self.refresh(); }
+            Target::Previous => self.move_page(false),
+            Target::Next => self.move_page(true),
+            Target::Result(i) => {
+                let entry = *self.visible().get(i)?;
+                return Some(Key::Emoji(entry.text));
+            }
+            Target::Group(group) => { self.group = group; self.query.clear(); self.refresh(); }
+            Target::Letters => return Some(Key::Page(Page::Letters)),
+            Target::Back if self.searching => { self.query.pop(); self.refresh(); }
+            Target::Back => return Some(Key::Back),
+            Target::Done => { self.searching = false; self.page = 0; }
+            Target::Char(ch) => {
+                if !ch.is_control() && self.query.len() + ch.len_utf8() <= 80 {
+                    self.query.extend(ch.to_lowercase()); self.refresh();
+                }
+            }
+        }
+        None
+    }
+
+    pub(super) fn search_key(&mut self, key: Key) -> bool {
+        if !self.searching { return false; }
+        let target = match key {
+            Key::Char(ch) | Key::Typed(ch) => Target::Char(ch),
+            Key::Space => Target::Char(' '),
+            Key::Back => Target::Back,
+            Key::Go => Target::Done,
+            _ => return false,
+        };
+        self.act(target);
+        true
+    }
+
+    pub(super) fn remember(&mut self, text: &str) {
+        if let Some(entry) = emoji::entries().iter().find(|e| e.text == text).copied() {
+            self.recent.retain(|e| e.text != entry.text);
+            self.recent.insert(0, entry);
+            self.recent.truncate(48);
+            if self.query.is_empty() && self.group == RECENT { self.refresh(); }
+        }
+    }
+
+    pub(super) fn cancel_touch(&mut self) { self.down = None; self.pressed = None; self.repeat = None; }
+
+    pub(super) fn tick(&mut self) -> (Vec<Key>, bool) {
+        let now = Instant::now();
+        let mut keys = Vec::new();
+        let mut redraw = false;
+        while self.repeat.is_some_and(|at| at <= now) {
+            self.repeat = self.repeat.map(|at| at + super::REPEAT_EVERY);
+            if let Some(key) = self.act(Target::Back) { keys.push(key); }
+            redraw = true;
+        }
+        (keys, redraw)
+    }
+
+    pub(super) fn next_tick(&self) -> Option<Instant> { self.repeat }
+
+    pub(super) fn draw(&self, c: &mut Canvas, fonts: &Typography, drop: f32,
+                        ink: Color, field: Color, pressed: Color, muted: Color) {
+        let top = tray_top() + drop;
+        let label = |c: &mut Canvas, text: &str, x, y, w, h, size, color| {
+            let style = fp::Style { size, line: size + 4.0, weight: 400, mono: false, tracking_em: 0.0, uppercase: false };
+            fonts.label_mid(c, style, text, x, x + w, top + y + (h - style.line) / 2.0, color);
+        };
+        c.round_rect(fp::bounds(8.0, top + 8.0, 272.0, 32.0), 12.0 * fp::SCALE, field);
+        let style = fp::t().body;
+        let query = if self.query.is_empty() { "Search emoji".to_owned() } else { fonts.fit(style, &self.query, 224.0) };
+        fonts.label(c, style, &query, 20.0, top + 14.0, if self.query.is_empty() { muted } else { ink });
+        if !self.query.is_empty() { label(c, "×", 252.0, 8.0, 28.0, 32.0, 18.0, muted); }
+        for (target, x, y, w, h) in self.controls() {
+            let down = self.pressed == Some(target);
+            match target {
+                Target::Search | Target::Clear => {}
+                Target::Result(i) => {
+                    if down { c.round_rect(fp::bounds(x + 2.0, top + y + 2.0, w - 4.0, h - 4.0), 8.0 * fp::SCALE, pressed); }
+                    let size = fp::px(30.0);
+                    emoji::draw(c, self.visible()[i].glyph, fp::px(x + (w - 30.0) / 2.0), fp::px(top + y + 5.0), size, ink);
+                }
+                Target::Group(group) => {
+                    if group == self.group && self.query.is_empty() {
+                        c.round_rect(fp::bounds(x + 2.0, top + y + 4.0, w - 4.0, h - 8.0), 8.0 * fp::SCALE, field);
+                    }
+                    label(c, ICONS[group as usize], x, y, w, h, 18.0, ink);
+                }
+                _ => {
+                    let mut one = [0; 4];
+                    let text = match target { Target::Previous => "‹", Target::Next => "›", Target::Letters => "ABC", Target::Back => "⌫",
+                        Target::Done => "Done", Target::Char(' ') => "space", Target::Char(ch) => ch.encode_utf8(&mut one), _ => "" };
+                    c.round_rect(fp::bounds(x + 1.0, top + y + 1.0, w - 2.0, h - 2.0), 8.0 * fp::SCALE, if down { pressed } else { field });
+                    let disabled = (target == Target::Previous && self.page == 0) ||
+                        (target == Target::Next && (self.page + 1) * self.per_page() >= self.results.len());
+                    label(c, text, x, y, w, h, if matches!(target, Target::Letters | Target::Done | Target::Char(' ')) { 13.0 } else { 18.0 }, if disabled { muted } else { ink });
+                }
+            }
+        }
+        if self.results.is_empty() { label(c, "No emoji found", 0.0, 46.0, WIDTH, 40.0, 14.0, muted); }
+        if !self.searching && !self.results.is_empty() {
+            let name = if self.query.is_empty() { NAMES[self.group as usize] } else { "Results" };
+            let count = format!("{name}  ·  {} / {}", self.page + 1, self.results.len().div_ceil(self.per_page()));
+            label(c, &count, 0.0, 166.0, WIDTH, 10.0, 10.0, muted);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_browsing_and_selection_keep_the_query_out_of_app_text() {
+        let mut picker = Picker::default();
+        picker.open();
+        picker.act(Target::Search);
+        for ch in "heart".chars() { assert!(picker.search_key(Key::Typed(ch))); }
+        assert!(picker.results.iter().any(|e| e.text == "❤️"));
+        let index = picker.results.iter().position(|e| e.text == "❤️").unwrap();
+        picker.page = index / picker.per_page();
+        assert_eq!(picker.act(Target::Result(index % picker.per_page())), Some(Key::Emoji("❤️")));
+        assert_eq!(picker.query, "heart");
+        picker.remember("❤️");
+        picker.open();
+        assert_eq!(picker.group, RECENT);
+        assert_eq!(picker.visible()[0].text, "❤️");
+    }
+}

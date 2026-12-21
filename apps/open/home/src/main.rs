@@ -651,6 +651,7 @@ fn grid_view() -> f32 {
 fn typed(home: &mut bento::Home, s: &ui::State, keys: Vec<violet::keyboard::Key>, c: &mut Canvas, fonts: &Fonts, screen: &mut Screen, pull: Option<&mut pull::Pull>) -> bool {
     let mut changed = false;
     for key in keys {
+        if home.keyboard.emoji_search_input(key) { continue; }
         if key == violet::keyboard::Key::Go {
             if let Some(i) = home.first_result(&s.apps) {
                 if !edit::open_suggestion(&s.apps[i]) {

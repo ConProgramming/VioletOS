@@ -2636,6 +2636,7 @@ impl Menu {
     }
 
     pub fn key(&mut self, key: Key) {
+        if self.keys.emoji_search_input(key) { return; }
         if key == Key::Go {
             self.stop_typing()
         } else {
