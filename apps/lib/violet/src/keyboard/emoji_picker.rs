@@ -1,4 +1,4 @@
-use super::{tray_top, Key, Page, HEIGHT};
+use super::{tray_top, Key, Page, HEIGHT, SIDE, SIDE_KEY};
 use std::time::Instant;
 use crate::device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
 use crate::emoji::{self, Entry};
@@ -98,12 +98,13 @@ impl Picker {
                 (Target::Char(' '), 135.0, BOTTOM - 31.0, 137.0, 28.0),
                 (Target::Back, 276.0, BOTTOM - 31.0, 76.0, 28.0)]);
         } else {
-            let (edge, cell) = (34.0, (WIDTH - 68.0) / 10.0);
-            keys.push((Target::Letters, 0.0, BOTTOM - 40.0, edge, 40.0));
+            // Match the alphabet keyboard's side margins and function-key widths.
+            let cell = (WIDTH - 2.0 * (SIDE + SIDE_KEY)) / ICONS.len() as f32;
+            keys.push((Target::Letters, SIDE, BOTTOM - 40.0, SIDE_KEY, 40.0));
             for (i, group) in std::iter::once(RECENT).chain(0..9).enumerate() {
-                keys.push((Target::Group(group), edge + i as f32 * cell, BOTTOM - 40.0, cell, 40.0));
+                keys.push((Target::Group(group), SIDE + SIDE_KEY + i as f32 * cell, BOTTOM - 40.0, cell, 40.0));
             }
-            keys.push((Target::Back, WIDTH - edge, BOTTOM - 40.0, edge, 40.0));
+            keys.push((Target::Back, WIDTH - SIDE - SIDE_KEY, BOTTOM - 40.0, SIDE_KEY, 40.0));
         }
         keys
     }
@@ -226,6 +227,7 @@ impl Picker {
         if !self.query.is_empty() { label(c, "×", 252.0, 8.0, 28.0, 32.0, 18.0, muted); }
         for (target, x, y, w, h) in self.controls() {
             let down = self.pressed == Some(target);
+            let inset = if !self.searching && matches!(target, Target::Letters | Target::Back) { 0.0 } else { 1.0 };
             match target {
                 Target::Search | Target::Clear => {}
                 Target::Result(i) => {
@@ -240,7 +242,7 @@ impl Picker {
                     label(c, ICONS[group as usize], x, y, w, h, 18.0, ink);
                 }
                 Target::Back => {
-                    c.round_rect(fp::bounds(x + 1.0, top + y + 1.0, w - 2.0, h - 2.0), 8.0 * fp::SCALE, if down { pressed } else { field });
+                    c.round_rect(fp::bounds(x + inset, top + y + 1.0, w - 2.0 * inset, h - 2.0), 8.0 * fp::SCALE, if down { pressed } else { field });
                     super::delete_glyph(c, x + w / 2.0, top + y + h / 2.0, ink);
                 }
                 _ => {
@@ -248,7 +250,7 @@ impl Picker {
                     let text = match target { Target::Previous => "‹", Target::Next => "›", Target::Letters => "ABC",
                         Target::Done => "Done", Target::Numbers => if self.numbers { "ABC" } else { "123" },
                         Target::Char(' ') => "space", Target::Char(ch) => ch.encode_utf8(&mut one), _ => "" };
-                    c.round_rect(fp::bounds(x + 1.0, top + y + 1.0, w - 2.0, h - 2.0), 8.0 * fp::SCALE, if down { pressed } else { field });
+                    c.round_rect(fp::bounds(x + inset, top + y + 1.0, w - 2.0 * inset, h - 2.0), 8.0 * fp::SCALE, if down { pressed } else { field });
                     let disabled = (target == Target::Previous && self.page == 0) ||
                         (target == Target::Next && (self.page + 1) * self.per_page() >= self.results.len());
                     label(c, text, x, y, w, h, if matches!(target, Target::Letters | Target::Done | Target::Numbers | Target::Char(' ')) { 13.0 } else { 18.0 }, if disabled { muted } else { ink });
@@ -267,6 +269,32 @@ impl Picker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn category_row_uses_letter_keyboard_margins_and_keeps_every_group_reachable() {
+        let picker = Picker::default();
+        let letters = super::super::keys(Page::Letters, false, true);
+        let shift = letters.iter().find(|key| key.0 == Key::Shift).unwrap();
+        let delete = letters.iter().find(|key| key.0 == Key::Back).unwrap();
+        let row: Vec<_> = picker.controls().into_iter()
+            .filter(|key| matches!(key.0, Target::Letters | Target::Back | Target::Group(_)))
+            .collect();
+        assert_eq!(row.len(), ICONS.len() + 2);
+        assert_eq!((row[0].1, row[0].3), (shift.1, shift.3));
+        assert_eq!((row.last().unwrap().1, row.last().unwrap().3), (delete.1, delete.3));
+        let y = row[0].2 + row[0].4 / 2.0;
+        assert_eq!(picker.hit(SIDE - 0.5, y), None);
+        assert_eq!(picker.hit(WIDTH - SIDE + 0.5, y), None);
+        for &(target, x, _, width, _) in &row {
+            assert_eq!(picker.hit(x + width / 2.0, y), Some(target));
+        }
+        for pair in row.windows(2) {
+            assert!((pair[0].1 + pair[0].3 - pair[1].1).abs() < 0.01);
+        }
+        for group in 0..=RECENT {
+            assert!(row.iter().any(|key| key.0 == Target::Group(group)));
+        }
+    }
 
     #[test]
     fn search_browsing_and_selection_keep_the_query_out_of_app_text() {
