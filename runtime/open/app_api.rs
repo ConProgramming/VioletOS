@@ -108,14 +108,14 @@ impl Api {
             self.request = None;
         }
     }
-    pub fn discover(&self, front: Option<u32>) -> String {
-        let Some(pid) = front else {
+    pub fn discover(&self, front: Option<(u32, &str)>) -> String {
+        let Some((pid, owner)) = front else {
             return err("unavailable");
         };
         let Some(methods) = self.endpoints.get(&pid) else {
             return err("unsupported");
         };
-        format!("ok {pid} {}\n", methods.join(" "))
+        format!("ok {pid} {owner} {}\n", methods.join(" "))
     }
     pub fn call(
         &mut self,
@@ -215,7 +215,10 @@ mod tests {
     fn advertises_and_calls_only_the_named_live_process() {
         let mut api = Api::default();
         assert_eq!(api.expose(7, &["read", "calculate"]), "ok\n");
-        assert_eq!(api.discover(Some(7)), "ok 7 read calculate\n");
+        assert_eq!(
+            api.discover(Some((7, "calculator"))),
+            "ok 7 calculator read calculate\n"
+        );
         assert_eq!(
             api.call(Caller::Preview, Some(8), 7, "read", "-", 1),
             Err("wrong_app")
@@ -240,6 +243,24 @@ mod tests {
         assert_eq!(api.result(owner, id), "error no_request\n");
     }
     #[test]
+    fn disconnect_and_cancel_are_owner_scoped() {
+        let mut api = Api::default();
+        api.expose(7, &["read"]);
+        let owner = Caller::Agent(9);
+        let id = api.call(owner, Some(7), 7, "read", "-", 1).unwrap();
+        assert_eq!(api.cancel(Caller::Preview, id), "error no_request\n");
+        api.revoke_agent();
+        assert_eq!(api.take(7), "empty\n");
+        let id = api
+            .call(Caller::Preview, Some(7), 7, "read", "-", 2)
+            .unwrap();
+        api.revoke_agent();
+        assert_eq!(api.take(7), format!("ok {id} read -\n"));
+        assert_eq!(api.cancel(Caller::Preview, id), "ok\n");
+        assert_eq!(api.reply(7, id, "-"), "error no_request\n");
+    }
+
+    #[test]
     fn focus_loss_timeout_restart_and_registration_changes_revoke_work() {
         let mut api = Api::default();
         api.expose(1, &["read"]);
@@ -256,7 +277,7 @@ mod tests {
         assert_eq!(api.result(owner, id), "error no_request\n");
         let id = api.call(owner, Some(1), 1, "read", "-", 4).unwrap();
         api.remove(1);
-        assert_eq!(api.discover(Some(1)), "error unsupported\n");
+        assert_eq!(api.discover(Some((1, "calculator"))), "error unsupported\n");
         assert_eq!(api.result(owner, id), "error no_request\n");
     }
 }

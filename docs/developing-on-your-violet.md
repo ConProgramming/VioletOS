@@ -18,6 +18,7 @@ If you are building or modifying apps through the **Violet Agent** Mac app, the 
 - You do **not** need to flash your handset or leave the official release channel.
 - Your phone keeps running the signed **Release** image (`VIOLET_RELEASE=1`), stays paired with your Mac, and continues receiving official over-the-air updates automatically from `https://downloads.tellviolet.com/os/fogona/feed.json`.
 - Test your changes in the bundled QEMU emulator first, then send or install them to your physical Violet when ready.
+- Apps may expose [app-owned operations](app-api.md) to the paired Agent.
 
 ---
 

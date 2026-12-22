@@ -3953,7 +3953,13 @@ impl Runtime {
         let front = self.app_api_front();
         self.app_api.observe(front, sys::now_ns());
         match verb {
-            "discover" if words.next().is_none() => self.app_api.discover(front),
+            "discover" if words.next().is_none() => {
+                let identity = front.and_then(|pid| {
+                    let app = self.apps[self.foreground?].as_ref()?;
+                    Some((pid, app.owner.as_str()))
+                });
+                self.app_api.discover(identity)
+            },
             "call" => {
                 let (Some(pid), Some(method), Some(payload), None) = (words.next().and_then(|n| n.parse::<u32>().ok()), words.next(), words.next(), words.next()) else {
                     return "error invalid_request\n".into();
