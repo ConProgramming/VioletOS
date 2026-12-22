@@ -531,7 +531,7 @@ mod tests {
     }
 
     #[test]
-    fn plain_release_selection_recovers_from_malformed_policy_without_downgrading() {
+    fn automatic_release_selection_reports_policy_failures_without_falling_back() {
         let digest = "a".repeat(64);
         let releases = format!(r#"[
             {{"tag_name":"v4","assets":[{{"name":"app-aarch64.vbdl","browser_download_url":"https://example.com/v4.vbdl","size":20,"digest":"sha256:{digest}"}},{{"name":"violet-install.json","browser_download_url":"https://example.com/v4.json","size":20,"digest":"sha256:{digest}"}}]}},
@@ -546,8 +546,14 @@ mod tests {
         let choose = |updating, installed| select_release_asset(
             releases.as_bytes(), "app", TargetArch::Aarch64, updating, installed, prepare,
         );
-        assert_eq!(choose(false, None).unwrap().unwrap().0.tag.as_deref(), Some("v3"));
-        assert_eq!(choose(true, Some("v2")).unwrap().unwrap().0.tag.as_deref(), Some("v3"));
+        assert!(choose(false, None).unwrap_err().contains("Retry Install"));
+        assert!(choose(true, Some("v2")).unwrap_err().contains("Retry Update"));
+        // A transient outage must stop selection at the first candidate too.
+        let mut attempted = Vec::new();
+        let error = select_release_asset(releases.as_bytes(), "app", TargetArch::Aarch64,
+            true, Some("v2"), |asset| { attempted.push(asset.tag.clone()); Err::<(), _>("HTTP 503".into()) }).unwrap_err();
+        assert!(error.contains("HTTP 503") && error.contains("installed version kept"));
+        assert_eq!(attempted, vec![Some("v4".into())]);
         assert!(choose(true, Some("v3")).unwrap_err().contains("installed version kept"));
         assert!(choose(true, Some("unknown")).is_err());
         assert!(choose(true, None).is_err());
@@ -556,8 +562,8 @@ mod tests {
             &format!(r#""browser_download_url":"https://example.com/v4.json","size":20,"digest":"sha256:{digest}""#),
             r#""browser_download_url":"https://example.com/v4.json","size":20,"digest":"sha256:invalid""#,
         );
-        assert_eq!(select_release_asset(bad_policy_digest.as_bytes(), "app", TargetArch::Aarch64,
-            false, None, |_| Ok(())).unwrap().unwrap().0.tag.as_deref(), Some("v3"));
+        assert!(select_release_asset(bad_policy_digest.as_bytes(), "app", TargetArch::Aarch64,
+            false, None, |_| Ok(())).unwrap_err().contains("Could not verify release"));
 
         // The valid fresh-only policy is an authorization denial, never a
         // malformed-candidate reason to select the previous replacement.

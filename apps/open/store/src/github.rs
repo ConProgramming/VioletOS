@@ -908,9 +908,10 @@ pub fn pick_release_asset(
         .map(|selected| selected.map(|(asset, ())| asset))
 }
 
-/// Select before staging any installation. A malformed candidate can be
-/// skipped, but an automatic Update may only fall back to a verified release
-/// ahead of the installed tag in GitHub's release order.
+/// Select before staging any installation. Only a genuinely incompatible
+/// release permits searching older releases. Retrieval or verification errors
+/// must be visible to the owner, since the missing information may prohibit
+/// installing or updating this app.
 fn select_release_asset<T>(
     releases_json: &[u8],
     pkg_id: &str,
@@ -927,38 +928,25 @@ fn select_release_asset<T>(
                 && release.get("tag_name").and_then(json::Val::as_str) == Some(tag)
         })
     });
-    let mut first_error = None;
     for (index, rel) in releases.iter().enumerate() {
         if rel.get("draft") == Some(&json::Val::Bool(true)) { continue; }
         if installed.is_some_and(|at| index > at) { break; }
-        let fallback = first_error.is_some();
-        if fallback && updating && !installed.is_some_and(|at| index < at) { break; }
-        match pick_asset_in_release(rel, pkg_id, arch) {
-            Ok(Some(asset)) => {
-                // A bad newer release must never turn into an unverified
-                // legacy download or an unnamed version automatically.
-                if fallback && (asset.digest.is_none() || !asset.tag.as_deref().is_some_and(versions::safe_tag)) {
-                    continue;
-                }
-                match prepare(&asset) {
-                    Ok(prepared) => return Ok(Some((asset, prepared))),
-                    Err(error) => { first_error.get_or_insert(error); }
-                }
+        let report = |error: String| {
+            if updating {
+                format!("Could not verify release; installed version kept ({error}). Retry Update.")
+            } else {
+                format!("Could not verify release ({error}). Retry Install.")
             }
-            Ok(None) => match versions::policy_asset(rel) {
-                Ok(Some(_)) => return Err("No compatible binary for a release with an install policy".into()),
-                Ok(None) => {},
-                Err(error) => { first_error.get_or_insert(error); }
+        };
+        match pick_asset_in_release(rel, pkg_id, arch).map_err(report)? {
+            Some(asset) => {
+                let prepared = prepare(&asset).map_err(report)?;
+                return Ok(Some((asset, prepared)));
+            }
+            None => if versions::policy_asset(rel).map_err(report)?.is_some() {
+                return Err("No compatible binary for a release with an install policy".into());
             },
-            Err(error) => { first_error.get_or_insert(error); }
         }
-    }
-    if let Some(error) = first_error {
-        return Err(if updating {
-            format!("No safely newer release found; installed version kept ({error})")
-        } else {
-            format!("No usable release found ({error})")
-        });
     }
     if installed.is_some() {
         return Err("No compatible release at or above the installed version".into());
@@ -1852,15 +1840,16 @@ mod tests {
     }
 
     #[test]
-    fn malformed_release_digest_falls_back_only_to_a_verified_candidate() {
+    fn malformed_release_digest_never_selects_an_older_candidate() {
         let digest = "a".repeat(64);
         let releases = format!(r#"[
             {{"tag_name":"v3","assets":[{{"name":"clock-aarch64.elf","size":120,"browser_download_url":"https://example.com/v3.elf","digest":"sha256:invalid"}}]}},
             {{"tag_name":"v2","assets":[{{"name":"clock-aarch64.elf","size":120,"browser_download_url":"https://example.com/v2.elf"}}]}},
             {{"tag_name":"v1","assets":[{{"name":"clock-aarch64.elf","size":120,"browser_download_url":"https://example.com/v1.elf","digest":"sha256:{digest}"}}]}}
         ]"#);
-        let selected = pick_release_asset(releases.as_bytes(), "clock", TargetArch::Aarch64).unwrap().unwrap();
-        assert_eq!(selected.tag.as_deref(), Some("v1"));
+        assert!(pick_release_asset(releases.as_bytes(), "clock", TargetArch::Aarch64).unwrap_err().contains("Could not verify release"));
+        let verified = format!(r#"[{{"tag_name":"v1","assets":[{{"name":"clock-aarch64.elf","size":120,"browser_download_url":"https://example.com/v1.elf","digest":"sha256:{digest}"}}]}}]"#);
+        let selected = pick_release_asset(verified.as_bytes(), "clock", TargetArch::Aarch64).unwrap().unwrap();
         let only_bad = br#"[{"tag_name":"v3","assets":[{"name":"clock.elf","size":120,"browser_download_url":"https://example.com/v3.elf","digest":"sha256:invalid"}]}]"#;
         assert!(pick_release_asset(only_bad, "clock", TargetArch::Aarch64).is_err(), "invalid releases cannot enable source fallback");
         // A real artifact mismatch is terminal after selection and is not a
