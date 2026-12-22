@@ -356,6 +356,9 @@ pub fn base64(data: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::app_api;
+    use serde_json::json;
+
     #[test]
     fn app_api_rejects_disconnected_and_malformed_owner_requests() {
         assert_eq!(app_api(&json!({"verb": "discover"}), || false)["status"], "offline");
