@@ -6,6 +6,7 @@ pub mod camera;
 pub mod canvas;
 pub mod compositor;
 pub mod device;
+mod emoji;
 pub mod faceplate;
 pub mod frame;
 pub mod haptic;

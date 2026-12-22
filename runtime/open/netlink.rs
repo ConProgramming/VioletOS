@@ -171,6 +171,36 @@ fn from_window(n: usize) -> Vec<u8> {
     with(|l| l.window()[..n.min(WINDOW)].to_vec())
 }
 
+// /dev/violet/vpn never owns a normal socket slot. The Radio owns
+// the fixed-peer UDP transport, and the system app owns this packet handle.
+pub fn vpn_open(owner: u32) -> Result<u32, i32> {
+    result(&call(request(VPN_OPEN, owner, 0, 0, &[])))
+}
+pub fn vpn_write(owner: u32, claim: u32, data: &[u8]) -> Result<u32, i32> {
+    if data.len() > 1473 { return Err(-90); }
+    let len = to_window(data);
+    result(&call(request(VPN_WRITE, owner, claim, len, &[])))
+}
+pub fn vpn_read(owner: u32, claim: u32, max: usize) -> Result<Vec<u8>, i32> {
+    let r = call(request(VPN_READ, owner, claim, max.min(1473) as u32, &[]));
+    result(&r).map(|n| from_window(n as usize))
+}
+pub fn vpn_poll(owner: u32, claim: u32) -> u32 {
+    result(&call(request(VPN_POLL, owner, claim, 0, &[]))).unwrap_or(0x18)
+}
+pub fn vpn_close(owner: u32, claim: u32) {
+    let _ = call(request(VPN_CLOSE, owner, claim, 0, &[]));
+}
+pub fn vpn_release(owner: u32) {
+    let _ = call(request(VPN_RELEASE, owner, 0, 0, &[]));
+}
+pub fn vpn_status() -> u32 {
+    result(&call(request(VPN_STATUS, 0, 0, 0, &[]))).unwrap_or(0)
+}
+pub fn vpn_stop() -> Result<u32, i32> {
+    result(&call(request(VPN_STOP, 0, 0, 0, &[])))
+}
+
 pub fn in_use(slot: usize) -> bool {
     slot < SLOTS && state().owners[slot].is_some()
 }

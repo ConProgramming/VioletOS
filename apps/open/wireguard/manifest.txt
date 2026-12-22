@@ -1,0 +1,2 @@
+# Only the trusted image executable may open /dev/violet/vpn.
+caps: system

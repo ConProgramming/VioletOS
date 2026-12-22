@@ -108,7 +108,13 @@
 #define SO_REUSE 1
 // Open apps' UDP sockets (one a slot), DNS (one for each source port it may
 // use at once, DNS_MAX_SOURCE_PORTS) and DHCP, and one to spare.
+#ifdef VIOLET_NATIVE_VPN
+#define MEMP_NUM_UDP_PCB 39
+#define LWIP_HOOK_FILENAME "vpn_netif.h"
+#define LWIP_HOOK_IP4_ROUTE_SRC(src, dest) vpn_netif_route((src), (dest))
+#else
 #define MEMP_NUM_UDP_PCB 38
+#endif
 // Segments queued to send: at least one for every slot that is sending.
 #if defined(VIOLET_FOGONA_WIDE_SOCKETS) || defined(FOGONA_CELL_IPV6)
 #define MEMP_NUM_TCP_SEG 320

@@ -1,0 +1,23 @@
+[package]
+name = "wireguard-violet"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+boringtun = { version = "=0.7.1", default-features = false }
+getrandom = "=0.2.17"
+base64 = "=0.22.1"
+libc = "=0.2.191"
+zeroize = "=1.9.2"
+violet = { path = "../../lib/violet", default-features = false, optional = true }
+
+[features]
+default = ["ui"]
+ui = ["dep:violet"]
+
+[profile.release]
+codegen-units = 16
+strip = "symbols"
+panic = "abort"
+
+[workspace]

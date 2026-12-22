@@ -1,4 +1,7 @@
 #include "cell_netif.h"
+#ifdef VIOLET_NATIVE_VPN
+#include "vpn_netif.h"
+#endif
 #include "lwip/dns.h"
 #include "lwip/ip.h"
 #include "lwip/ip4.h"
@@ -202,6 +205,9 @@ static const uint8_t *pbuf_contiguous_or_copy(struct pbuf *p, uint8_t *scratch, 
 
 static err_t cell_ip4_output(struct netif *n, struct pbuf *p, const ip4_addr_t *ipaddr) {
   (void)ipaddr;
+#ifdef VIOLET_NATIVE_VPN
+  if (vpn_netif_protected()) return ERR_RTE;
+#endif
   if (!cell_attached || !cur_cfg.wds_up || !io_is_ready())
     return ERR_IF;
   if (!p || p->tot_len < 20 || p->tot_len > sizeof(scratch_tx))
@@ -238,6 +244,9 @@ static err_t cell_ip4_output(struct netif *n, struct pbuf *p, const ip4_addr_t *
 static err_t cell_ip6_output(struct netif *n, struct pbuf *p, const ip6_addr_t *ipaddr) {
   (void)n;
   (void)ipaddr;
+#ifdef VIOLET_NATIVE_VPN
+  if (vpn_netif_protected()) return ERR_RTE;
+#endif
   if (!cell_attached || !cur_cfg.wds_up || !cur_cfg.has_v6 || !io_is_ready())
     return ERR_IF;
   if (!p || p->tot_len < 40 || p->tot_len > sizeof(scratch_tx))
@@ -533,6 +542,9 @@ int cell_netif_apply_config(const struct cell_bearer_cfg *cfg) {
   }
 #endif
 
+#ifdef VIOLET_NATIVE_VPN
+  if (vpn_netif_protected()) return 1;
+#endif
   if (was_cell_default) {
     netif_set_default(&cell_iface);
     apply_cell_dns_servers();
@@ -548,6 +560,9 @@ int cell_netif_apply_config(const struct cell_bearer_cfg *cfg) {
 int cell_netif_sync_route(int wifi_online, int wifi_hosting) {
   (void)wifi_hosting;
   radio_lwip_init();
+#ifdef VIOLET_NATIVE_VPN
+  if (vpn_netif_protected()) return 0;
+#endif
   int target = wifi_online ? ROUTE_WIFI : (cell_netif_is_online() ? ROUTE_CELL : ROUTE_NONE);
 
   if (active_route == ROUTE_WIFI && wifi_online &&
@@ -590,6 +605,9 @@ int cell_netif_sync_route(int wifi_online, int wifi_hosting) {
 }
 
 int cell_netif_rx_l3(uint8_t mux_id, const uint8_t *pkt, uint16_t len) {
+#ifdef VIOLET_NATIVE_VPN
+  if (vpn_netif_protected()) return -1;
+#endif
   if (!cell_attached || !cur_cfg.wds_up || !pkt || len < 20 || len > CELL_MAX_PKT)
     return -1;
   uint8_t expected_mux = cur_cfg.mux_id ? cur_cfg.mux_id : 1u;
@@ -688,10 +706,16 @@ int cell_netif_is_online(void) { return cell_attached && cur_cfg.wds_up != 0; }
 int cell_netif_is_default(void) { return cell_attached && netif_default == &cell_iface; }
 int cell_netif_clat_active(void) { return cell_attached && clat_cfg.active != 0; }
 int cell_netif_clat_pending(void) {
+#ifdef VIOLET_NATIVE_VPN
+  if (vpn_netif_protected()) return 0;
+#endif
   return cell_attached && cur_cfg.wds_up && cur_cfg.has_v6 && !cur_cfg.has_v4 && !clat_cfg.active;
 }
 u8_t cell_netif_dns_addrtype(void) {
 #if LWIP_IPV6
+#ifdef VIOLET_NATIVE_VPN
+  if (vpn_netif_protected()) return LWIP_DNS_ADDRTYPE_IPV4;
+#endif
   if (active_route == ROUTE_CELL && cur_cfg.has_v6)
     return LWIP_DNS_ADDRTYPE_IPV6_IPV4;
   return LWIP_DNS_ADDRTYPE_IPV4;
@@ -720,3 +744,21 @@ void cell_netif_get_clat_cfg(struct clat464_cfg *out) {
   if (out) *out = clat_cfg;
 }
 struct netif *cell_netif_ptr(void) { return &cell_iface; }
+
+#ifdef VIOLET_NATIVE_VPN
+void cell_netif_vpn_changed(void) {
+  violet_dns_flush();
+  notify_failover();
+}
+void cell_netif_restore_after_vpn(int wifi_ready) {
+  // The VPN preserved the most recently observed Wi-Fi DNS settings.
+  // Restore the correct underlay even if its route changed while protected.
+  active_route = ROUTE_NONE;
+  saved_wifi_dns_valid = 0;
+  if (wifi_ready || cell_netif_is_online()) cell_netif_sync_route(wifi_ready, 0);
+  else {
+    netif_set_default(NULL);
+    cell_netif_vpn_changed();
+  }
+}
+#endif

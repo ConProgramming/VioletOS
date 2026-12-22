@@ -698,7 +698,7 @@ def root_certificates():
 # question: runtime/open/sysui.rs `manifest_why`); '#' starts a comment.
 # An app without one gets only its own /data, the screen and touch.
 MANIFEST = "manifest.txt"
-CAPS = ("net", "audio-out", "mic", "bluetooth", "camera", "hci", "wifi-admin", "system", "install-apps", "biometrics", "location", "llm")
+CAPS = ("net", "audio-out", "mic", "bluetooth", "camera", "hci", "wifi-admin", "system", "install-apps", "biometrics", "location", "llm", "usb-serial")
 SHARE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,22}")
 SERVE = ("apps", "lan")
 WHY = 96
@@ -881,8 +881,10 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
     allow_fixed = elf_check.fixed_allowed()
     release_strict = os.environ.get("VIOLET_RELEASE") == "1"
 
-    active_apps = [a for a in apps if a.is_dir() and a.name not in skip]
-    need_cargo = any((a / "Cargo.toml").exists() for a in active_apps if a.name != "ladybird")
+    active_apps = [a for a in apps if a.is_dir() and a.name not in skip and
+                   (a.name != "wireguard" or (arch == "aarch64" and board == "play"))]
+    standalone = {"ladybird", "wireguard"}
+    need_cargo = any((a / "Cargo.toml").exists() for a in active_apps if a.name not in standalone)
     if pie():
         try:
             relro_seal(arch=arch)
@@ -892,6 +894,14 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
             print(f"skipping relro_seal: {e}", file=sys.stderr)
 
     def _build_one(app):
+        if app.name == "wireguard":
+            cargo, env = cargo_build_env(arch)
+            target = ARCHES[arch]["target"]
+            subprocess.run([cargo, "build", "--release", "--locked", "--target", target,
+                            "--manifest-path", str(app / "Cargo.toml"), "--bin", "wireguard",
+                            "--features", "violet/image-fonts"], cwd=app, env=env, check=True)
+            binary = Path(env["CARGO_TARGET_DIR"]) / target / "release" / "wireguard"
+            return ("bin", app.name, binary.read_bytes(), False)
         if app.name == "ladybird":
             try:
                 return ("bin", app.name, build_ladybird(app, arch).read_bytes(), False)
@@ -943,11 +953,13 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
         certs_fut = pool.submit(root_certificates)
         font_futs = [pool.submit(_load_asset, asset) for asset in font_assets]
         cargo_fut = pool.submit(build_cargo, work, arch) if need_cargo else None
-        app_futs = [(app, pool.submit(_build_one, app)) for app in active_apps if not (app / "Cargo.toml").exists() or app.name == "ladybird"]
+        app_futs = [(app, pool.submit(_build_one, app)) for app in active_apps if not (app / "Cargo.toml").exists() or app.name in standalone]
 
         for ff in font_futs:
             k, v = ff.result()
             files[k] = v
+        if any(a.name == "wireguard" for a in active_apps):
+            files["etc/wireguard-license"] = ((ROOT / "apps/open/wireguard/LICENSE-BORINGTUN").read_bytes(), 0o100444)
         # (8 Dec) the marker pictures, flattened (tools/import_faceplate.py marks): read at start, as the fonts
         for asset in sorted((ROOT / "apps/lib/violet/marks").glob("*.bin")):
             files[f"etc/marks/{asset.name}"] = (asset.read_bytes(), 0o100444)
@@ -976,8 +988,17 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
                 cargo_out = None
             if cargo_out:
                 for app in active_apps:
-                    if app.name != "ladybird" and (app / "Cargo.toml").exists():
+                    if app.name not in standalone and (app / "Cargo.toml").exists():
                         files[f"apps/{app.name}"] = ((cargo_out / cargo_package(app)).read_bytes(), 0o100755)
+    if board == "play" and (meter := os.environ.get("VIOLET_METER_DIR")):
+        cargo, env = cargo_build_env(arch)
+        target = ARCHES[arch]["target"]
+        subprocess.run([cargo, "build", "--release", "--locked", "--target", target,
+                        "--manifest-path", str(Path(meter).resolve() / "Cargo.toml"),
+                        "--features", "violet/image-fonts"], env=env, check=True)
+        binary = Path(env["CARGO_TARGET_DIR"]) / target / "release" / "meter"
+        files["apps/meter"] = (binary.read_bytes(), 0o100755)
+        files["etc/cell-meter"] = (b"1", 0o100444)
     # Ship the handoff's offline region by default: Lastbook's own map set, the centre of
     # Berlin (Faceplate round 23). A regional Lastbook import can replace it without changing
     # the apps (VIOLET_LASTBOOK_MAP: a .vmap, or a Lastbook map database that is packed here;
@@ -1024,6 +1045,8 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
     built = lambda name: f"apps/{name}" in files or any(k.startswith(f"apps/{name}/") for k in files)
     titles = [f"{a.name}\t{(a / 'app.txt').read_text().strip()}" for a in apps
               if (a / "app.txt").exists() and built(a.name)]
+    if "etc/cell-meter" in files:
+        titles.append("meter\tMeter")
     files["apps/.home"] = ("\n".join(titles).encode() + b"\n", 0o100644)
     files["apps/.manifests"] = (pack_manifests([a for a in apps if a.is_dir() and built(a.name)]).encode(), 0o100644)
     # Python from tools/build_python.py, when it has been built.

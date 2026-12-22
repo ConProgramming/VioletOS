@@ -822,7 +822,7 @@ impl Runtime {
                 }
                 let blocking_socket = r == EAGAIN && self.file(i, a[0] as i32).map_or(false, |f| {
                     let f = f.borrow();
-                    matches!(f.kind, Kind::Tcp { .. } | Kind::Hci { .. } | Kind::Pipe { write: true, .. }) && f.flags & O_NONBLOCK == 0
+                    matches!(f.kind, Kind::Tcp { .. } | Kind::Hci { .. } | Kind::Vpn { .. } | Kind::UsbSerial(_) | Kind::Pipe { write: true, .. }) && f.flags & O_NONBLOCK == 0
                 });
                 if blocking_socket {
                     return Block(Wait::Send { fd: a[0] as i32, buf: v[1], len: a[2] }, None);
@@ -1477,6 +1477,9 @@ impl Runtime {
             super::Gate::Frozen => return Block(Wait::Frozen, None),
             super::Gate::Killed => return Gone,
         }
+        if path == "/dev/violet/usb-serial" && !super::usb_serial::present() {
+            return Done(ENODEV);
+        }
         // The capability policy (manifest.rs): after the Shield, so its
         // telemetry still sees the attempt; files by namespace, devices by capability.
         if let Err(e) = self.open_allowed(i, &path, mode == AccessMode::Write) {
@@ -1506,6 +1509,26 @@ impl Runtime {
             }
             "/dev/violet/events" => Kind::Events,
             "/dev/violet/sys" => Kind::Sys { pending: Vec::new() },
+            "/dev/violet/usb-serial" => {
+                let pid = self.apps[i].as_ref().unwrap().pid;
+                if flags & O_ACCMODE != 2 || !self.serial_in_front(i, pid) || self.quarantined(i) {
+                    return Done(EACCES);
+                }
+                match super::usb_serial::Port::open(pid) {
+                    Ok(port) => Kind::UsbSerial(port),
+                    Err(e) => return Done(e),
+                }
+            }
+            "/dev/violet/vpn" => {
+                if flags & O_ACCMODE != 2 || !self.vpn_service(i) || self.quarantined(i) {
+                    return Done(EACCES);
+                }
+                let owner = self.apps[i].as_ref().unwrap().pid;
+                match super::net::vpn_open(owner) {
+                    Ok(claim) => Kind::Vpn { owner, claim },
+                    Err(e) => return Done(e),
+                }
+            }
             // The paired Agent's model (capability `llm`): a socket to the Agent.
             "/dev/violet/agent" => match self.agent_channel(i) {
                 Ok(k) => k,
@@ -1721,6 +1744,8 @@ impl Runtime {
             // Commands are lines: a batch longer than RW_SLICE is refused
             // whole, never cut inside a line and run as two commands.
             Kind::Sys { .. } | Kind::Bio { .. } if len > super::device::RW_SLICE => return EINVAL,
+            Kind::UsbSerial(_) => len.min(64),
+            Kind::Vpn { .. } if len > 1473 => return -90,
             // One call moves at most RW_SLICE: the count comes back short and
             // the app calls again, behind whatever other apps have asked for.
             _ => len.min(super::device::RW_SLICE),
@@ -1738,6 +1763,32 @@ impl Runtime {
                 len as i32
             }
             Kind::Null | Kind::Random => len as i32,
+            Kind::UsbSerial(port) => {
+                if !self.serial_in_front(i, port.pid) || self.quarantined(i) || !self.holds(i, super::policy::Cap::UsbSerial) {
+                    return EACCES;
+                }
+                match port.write(&data) { Ok(n) => n as i32, Err(e) => e }
+            }
+            Kind::Vpn { owner, claim } => {
+                if !self.vpn_service(i) || self.apps[i].as_ref().map(|a| a.pid) != Some(*owner) {
+                    return EACCES;
+                }
+                // Hostname bootstrap uses the ordinary native DNS route only
+                // on an explicit foreground connection. The bridge and Radio
+                // additionally refuse it whenever VPN protection is active.
+                if data.starts_with(b"VPNR") && (self.foreground != Some(i) || !self.focused ||
+                    super::trusted_ui::locked() || super::trusted_ui::covers()) {
+                    return EACCES;
+                }
+                if self.quarantined(i) {
+                    super::net::vpn_close(*owner, *claim);
+                    return EACCES;
+                }
+                match super::net::vpn_write(*owner, *claim, &data) {
+                    Ok(n) => n as i32,
+                    Err(e) => e,
+                }
+            }
             Kind::Bluetooth { client } => {
                 super::btlink::write(*client, &data);
                 len as i32

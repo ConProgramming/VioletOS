@@ -65,6 +65,7 @@ fn status() -> Status {
         uses: None,
         usb_phase: st.get("usb_phase").and_then(|s| s.parse().ok()),
         wifi: wifi::App::summary(),
+        vpn: violet::sys("vpn status").trim().into(),
         bt_on: bt.get("on").is_some_and(|v| v == "1"),
         bt_open: bt.get("open").is_some_and(|v| v == "1"),
         bt_bonds: bt.get("bonds").and_then(|v| v.parse().ok()).unwrap_or(0),
@@ -100,6 +101,7 @@ fn status() -> Status {
         wifi_up: violet::wifi::state().connected != 0,
         ..Status::default()
     };
+    out.meter_allowed = violet::fields(&violet::sys("meter")).get("allowed").map(|s| s == "1");
     pages::cellular_status_parse(&mut out, &violet::sys("cellular"));
     out
 }
@@ -206,6 +208,14 @@ impl App {
                     self.menu.tell("Could not unpair", "Try again in a moment");
                 }
             }
+            Action::VpnOpen => {
+                let answer = violet::sys("open /apps/wireguard");
+                if answer.trim().starts_with("error") { self.menu.tell("WireGuard is unavailable", ""); }
+            }
+            Action::VpnStop => {
+                if violet::sys("vpn stop").trim() != "ok" { self.menu.tell("Could not disconnect VPN", ""); }
+                self.refresh();
+            }
             Action::Sound => self.refresh(),
             Action::Shield(on) => {
                 let answer = violet::sys(if on { "shield-link on" } else { "shield-link off" });
@@ -250,6 +260,16 @@ impl App {
                     println!("settings: phone internet {}", if on { "on" } else { "off" });
                 } else {
                     self.menu.tell("The radio is busy", "try again in a moment");
+                }
+                self.refresh();
+            }
+            Action::Meter(on) => {
+                let answer = violet::sys(if on { "meter allow" } else { "meter revoke" });
+                if answer == violet::TOUCH_THE_PHONE {
+                    let (title, note) = violet::A_HAND_LINES;
+                    self.menu.tell(title, note);
+                } else if answer != "ok" {
+                    self.menu.tell("Could not save permission", "Try again in a moment");
                 }
                 self.refresh();
             }
@@ -923,6 +943,7 @@ fn main() {
         while let Some(e) = next {
             if e.kind == violet::device::LIFECYCLE && e.value == violet::device::FOCUS_LOST {
                 behind = true;
+                app.menu.cancel_emoji_touch();
                 if app.section == Section::Fingerprint {
                     app.fp.set_behind(true, app.status.passcode);
                 }

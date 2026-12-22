@@ -315,3 +315,133 @@ fn a_fault_in_the_bridge_fails_one_request_and_keeps_the_sockets() {
     assert!(supervisor.contains("if (badge == 16 + NET && net_warm_restart()) continue;"));
     assert!(supervisor.contains("open_warm_allowed(&net_warm,"));
 }
+
+#[test]
+fn vpn_packet_bridge_claims_are_exclusive_and_fail_closed() {
+    use net::vpn_mailbox::host as vpn_radio;
+    let b = bridge(1, 32);
+    assert_eq!(netlink::vpn_open(A), Err(-19), "old Radio has no packet service");
+    vpn_radio::support();
+    assert_eq!(netlink::vpn_status(), 1);
+    let claim = netlink::vpn_open(A).unwrap();
+    assert_eq!(netlink::vpn_open(B), Err(-16));
+    assert_eq!(netlink::vpn_write(B, claim, b"VPN1"), Err(proto::EBADF));
+    assert_eq!(netlink::vpn_write(A, claim, b"VPN1"), Err(proto::EINVAL));
+    assert_eq!(netlink::vpn_status(), 1);
+    let mut config = b"VPN1".to_vec();
+    config.extend_from_slice(&[10, 8, 0, 2, 192, 0, 2, 1, 10, 8, 0, 1]);
+    config.extend_from_slice(&51820u16.to_be_bytes());
+    config.extend_from_slice(&1420u16.to_be_bytes());
+    assert_eq!(netlink::vpn_write(A, claim, &config), Ok(20));
+    assert_eq!(vpn_radio::command_mode(), 1);
+    assert_eq!(vpn_radio::settings(), [0x0a080002, 0xc0000201, 0x0a080001, 51820, 1420]);
+    assert_eq!(netlink::vpn_status(), 2);
+    assert_eq!(netlink::vpn_poll(A, claim), 0);
+    assert_eq!(netlink::vpn_write(A, claim, &[2, 42]), Err(proto::EAGAIN));
+    vpn_radio::acknowledge(2);
+    assert_eq!(netlink::vpn_status(), 3);
+    assert_eq!(netlink::vpn_write(A, claim, &[2, 42]), Ok(2));
+    assert_eq!(netlink::vpn_write(A, claim, &[2, 43]), Err(proto::EAGAIN));
+    let mut cipher = [0; 1472];
+    assert_eq!(vpn_radio::receive(&mut cipher), Some((2, 1)));
+    assert_eq!(cipher[0], 42);
+    let mut ip = vec![0; 20];
+    ip[0] = 0x45;
+    ip[2..4].copy_from_slice(&20u16.to_be_bytes());
+    ip[12..16].copy_from_slice(&[10, 8, 0, 2]);
+    ip[16..20].copy_from_slice(&[198, 51, 100, 1]);
+    assert!(vpn_radio::send(1, &ip));
+    assert!(!vpn_radio::send(1, &ip), "one full packet, no overwrite");
+    assert_eq!(netlink::vpn_poll(A, claim), 5);
+    assert_eq!(netlink::vpn_read(B, claim, 1473), Err(proto::EBADF));
+    assert_eq!(netlink::vpn_read(A, claim, 20), Err(-90));
+    let frame = netlink::vpn_read(A, claim, 1473).unwrap();
+    assert_eq!(frame[0], 1);
+    assert_eq!(&frame[1..], &ip);
+    assert_eq!(netlink::vpn_write(A, claim, &frame), Err(proto::EINVAL), "reject foreign destination");
+    ip[16..20].copy_from_slice(&[10, 8, 0, 2]);
+    let mut frame = vec![1];
+    frame.extend_from_slice(&ip);
+    assert_eq!(netlink::vpn_write(A, claim, &frame), Ok(21));
+    assert_eq!(vpn_radio::receive(&mut cipher), Some((1, 20)));
+
+    // A bridge restart closes the active packet session without allowing
+    // cleartext, even if an old descriptor or packet remains in an app.
+    b.borrow_mut().fault_next = true;
+    assert_eq!(netlink::vpn_read(A, claim, 1473), Err(proto::EIO));
+    assert_eq!(vpn_radio::command_mode(), 3);
+    vpn_radio::acknowledge(1);
+    assert_eq!(netlink::vpn_status(), 4);
+    let next = netlink::vpn_open(A).unwrap();
+    assert_ne!(next, claim);
+    netlink::vpn_close(A, claim);
+    assert_eq!(netlink::vpn_write(A, next, &config), Ok(20));
+    vpn_radio::acknowledge(2);
+    netlink::vpn_release(A);
+    assert_eq!(vpn_radio::command_mode(), 3);
+    assert_eq!(netlink::vpn_read(A, next, 1473), Err(proto::EBADF));
+    assert_eq!(ask(proto::VPN_STOP, B, 0, 0, &[]).op as i32, proto::EINVAL);
+    assert_eq!(netlink::vpn_stop(), Ok(0));
+    assert_eq!(vpn_radio::command_mode(), 2);
+    vpn_radio::acknowledge(0);
+    assert_eq!(netlink::vpn_status(), 1);
+}
+
+#[test]
+fn vpn_endpoint_lookup_is_claim_bound_and_only_available_before_protection() {
+    use net::vpn_mailbox::host as vpn_radio;
+    let _b = bridge(1, 32);
+    vpn_radio::support();
+    let owner = netlink::vpn_open(A).unwrap();
+    let query = b"VPNRpeer.synthetic.invalid";
+    assert_eq!(netlink::vpn_write(B, owner, query), Err(proto::EBADF));
+    assert_eq!(netlink::vpn_write(A, owner, b"VPNRbad..name"), Err(proto::EINVAL));
+    assert_eq!(netlink::vpn_write(A, owner, b"VPNR10.0x02"), Err(proto::EINVAL));
+    assert_eq!(netlink::vpn_write(A, owner, query), Ok(query.len() as u32));
+    let (first, claim, name) = vpn_radio::lookup_request();
+    assert_eq!((claim, name.as_slice()), (owner, &query[4..]));
+    assert_eq!(netlink::vpn_status(), 1);
+    assert_eq!(netlink::vpn_read(A, owner, 4), Err(proto::EAGAIN));
+    vpn_radio::lookup_reply(first, 0xc6120001); // never a runtime stand-in
+    assert_eq!(netlink::vpn_read(A, owner, 4), Err(-113));
+
+    assert_eq!(netlink::vpn_write(A, owner, query), Ok(query.len() as u32));
+    let (second, _, _) = vpn_radio::lookup_request();
+    assert_ne!(first, second);
+    vpn_radio::lookup_reply(first, 0xc0000205);
+    assert_eq!(netlink::vpn_read(A, owner, 4), Err(proto::EAGAIN));
+    vpn_radio::lookup_reply(second, 0xc0000206);
+    assert_eq!(netlink::vpn_read(B, owner, 4), Err(proto::EBADF));
+    assert_eq!(netlink::vpn_read(A, owner, 3), Err(-90));
+    assert_eq!(netlink::vpn_read(A, owner, 4), Ok(vec![192, 0, 2, 6]));
+
+    assert_eq!(netlink::vpn_write(A, owner, query), Ok(query.len() as u32));
+    let (third, _, _) = vpn_radio::lookup_request();
+    netlink::vpn_stop().unwrap();
+    vpn_radio::lookup_reply(third, 0xc0000207);
+    assert_eq!(netlink::vpn_read(A, owner, 4), Err(proto::EBADF));
+    let next = netlink::vpn_open(A).unwrap();
+    assert_eq!(netlink::vpn_write(A, next, query), Err(-100), "pending STOP is still protected");
+    vpn_radio::acknowledge(0);
+    let mut config = b"VPN1".to_vec();
+    config.extend_from_slice(&[10, 8, 0, 2, 192, 0, 2, 6, 10, 8, 0, 1]);
+    config.extend_from_slice(&51820u16.to_be_bytes());
+    config.extend_from_slice(&1420u16.to_be_bytes());
+    assert_eq!(netlink::vpn_write(A, next, &config), Ok(20));
+    vpn_radio::acknowledge(2);
+    vpn_radio::acknowledge(3); // temporary carrier loss, same claim
+    assert_eq!(netlink::vpn_read(A, next, 4), Err(-100));
+    assert_eq!(netlink::vpn_write(A, next, &[2, 42]), Err(-100));
+    assert_eq!(netlink::vpn_open(B), Err(-16));
+    assert_eq!(netlink::vpn_status(), 4);
+    vpn_radio::acknowledge(2);
+    assert_eq!(netlink::vpn_write(A, next, &[2, 42]), Ok(2));
+    vpn_radio::acknowledge(4); // Radio restarted or the claim expired
+    assert_eq!(netlink::vpn_read(A, next, 4), Err(proto::EBADF));
+    assert_eq!(netlink::vpn_status(), 4);
+    netlink::vpn_close(A, next);
+    vpn_radio::acknowledge(1);
+    let locked = netlink::vpn_open(A).unwrap();
+    assert_eq!(netlink::vpn_write(A, locked, query), Err(-100));
+    assert_eq!(netlink::vpn_status(), 4);
+}

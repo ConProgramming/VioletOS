@@ -62,6 +62,9 @@
 #include "lwip/udp.h"
 #include "lwip/netif.h"
 #include "lwip/timeouts.h"
+#ifdef VIOLET_NATIVE_VPN
+#include "vpn_netif.h"
+#endif
 // tcp_ack_now (to advertise a parked connection's shut window at once).
 #ifndef tcp_ack_now
 #include "lwip/priv/tcp_priv.h"
@@ -1019,13 +1022,23 @@ void open_sockets_poll(void *base, unsigned online) {
   if (page[0] != MAGIC || page[2] != count) {
     unsigned extent = page[5];
     page[0] = 0;
+#ifdef VIOLET_NATIVE_VPN
+    // VNP1 keeps the last requested VPN mode and command ack across Radio restarts.
+    memset((void *)page, 0, 0x40);
+    memset((unsigned char *)page + HEADERS, 0, SLOTS * HEADER);
+#else
     memset((void *)page, 0, HEADERS + SLOTS * HEADER);
+#endif
     page[5] = extent;
     page[2] = count;
     page[3] = TX;
     page[4] = RX;
     page[0] = MAGIC;
   }
+#ifdef VIOLET_NATIVE_VPN
+  vpn_netif_poll(base, online);
+  if (vpn_netif_protected() && !vpn_netif_active()) online = 0;
+#endif
 #ifdef FOGONA_CELL_IPV6
   static unsigned last_route_gen;
   unsigned rg = cell_netif_route_generation();

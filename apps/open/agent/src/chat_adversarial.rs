@@ -2,6 +2,22 @@
 use super::*;
 
 #[test]
+fn emoji_search_return_does_not_submit_the_composer() {
+    use violet::keyboard::{Key, Page, TOP};
+    use violet::device::{TOUCH_DOWN, TOUCH_UP};
+    let mut a = test_agent();
+    a.composer.typing = true;
+    a.composer.draft = "draft".into();
+    assert!(a.composer.keys.press(Key::Page(Page::Emoji), &mut a.composer.draft, 1024));
+    a.composer.keys.touch(TOUCH_DOWN, 60, TOP + 40, "draft");
+    a.composer.keys.touch(TOUCH_UP, 60, TOP + 40, "draft");
+    a.typed_key(Key::Typed('h'));
+    a.typed_key(Key::Go);
+    assert_eq!(a.composer.draft, "draft");
+    assert!(a.chat.pending.is_empty());
+}
+
+#[test]
 fn error_after_acceptance_remains_visible_and_survives_restart() {
     let _look = faceplate::classic();
     let mut a = test_agent();

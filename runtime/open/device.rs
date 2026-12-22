@@ -42,6 +42,9 @@ pub enum Kind {
     Hci { client: u8 },
     /// The system's Bluetooth host (btlink.rs): command lines in, event lines out.
     Bluetooth { client: u8 },
+    /// One framed packet descriptor owned by the image WireGuard service.
+    Vpn { owner: u32, claim: u32 },
+    UsbSerial(super::usb_serial::Port),
     Events,
     Sys { pending: Vec<u8> },
     /// Biometrics control & status (/dev/violet/bio; Sentinel `biometrics` cap).
@@ -115,6 +118,9 @@ impl Drop for OpenFile {
         }
         if let Kind::Bluetooth { client } = self.kind {
             super::btlink::close(client);
+        }
+        if let Kind::Vpn { owner, claim } = self.kind {
+            super::net::vpn_close(owner, claim);
         }
         if let Kind::Tcp { slot: Some(slot), .. } | Kind::Udp { slot: Some(slot), .. } = self.kind {
             super::net::close(slot);
@@ -2552,6 +2558,7 @@ impl Runtime {
         if self.foreground == next {
             return;
         }
+        super::usb_serial::revoke();
         let now = sys::now_ns();
         if let Some(f) = self.foreground {
             if let Some(app) = self.apps[f].as_mut() {
@@ -2951,6 +2958,13 @@ impl Runtime {
         b
     }
 
+    pub(super) fn serial_in_front(&self, i: usize, pid: u32) -> bool {
+        self.focused && self.foreground == Some(i) && !self.power.asleep
+            && super::trusted_ui::usb_access()
+            && self.apps[i].as_ref().is_some_and(|app| app.pid == pid)
+            && !super::trusted_ui::locked() && !super::trusted_ui::covers()
+    }
+
     /// poll(2) bits for a descriptor: POLLIN 1, POLLOUT 4, POLLHUP 0x10, POLLNVAL 0x20.
     pub fn poll_mask(&mut self, i: usize, fd: i32) -> u32 {
         let app = self.apps[i].as_ref().unwrap();
@@ -2982,6 +2996,12 @@ impl Runtime {
             }
             Kind::Hci { client } => super::hci::readable(*client) as u32 | if super::hci::writable(*client) { 4 } else { 0 },
             Kind::Bluetooth { client } => super::btlink::readable(*client) as u32 | 4,
+            Kind::UsbSerial(port) => {
+                if self.serial_in_front(i, port.pid) && self.holds(i, Cap::UsbSerial) { port.poll() } else { 0x18 }
+            }
+            Kind::Vpn { owner, claim } => {
+                if app.pid == *owner && self.vpn_service(i) { super::net::vpn_poll(*owner, *claim) } else { 0x18 }
+            },
             Kind::Udp { replies, slot, .. } => 4 | (!replies.is_empty() || slot.is_some_and(|s| self.net.rx_ready(s) > 0)) as u32,
             // A listener or a loopback connection (sockets.rs): a listener is
             // readable when a connection waits here or in Radio.
@@ -3102,6 +3122,12 @@ impl Runtime {
         // Violet Shield judged a write-only open as a write only: it cannot read.
         let write_only = !super::shield::fd_reads(f.flags);
         let data: Vec<u8> = match &mut f.kind {
+            Kind::UsbSerial(port) => {
+                if write_only || !self.serial_in_front(i, port.pid) || self.quarantined(i) || !self.holds(i, Cap::UsbSerial) {
+                    return EACCES;
+                }
+                match port.read(len as usize) { Ok(bytes) => bytes, Err(e) => return e }
+            }
             Kind::File { .. } if write_only => return EBADF,
             Kind::File { path } => {
                 let who = self.who(i, path);
@@ -3119,6 +3145,19 @@ impl Runtime {
                     return EIO;
                 }
                 v
+            }
+            Kind::Vpn { owner, claim } => {
+                if write_only || !self.vpn_service(i) || self.apps[i].as_ref().map(|a| a.pid) != Some(*owner) {
+                    return EACCES;
+                }
+                if self.quarantined(i) {
+                    super::net::vpn_close(*owner, *claim);
+                    return EACCES;
+                }
+                match super::net::vpn_read(*owner, *claim, len as usize) {
+                    Ok(packet) => packet,
+                    Err(e) => return e,
+                }
             }
             Kind::Events => {
                 let app = self.apps[i].as_mut().unwrap();
@@ -3295,6 +3334,16 @@ impl Runtime {
         audio_write(*channels, pending, at, &data) as i32
     }
 
+    /// Only the authentic executable built into the image can carry the
+    /// decrypted IP traffic. Installed apps cannot gain access via manifests
+    /// or by inheriting a descriptor into another process.
+    pub(super) fn vpn_service(&self, i: usize) -> bool {
+        self.apps[i].as_ref().is_some_and(|a| {
+            a.path == "/apps/wireguard" && a.owner == "wireguard" &&
+                !a.new_hash && (!self.fs.from_layer(&a.path) || self.is_authentic_layer(&a.path, &a.digest))
+        }) && self.holds(i, Cap::System)
+    }
+
     fn is_trusted_installer(&self, i: usize) -> bool {
         self.apps[i].as_ref().is_some_and(|a| {
             !a.new_hash
@@ -3389,6 +3438,22 @@ impl Runtime {
             Some("relay") => {
                 let admin = self.holds(i, Cap::WifiAdmin);
                 self.wifi.relay(admin, &mut words)
+            }
+            #[cfg(fogona_board)]
+            Some("meter") => {
+                let verb = words.next();
+                let image = self.profile(i).origin == super::policy::Origin::Image;
+                let trusted = self.apps[i].as_ref().is_some_and(|a| {
+                    matches!(a.path.as_str(), "/apps/meter" | "/apps/settings")
+                        && (!self.fs.from_layer(&a.path) || self.is_authentic_layer(&a.path, &a.digest))
+                });
+                let settings = self.holds(i, Cap::WifiAdmin) && self.apps[i].as_ref().is_some_and(|a| a.path == "/apps/settings");
+                if !image || !trusted || words.next().is_some() ||
+                    (verb.is_some() && (!self.focused || self.foreground != Some(i) || self.power.asleep
+                        || super::trusted_ui::locked() || super::trusted_ui::covers())) {
+                    return String::from("error denied\n");
+                }
+                self.wifi.meter_cmd(&mut self.fs, settings, verb)
             }
             // Cellular data modem, APN and SIM status (runtime/open/wifi.rs).
             Some("cellular") => {
@@ -3771,6 +3836,31 @@ impl Runtime {
                 None => String::from("error usage: launch PATH\n"),
             },
             // Wi-Fi: scan, list, join and leave (runtime/open/wifi.rs).
+            Some("vpn") => {
+                // Only Settings and the authentic service may manage this.
+                let settings = self.apps[i].as_ref().is_some_and(|a| {
+                    a.path == super::wifi::SETTINGS_APP && !a.new_hash &&
+                        (!self.fs.from_layer(&a.path) || self.is_authentic_layer(&a.path, &a.digest))
+                });
+                if !settings && !self.vpn_service(i) { return String::from("error not allowed\n"); }
+                match (words.next(), words.next()) {
+                    (Some("status"), None) => {
+                        let state = match super::net::vpn_status() {
+                            1 => "off", 2 => "starting", 3 => "routing",
+                            4 => "locked", _ => "unsupported",
+                        };
+                        alloc::format!("{state}\n")
+                    }
+                    (Some("stop"), None) if self.foreground == Some(i) && self.focused &&
+                        !super::trusted_ui::locked() && !super::trusted_ui::covers() => {
+                        match super::net::vpn_stop() {
+                            Ok(_) => String::from("ok\n"),
+                            Err(_) => String::from("error unavailable\n"),
+                        }
+                    }
+                    _ => String::from("error not allowed\n"),
+                }
+            }
             Some("wifi") => {
                 let admin = self.holds(i, Cap::WifiAdmin);
                 self.wifi.command(admin, &mut words)

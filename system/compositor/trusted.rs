@@ -67,6 +67,8 @@ pub const CAP_OWNER_TRY: u32 = 1 << 18;
 pub const CAP_OS_KEEP: u32 = 1 << 19;
 /// Not a capability: turning USB access on. Display words it and Storage keeps the answer.
 pub const CAP_USB: u32 = 1 << 20;
+/// Separate from the system USB diagnostics switch and the one-shot screen prompt.
+pub const CAP_USB_SERIAL: u32 = 1 << 21;
 pub const PAIR_NUMERIC: u8 = 1;
 pub const PAIR_JUST_WORKS: u8 = 2;
 pub const PAIR_PASSKEY: u8 = 3;
@@ -82,6 +84,7 @@ pub fn cap_words(cap: u32) -> Option<&'static str> {
         CAP_BLUETOOTH => "use Bluetooth",
         CAP_JIT => "run code it writes",
         CAP_LLM => "use the paired agent",
+        CAP_USB_SERIAL => "read and write the serial port",
         CAP_LOCATION => "use where you are",
         CAP_SCREEN_ONCE => "share this screen once",
         CAP_SCREEN_APP => "share this app's screen",

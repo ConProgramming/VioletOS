@@ -47,10 +47,13 @@ print(ok)' ); \
 	touch $@
 build/sel4/viewer: tools/emulator/viewer.c
 	mkdir -p $(@D)
-	$(CC) $(VIEWER_FLAGS) -std=c11 -O2 -Wall -Wextra $(shell sdl2-config --cflags) $< -o $@ $(shell sdl2-config --libs)
+	$(CC) $(VIEWER_FLAGS) -std=c11 -O2 -Wall -Wextra $(shell sdl2-config --cflags) $< -o $@ $(shell sdl2-config --libs) $(VIEWER_LIBS)
 VIEWER := build/sel4/viewer
 ifeq ($(shell uname -s),Darwin)
 VIEWER_FLAGS := -x objective-c
+# viewer.c sets the Dock icon with AppKit; link it explicitly, since sdl2-config
+# --libs names no frameworks for a shared SDL2 such as Homebrew's.
+VIEWER_LIBS := -framework AppKit -framework Foundation
 VIEWER := build/sel4/VioletOS.app/Contents/MacOS/viewer
 $(VIEWER): build/sel4/viewer tools/emulator/Info.plist tools/emulator/VioletOS.icns
 	mkdir -p $(@D)
@@ -113,8 +116,18 @@ test-memory: setup
 # Radio's socket code against lwIP itself, on the host (local, not in CI: it
 # needs lwIP's source, which an image build downloads). A second.
 LWIP_SRC ?= build/sel4/lwip-STABLE-2_2_1_RELEASE/src
+# Fogona's native WireGuard packet/routing edge, exercised against the same
+# pinned lwIP including IPv6 (to check the blocked native cellular path).
+.PHONY: test-vpn-lwip
+test-vpn-lwip:
+	@test -f $(LWIP_SRC)/core/tcp.c || { echo "no lwIP source at $(LWIP_SRC): build an image first, or set LWIP_SRC"; exit 1; }
+	@mkdir -p build/tests/netcaps
+	cc -std=gnu11 -O1 -w -DFOGONA_CELL_IPV6 -DVIOLET_FOGONA_WIDE_SOCKETS -DVIOLET_NATIVE_VPN -DVIOLET_VPN_HOST_TEST -DMEM_ALIGNMENT=8 -I targets/moto-g-pure/ip -I $(LWIP_SRC)/include -I $(LWIP_SRC) $(addprefix targets/moto-g-pure/ip/,test/real/test_vpn.c vpn_netif.c cell_netif.c clat464.c dns_ext.c) $(addprefix $(LWIP_SRC)/core/,init.c def.c inet_chksum.c ip.c mem.c memp.c netif.c pbuf.c sys.c tcp.c tcp_in.c tcp_out.c timeouts.c udp.c ipv4/acd.c ipv4/dhcp.c ipv4/etharp.c ipv4/icmp.c ipv4/ip4.c ipv4/ip4_addr.c ipv6/icmp6.c ipv6/ip6.c ipv6/ip6_addr.c ipv6/ip6_frag.c ipv6/inet6.c ipv6/nd6.c) $(LWIP_SRC)/netif/ethernet.c -o build/tests/netcaps/vpn_lwip
+	build/tests/netcaps/vpn_lwip
+	build/tests/netcaps/vpn_lwip restart
+
 .PHONY: test-net-lwip
-test-net-lwip:
+test-net-lwip: test-vpn-lwip
 	@test -f $(LWIP_SRC)/core/tcp.c || { echo "no lwIP source at $(LWIP_SRC): build an image first, or set LWIP_SRC"; exit 1; }
 	@mkdir -p build/tests/netcaps
 	cc -std=gnu11 -O1 -w -I targets/moto-g-pure/ip/test/real -I targets/moto-g-pure/ip -I $(LWIP_SRC)/include targets/moto-g-pure/ip/test/real/test_lwip.c $(addprefix $(LWIP_SRC)/core/,def.c dns.c inet_chksum.c init.c ip.c mem.c memp.c netif.c pbuf.c tcp.c tcp_in.c tcp_out.c timeouts.c udp.c ipv4/acd.c ipv4/dhcp.c ipv4/etharp.c ipv4/icmp.c ipv4/ip4.c ipv4/ip4_addr.c) $(LWIP_SRC)/netif/ethernet.c -o build/tests/netcaps/sockets_lwip

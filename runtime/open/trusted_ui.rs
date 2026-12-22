@@ -808,7 +808,7 @@ impl Runtime {
 
     /// The prompt Display shows is the one Consent has up (or none).
     fn ui_prompt(&mut self) {
-        let want = st().consent.prompt.as_ref().map(|p| (p.pid, p.cap.0));
+        let want = st().consent.prompt.as_ref().map(|p| (p.pid, p.cap.display_word()));
         if want == st().asked {
             return;
         }
