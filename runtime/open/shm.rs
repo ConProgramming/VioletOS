@@ -1020,6 +1020,7 @@ mod imp {
                     alloc::format!("apps={} limit={} presents={}\n", used, self.app_limit, self.frames.flips)
                 }
                 Some("ui-tree") => self.sys_ui_tree(),
+                Some("app-api") => self.app_api_owner(super::super::app_api::Caller::Preview, words.next().unwrap_or(""), words),
                 _ => String::from("error unsupported shm query\n"),
             }
         }

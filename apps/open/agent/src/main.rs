@@ -462,6 +462,7 @@ impl Agent {
         self.locomo.set_available(false);
         self.generation += 1;
         self.phone_epoch.fetch_add(1, Ordering::Relaxed);
+        let _ = violet::sys("app-api disconnect");
         self.session = None;
         self.invalidate_chat_models();
         self.builds.lost(Instant::now());
@@ -694,6 +695,7 @@ impl Agent {
             link::Net::PeerDown => {
                 let had_session = self.session.is_some();
                 self.phone_epoch.fetch_add(1, Ordering::Relaxed);
+                let _ = violet::sys("app-api disconnect");
                 self.session = None;
                 self.invalidate_chat_models();
         self.builds.lost(Instant::now());
@@ -717,6 +719,7 @@ impl Agent {
                 let had_session = self.session.is_some();
                 self.relay_up = false;
                 self.phone_epoch.fetch_add(1, Ordering::Relaxed);
+                let _ = violet::sys("app-api disconnect");
                 self.session = None;
                 self.invalidate_chat_models();
         self.builds.lost(Instant::now());
@@ -794,6 +797,7 @@ impl Agent {
             return;
         }
         self.phone_epoch.fetch_add(1, Ordering::Relaxed);
+        let _ = violet::sys("app-api disconnect");
         self.session = Some(session);
         self.invalidate_chat_models();
         self.builds.lost(Instant::now());
@@ -1213,6 +1217,14 @@ impl Agent {
                 let id = v["id"].as_u64().unwrap_or(0);
                 let action = text("action");
                 let args = v["args"].clone();
+                // This is one bounded Runtime command. Keep it on the
+                // authenticated session's event loop so a disconnect can
+                // never race a worker that starts a fresh operation.
+                if action == "app_api" {
+                    let result = control::app_api(&args, || self.session.is_some());
+                    self.send_json(json!({"t": "phone_result", "id": id, "result": result}));
+                    return;
+                }
                 let tx = self.tx.clone();
                 let shots = self.shots.clone();
                 let epoch = self.phone_epoch.clone();
@@ -1390,6 +1402,7 @@ impl Agent {
         self.end_voice_session(false);
         println!("agent: unpaired");
         self.phone_epoch.fetch_add(1, Ordering::Relaxed);
+        let _ = violet::sys("app-api disconnect");
         violet::sys("screen-access forget");
         self.invitation = None;
         self.composer = faceplate::Composer::new();

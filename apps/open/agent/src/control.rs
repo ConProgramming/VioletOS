@@ -94,6 +94,42 @@ pub fn run(action: &str, args: &Value, shot: &mut u64, pairing: Option<&str>, co
     }
 }
 
+/// Bridge structured owner requests without letting a remote string become a
+/// different Runtime command. Payloads are opaque hex (or "-" for empty).
+pub fn app_api(args: &Value, connected: impl Fn() -> bool) -> Value {
+    if !connected() {
+        return json!({"status": "offline"});
+    }
+    let invalid = || json!({"status": "failed", "errorCode": "invalid_request"});
+    let id = || args["id"].as_u64();
+    let line = match args["verb"].as_str() {
+        Some("discover") => "app-api discover".to_string(),
+        Some("call") => {
+            let (Some(pid), Some(method), Some(payload)) = (
+                args["pid"].as_u64().and_then(|n| u32::try_from(n).ok()),
+                args["method"].as_str(), args["payload"].as_str(),
+            ) else { return invalid() };
+            if method.is_empty() || method.len() > 32
+                || !method.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                || !(payload == "-" || (!payload.is_empty() && payload.len() <= 2048
+                    && payload.len() % 2 == 0 && payload.bytes().all(|b| b.is_ascii_hexdigit()))) {
+                return invalid();
+            }
+            format!("app-api call {pid} {method} {payload}")
+        }
+        Some("result") => match id() { Some(id) => format!("app-api result {id}"), _ => return invalid() },
+        Some("cancel") => match id() { Some(id) => format!("app-api cancel {id}"), _ => return invalid() },
+        _ => return invalid(),
+    };
+    let answer = violet::sys(&line);
+    let (status, rest) = answer.split_once(' ').unwrap_or((&answer, ""));
+    match status {
+        "ok" => json!({"status": "ok", "response": rest}),
+        "pending" => json!({"status": "pending"}),
+        _ => json!({"status": "failed", "errorCode": rest}),
+    }
+}
+
 /// Map a `/dev/violet/sys` screenshot refusal to a structured protocol response.
 fn screenshot_error(raw: &str) -> Value {
     let code = raw.trim().strip_prefix("error ").unwrap_or(raw.trim());

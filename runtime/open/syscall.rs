@@ -4377,6 +4377,7 @@ impl Runtime {
         let (blocked, pending) = (t.sig.blocked, core::mem::take(&mut t.sig.pending));
         let mut app = self.retire(i);
         let pid = app.pid;
+        self.app_api.remove(pid);
         match self.load_into(i, image, ld, &args, &envp, random, layout) {
             Ok((mut space, cnode, loaded)) => {
                 space.join(&app.space); // still its family's pages (procmgr.rs)
