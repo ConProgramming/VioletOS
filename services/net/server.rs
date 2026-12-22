@@ -18,6 +18,7 @@ pub struct Server {
     /// Requests answered and refused since start.
     pub served: u32,
     pub refused: u32,
+    vpn: net::vpn_mailbox::Service,
 }
 
 /// The slot a request names, if its owner holds it.
@@ -43,13 +44,14 @@ impl Server {
     pub fn new() -> Server {
         let mut net = Net::new(true);
         net.names.reserve_all();
-        Server { net, served: 0, refused: 0 }
+        Server { net, served: 0, refused: 0, vpn: net::vpn_mailbox::Service::new() }
     }
     /// The bridge started again after a fault (process.rs): an empty
     /// resolver that never hands out an address a socket still holds.
     pub fn after_fault() -> Server {
         let mut s = Server::new();
         s.net.names.after_restart();
+        s.vpn = net::vpn_mailbox::Service::after_fault();
         s
     }
 
@@ -68,6 +70,17 @@ impl Server {
         let len = (m.arg as usize).min(WINDOW).min(window.len());
         match m.op {
             ONLINE => answer(Ok(self.net.online())),
+            VPN_OPEN => answer(self.vpn.open(owner)),
+            VPN_WRITE => answer(self.vpn.write(owner, m.value, &window[..len])),
+            VPN_READ => answer(self.vpn.read(owner, m.value, &mut window[..len])),
+            VPN_POLL => answer(self.vpn.poll(owner, m.value)),
+            VPN_CLOSE => answer(self.vpn.close(owner, m.value)),
+            VPN_STATUS if owner == 0 => answer(Ok(self.vpn.status())),
+            VPN_STOP if owner == 0 => answer(self.vpn.stop()),
+            VPN_RELEASE => {
+                self.vpn.release(owner);
+                answer(Ok(0))
+            },
             OPEN => {
                 let (apps, ip, port) = (m.arg as usize, word(m, 0), word(m, 2) as u16);
                 let slot = match m.value {

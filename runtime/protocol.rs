@@ -351,6 +351,8 @@ pub const CELLULAR: u32 = 36;
 pub const CELL_CMD_SET_ENABLED: u32 = 1;
 pub const CELL_CMD_SET_APN: u32 = 2;
 pub const CELL_CMD_SET_PIN: u32 = 3;
+/// arg: absolute byte ceiling (MAX disables), data: day and reboot floor.
+pub const CELL_CMD_METER: u32 = 4;
 pub const CELL_FLAG_AVAILABLE: u32 = 1 << 7;
 pub const CELL_FLAG_ENABLED: u32 = 1 << 8;
 pub const CELL_FLAG_NAS_REG: u32 = 1 << 9;

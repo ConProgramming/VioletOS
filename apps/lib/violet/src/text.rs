@@ -15,7 +15,7 @@ const MAX_ADVANCE_CACHE: usize = 4096;
 
 /// One font file, parsed when text in it is first drawn (parsing every outline took most of
 /// an application's start: `start:` in the log), and its rasterized glyphs.
-struct Family {
+pub(crate) struct Family {
     load: Box<dyn Fn() -> std::borrow::Cow<'static, [u8]>>,
     parsed: std::cell::OnceCell<fontdue::Font>,
     cache: RefCell<HashMap<(char, u32), Rc<Glyph>>>,
@@ -37,16 +37,6 @@ pub struct Fonts {
     regular: Rc<Family>,
     medium: Rc<Family>,
     bold: Rc<Family>,
-}
-
-fn family(bytes: &[u8]) -> Rc<Family> {
-    let owned = bytes.to_vec();
-    Rc::new(Family {
-        load: Box::new(move || std::borrow::Cow::Owned(owned.clone())),
-        parsed: Default::default(),
-        cache: RefCell::new(HashMap::new()),
-        advances: RefCell::new(HashMap::new()),
-    })
 }
 
 /// The family of a named font file, one for the whole application (the Faceplate faces and the
@@ -126,10 +116,6 @@ pub struct Face {
 }
 
 impl Face {
-    pub(crate) fn from_bytes(bytes: &[u8]) -> Face {
-        Face { family: family(bytes), size: 1.0 }
-    }
-
     /// A named font file's face, shared and parsed on first use (`family_named`).
     pub(crate) fn named(key: &'static str, load: impl Fn() -> std::borrow::Cow<'static, [u8]> + 'static) -> Face {
         Face { family: family_named(key, load), size: 1.0 }

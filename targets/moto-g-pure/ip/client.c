@@ -8,6 +8,9 @@
 #include "lwip/timeouts.h"
 #include "netif/ethernet.h"
 #include "cell_netif.h"
+#ifdef VIOLET_NATIVE_VPN
+#include "vpn_netif.h"
+#endif
 #include <string.h>
 extern int radio_l2_send(const unsigned char *, size_t),
     radio_l2_recv(unsigned char *, size_t);
@@ -41,6 +44,9 @@ static err_t send_frame(struct netif *n, struct pbuf *packet) {
   if (packet->tot_len > sizeof(frame))
     return ERR_BUF;
   u16_t len = pbuf_copy_partial(packet, frame, packet->tot_len, 0);
+#ifdef VIOLET_NATIVE_VPN
+  if (!vpn_netif_allow_wifi_frame(frame, len, 1)) return ERR_RTE;
+#endif
   return len == packet->tot_len && radio_l2_send(frame, len) == 0 ? ERR_OK
                                                                   : ERR_IF;
 }
@@ -114,6 +120,9 @@ static int serve_dhcp(const unsigned char *f, int len) {
   unsigned short c = ip_checksum(ip, 20);
   ip[10] = c >> 8; ip[11] = c;
   u[1] = 67; u[3] = 68; u[4] = ulen >> 8; u[5] = ulen;
+#ifdef VIOLET_NATIVE_VPN
+  if (vpn_netif_protected()) return 1;
+#endif
   if (radio_l2_send(r, 14 + total) != 0)
     failed = 1;
   else if (type == 3)
@@ -151,6 +160,9 @@ void station_net_poll(void) {
         failed = 1;
         break;
       }
+#ifdef VIOLET_NATIVE_VPN
+      if (!vpn_netif_allow_wifi_frame(frame, (unsigned)len, 0)) continue;
+#endif
       if (hosting && serve_dhcp(frame, len))
         continue;
       struct pbuf *p = pbuf_alloc(PBUF_RAW, (u16_t)len, PBUF_POOL);
@@ -160,6 +172,9 @@ void station_net_poll(void) {
     }
   }
   cell_netif_poll();
+#ifdef VIOLET_NATIVE_VPN
+  vpn_netif_pump();
+#endif
   if (attached || cell_netif_is_attached())
     sys_check_timeouts();
 }

@@ -2896,6 +2896,7 @@ fn main() {
         a.poll_chat_models(Instant::now());
         a.flush_pending_send();
         a.check_pending_mic_timeout(Instant::now());
+        a.tick_keys(Instant::now());
         a.sync_wakelock();
         a.poll_shield();
         a.poll_overlay_enroll();

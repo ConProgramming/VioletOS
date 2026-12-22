@@ -422,12 +422,16 @@ impl App {
         } else {
             Keyboard::default()
         };
+        // a password is taken as typed: two spaces stay two spaces
+        self.keyboard.exact = true;
         self.page = Page::Password { net, text, show: false, error };
     }
 
     /// The Enterprise page, filled in from `form` (a failed attempt) or empty.
     fn ask_sign_in(&mut self, net: Network, form: Option<Form>, error: Option<String>) {
+        // (credentials, taken as typed)
         self.keyboard = Keyboard::default();
+        self.keyboard.exact = true;
         let mut form = form.unwrap_or_default();
         form.certs = wifi::certificates();
         let authorities: Vec<usize> = (0..form.certs.len()).collect();
@@ -979,6 +983,20 @@ mod tests {
         assert!(matches!(typed_key(&net(Security::Wpa3), "pw"), Ok(Secret::Sae(None, _))));
         assert!(matches!(typed_key(&net(Security::Wpa3), ""), Err(Some(_))));
         assert!(typed_key(&net(Security::Wpa3), &"x".repeat(64)).is_err());
+    }
+
+    /// The keyboard ends a sentence at two quick spaces (#181); a password is taken as typed.
+    #[test]
+    fn two_quick_spaces_in_a_password_stay_two_spaces() {
+        let mut app = App::new();
+        app.ask_password(net(Security::Wpa2), String::new(), None);
+        for key in [Key::Char('o'), Key::Char('k'), Key::Space, Key::Space, Key::Char('x')] {
+            app.type_key(key);
+        }
+        let Page::Password { text, .. } = &app.page else { panic!("the password page") };
+        assert_eq!(text, "ok  x");
+        app.ask_sign_in(net(Security::Enterprise), None, None);
+        assert!(app.keyboard.exact, "the Enterprise sign-in's fields too");
     }
 
     #[test]

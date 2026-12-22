@@ -17,6 +17,8 @@ pub enum Key {
     Typed(char),
     Shift,
     Back,
+    /// Delete held on: the word before the caret, and the spaces after it.
+    BackWord,
     Space,
     Go,
     Page(Page),
@@ -50,6 +52,8 @@ struct Held {
     aimed: bool,
     /// When delete repeats next.
     repeat: Option<Instant>,
+    /// From when a held delete takes whole words.
+    words: Option<Instant>,
     /// It has slid off the top of the tray: nothing is written, even if it comes back.
     gone: bool,
 }
@@ -75,6 +79,10 @@ pub struct Keyboard {
     /// What rides on the tray's top edge, logical px (`carrying`): the tray travels that much
     /// further, so what stands on it comes up from under the bottom edge with it.
     carry: f32,
+    /// When the space just written was written: a second one soon after ends the sentence.
+    last_space: Option<Instant>,
+    /// Shift is on because a sentence ended, not because it was pressed: delete lets it go.
+    auto_shift: bool,
 }
 
 // The proportions (the reference's keyboard.js): the gap is a fifth of a key, rows are twice
@@ -118,6 +126,12 @@ const AIM: f32 = 6.0;
 const LINGER: Duration = Duration::from_millis(40); // (9 Dec: the iPhone's callout is gone ~40 ms after the finger)
 const REPEAT_AFTER: Duration = Duration::from_millis(400);
 const REPEAT_EVERY: Duration = Duration::from_millis(60);
+/// Delete held this long takes whole words (about twenty letters one at a time first), one
+/// every `WORD_EVERY`: slower than letters, so the eye can follow each word go.
+const WORDS_AFTER: Duration = Duration::from_millis(1600);
+const WORD_EVERY: Duration = Duration::from_millis(150);
+/// A second space within this of the first ends the sentence (a double tap's usual limit).
+const DOUBLE_SPACE: Duration = Duration::from_millis(500);
 /// The handset's touch reports one finger. A second thumb that comes down while the first
 /// is still there shows as one jump of the point: farther than this in one step is taken as
 /// a second finger (two columns of keys; no finger slides that far between two reports).
@@ -176,7 +190,9 @@ fn keys(page: Page, address: bool) -> Vec<(Key, f32, f32, f32, f32)> {
     out
 }
 
-/// Every key on the page and where it is, in device pixels.
+/// Every key on the page and where it is, in device pixels (for the tests and the Mac host's
+/// typed keys).
+#[cfg(any(test, all(target_os = "macos", violet_mac_host)))]
 fn layout(page: Page, address: bool) -> Vec<(Key, Rect)> {
     keys(page, address).into_iter().map(|(key, x, y, w, h)| (key, fp::bounds(x, y, w, h))).collect()
 }
@@ -239,6 +255,36 @@ fn meant(keys: &[(Key, f32, f32, f32, f32)], x: f32, y: f32, prior: Option<&[f32
         }
     }
     best
+}
+
+/// A second space after a word ends the sentence: "word " becomes "word. ". Only after a plain
+/// word: letters and digits, with the apostrophe and hyphen of "don't" and "well-known", and an
+/// opening bracket or quote before it. Not after punctuation, a second space, or a word with
+/// `.`, `/`, `:`, `@` or `_` in it (an address, a path, code). False, and the text untouched,
+/// where it does not apply.
+fn end_sentence(text: &mut String) -> bool {
+    let Some(before) = text.strip_suffix(' ') else { return false };
+    let word = before.rsplit(char::is_whitespace).next().unwrap_or("");
+    let word = word.trim_start_matches(['(', '[', '"', '\'', '“', '‘']);
+    let plain = word.chars().all(|c| c.is_alphanumeric() || matches!(c, '\'' | '’' | '-'));
+    if !plain || !word.chars().last().is_some_and(char::is_alphanumeric) {
+        return false;
+    }
+    // (the space is one byte, so the point goes on a character boundary)
+    text.insert(text.len() - 1, '.');
+    true
+}
+
+/// Delete held on takes the word before the caret and any spaces after it, and never more: the
+/// space before the word stays. False on text that is empty.
+fn delete_word(text: &mut String) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    let kept = text.trim_end_matches(char::is_whitespace);
+    let start = kept.char_indices().rev().find(|(_, c)| c.is_whitespace()).map_or(0, |(i, c)| i + c.len_utf8());
+    text.truncate(start);
+    true
 }
 
 // The tray rises and falls on the one movement (round 27, `glide`): x(t) = 1 − e^(−t / tau),
@@ -432,16 +478,20 @@ impl Keyboard {
         let Some(key) = self.read(x, y, &format!("{context}{written}")) else { return };
         // every key is felt as it goes down (keyboard.js: one tick on pointerdown)
         fp::feel::haptic("tick");
-        let mut held = Held { key: Some(key), from: (x, y), last: (x, y), aimed: false, repeat: None, gone: false };
+        let mut held = Held { key: Some(key), from: (x, y), last: (x, y), aimed: false, repeat: None, words: None, gone: false };
         self.pressed = Some(key);
         self.shown = None;
         match key {
-            Key::Shift => self.shift = if self.shift == Shift::Off { Shift::Once } else { Shift::Off },
+            Key::Shift => {
+                self.shift = if self.shift == Shift::Off { Shift::Once } else { Shift::Off };
+                self.auto_shift = false;
+            }
             Key::Page(page) => self.page = page,
             Key::Char(_) => self.shown = Some((key, now + Duration::from_secs(3600))),
             Key::Back => {
                 out.push(key);
                 held.repeat = Some(now + REPEAT_AFTER);
+                held.words = Some(now + WORDS_AFTER);
             }
             _ => out.push(key),
         }
@@ -452,13 +502,19 @@ impl Keyboard {
     /// the finger goes when its moment is over. Returns keys to apply, and whether the
     /// keyboard needs to be drawn again.
     pub fn tick(&mut self) -> (Vec<Key>, bool) {
-        let now = Instant::now();
+        self.tick_at(Instant::now())
+    }
+
+    /// `tick` as at `now`: an application's tests drive a held key with it, with no sleep.
+    pub fn tick_at(&mut self, now: Instant) -> (Vec<Key>, bool) {
         let mut out = Vec::new();
         let mut redraw = false;
         if let Some(held) = self.held.as_mut() {
-            while held.repeat.is_some_and(|at| at <= now) {
-                out.push(Key::Back);
-                held.repeat = held.repeat.map(|at| at + REPEAT_EVERY);
+            // letters at first, then whole words: each repeat is one or the other, by when it falls
+            while let Some(at) = held.repeat.filter(|at| *at <= now) {
+                let words = held.words.is_some_and(|from| at >= from);
+                out.push(if words { Key::BackWord } else { Key::Back });
+                held.repeat = Some(at + if words { WORD_EVERY } else { REPEAT_EVERY });
             }
         }
         if self.held.is_none() && self.shown.is_some_and(|(_, until)| until <= now) {
@@ -466,6 +522,14 @@ impl Keyboard {
             redraw = true;
         }
         (out, redraw)
+    }
+
+    /// The finger was taken away with no lift (Home's gesture, the screen lost the front): the
+    /// key under it is let go and writes nothing, and a held delete stops.
+    pub fn cancel(&mut self) {
+        self.held = None;
+        self.pressed = None;
+        self.shown = None;
     }
 
     /// When `tick` next has something to do, if it has.
@@ -477,6 +541,19 @@ impl Keyboard {
 
     /// Apply a key to the text. Returns false for a key that changed nothing.
     pub fn press(&mut self, key: Key, text: &mut String, max: usize) -> bool {
+        self.press_at(key, text, max, Instant::now())
+    }
+
+    fn press_at(&mut self, key: Key, text: &mut String, max: usize, now: Instant) -> bool {
+        // (only a space right after a space ends a sentence)
+        let last_space = if key == Key::Space { self.last_space.take() } else { None };
+        if !matches!(key, Key::Shift | Key::Page(_)) {
+            self.last_space = None;
+        }
+        // a capital the keyboard chose goes with the full stop that brought it
+        if matches!(key, Key::Back | Key::BackWord) && std::mem::take(&mut self.auto_shift) {
+            self.shift = Shift::Off;
+        }
         match key {
             Key::Char(c) => {
                 if text.len() >= max {
@@ -485,22 +562,40 @@ impl Keyboard {
                 let upper = self.page == Page::Letters && self.shift != Shift::Off;
                 text.push(if upper { c.to_ascii_uppercase() } else { c });
                 self.shift = Shift::Off;
+                self.auto_shift = false;
             }
             Key::Space => {
                 if text.len() >= max {
                     return false;
                 }
-                text.push(' ');
+                // (codes, passwords and addresses are taken as typed)
+                let sentences = !self.exact && !self.address;
+                if sentences && last_space.is_some_and(|at| now.saturating_duration_since(at) <= DOUBLE_SPACE) && end_sentence(text) {
+                    self.shift = Shift::Once;
+                    self.auto_shift = true;
+                } else {
+                    text.push(' ');
+                    self.last_space = Some(now);
+                }
             }
             Key::Typed(c) => {
                 if text.len() + c.len_utf8() > max {
                     return false;
                 }
                 text.push(c);
+                // the sentence has begun on the hardware keyboard, in its own case: the capital
+                // the full stop asked for is no longer owed to the next tap
+                if c.is_alphanumeric() && std::mem::take(&mut self.auto_shift) {
+                    self.shift = Shift::Off;
+                }
             }
             Key::Back => return text.pop().is_some(),
+            Key::BackWord => return delete_word(text),
             Key::Go => return false,
-            Key::Shift => self.shift = if self.shift == Shift::Off { Shift::Once } else { Shift::Off },
+            Key::Shift => {
+                self.shift = if self.shift == Shift::Off { Shift::Once } else { Shift::Off };
+                self.auto_shift = false;
+            }
             Key::Page(p) => self.page = p,
         }
         true
@@ -994,6 +1089,216 @@ mod tests {
         assert_eq!(keys.len(), 3, "one at once and one every 60 ms since");
         k.touch(TOUCH_UP, x, y, "");
         assert!(k.tick().0.is_empty());
+    }
+
+    /// Two spaces typed into `text` on `kb`, `apart` from each other.
+    fn two_spaces(kb: &mut Keyboard, text: &str, apart: Duration) -> String {
+        let mut s = text.to_string();
+        let t0 = Instant::now();
+        kb.press_at(Key::Space, &mut s, 256, t0);
+        kb.press_at(Key::Space, &mut s, 256, t0 + apart);
+        s
+    }
+
+    const QUICK: Duration = Duration::from_millis(200);
+
+    #[test]
+    fn two_quick_spaces_after_a_word_end_the_sentence_and_the_next_letter_is_a_capital() {
+        let mut k = Keyboard::default();
+        let mut s = two_spaces(&mut k, "hello", QUICK);
+        assert_eq!(s, "hello. ");
+        assert_eq!(k.shift, Shift::Once);
+        for key in [Key::Char('w'), Key::Char('e')] {
+            k.press(key, &mut s, 256);
+        }
+        assert_eq!(s, "hello. We", "one capital, then it lets go");
+        // the full stop ends a sentence once: a third space is a space
+        let mut k = Keyboard::default();
+        let mut s = two_spaces(&mut k, "hello", QUICK);
+        k.press(Key::Space, &mut s, 256);
+        assert_eq!(s, "hello.  ");
+    }
+
+    #[test]
+    fn two_slow_spaces_are_two_spaces() {
+        let mut k = Keyboard::default();
+        assert_eq!(two_spaces(&mut k, "hello", DOUBLE_SPACE + Duration::from_millis(1)), "hello  ");
+        assert_eq!(k.shift, Shift::Off);
+        // and at the limit it is still a double tap
+        assert_eq!(two_spaces(&mut Keyboard::default(), "hello", DOUBLE_SPACE), "hello. ");
+    }
+
+    #[test]
+    fn a_short_word_or_one_of_any_script_ends_a_sentence_too() {
+        for (text, want) in [("I", "I. "), ("ok 2", "ok 2. "), ("don't", "don't. "), ("well-known", "well-known. "), ("(café", "(café. "),
+            ("“naïve", "“naïve. "), ("日本語", "日本語. "), ("ελληνικά", "ελληνικά. "), ("line\nend", "line\nend. ")] {
+            assert_eq!(two_spaces(&mut Keyboard::default(), text, QUICK), want, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn never_after_punctuation_more_spaces_an_address_a_path_or_code() {
+        for text in ["", " ", "hi  ", "Hi!", "end.", "what?", "so,", "(aside)", "\"quoted\"", "see:", "👋", "example.com", "www.violet.io",
+            "~/src/app", "C:\\Users", "user@mail", "snake_case", "http://x", "v1.2", "-"] {
+            assert_eq!(two_spaces(&mut Keyboard::default(), text, QUICK), format!("{text}  "), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn codes_passwords_addresses_and_a_bluetooth_keyboard_are_taken_as_typed() {
+        let mut exact = Keyboard { exact: true, ..Keyboard::default() };
+        assert_eq!(two_spaces(&mut exact, "pass", QUICK), "pass  ");
+        assert_eq!(two_spaces(&mut Keyboard::address(), "find", QUICK), "find  ");
+        // a hardware keyboard has its own full stop
+        let mut k = Keyboard::default();
+        let mut s = "hello".to_string();
+        k.press(Key::Typed(' '), &mut s, 256);
+        k.press(Key::Typed(' '), &mut s, 256);
+        assert_eq!(s, "hello  ");
+    }
+
+    #[test]
+    fn anything_typed_between_the_spaces_lets_the_first_go() {
+        let t0 = Instant::now();
+        for between in [Key::Back, Key::Char('a'), Key::Typed('b'), Key::Go] {
+            let mut k = Keyboard::default();
+            let mut s = "hello".to_string();
+            k.press_at(Key::Space, &mut s, 256, t0);
+            k.press_at(between, &mut s, 256, t0);
+            let before = s.clone();
+            k.press_at(Key::Space, &mut s, 256, t0 + QUICK);
+            assert_eq!(s, format!("{before} "), "{between:?}");
+        }
+        // shift and the layer key write nothing, so the double tap goes on through them
+        let mut k = Keyboard::default();
+        let mut s = "hello".to_string();
+        for key in [Key::Space, Key::Page(Page::Numbers), Key::Page(Page::Letters), Key::Space] {
+            k.press_at(key, &mut s, 256, t0);
+        }
+        assert_eq!(s, "hello. ");
+    }
+
+    #[test]
+    fn a_letter_from_a_bluetooth_keyboard_takes_the_full_stops_capital() {
+        // (PR #353 review) two spaces tapped, a lowercase `w` on Bluetooth, an `o` tapped
+        let mut k = Keyboard::default();
+        let mut s = two_spaces(&mut k, "hello", QUICK);
+        k.press(Key::Typed('w'), &mut s, 256);
+        k.press(Key::Char('o'), &mut s, 256);
+        assert_eq!(s, "hello. wo", "the hardware letter keeps its case, the tap is not a capital");
+        // a capital on the hardware keyboard is its own too
+        let mut k = Keyboard::default();
+        let mut s = two_spaces(&mut k, "hello", QUICK);
+        for key in [Key::Typed('W'), Key::Char('e')] {
+            k.press(key, &mut s, 256);
+        }
+        assert_eq!(s, "hello. We");
+        // punctuation typed on it leaves the capital owed: `. "Hi`
+        let mut k = Keyboard::default();
+        let mut s = two_spaces(&mut k, "hello", QUICK);
+        for key in [Key::Typed('"'), Key::Char('h')] {
+            k.press(key, &mut s, 256);
+        }
+        assert_eq!(s, "hello. \"H");
+        // and a shift the writer pressed is theirs: a hardware letter does not take it
+        let mut k = Keyboard::default();
+        let mut s = String::from("a");
+        for key in [Key::Shift, Key::Typed('b'), Key::Char('c')] {
+            k.press(key, &mut s, 256);
+        }
+        assert_eq!(s, "abC");
+    }
+
+    #[test]
+    fn the_full_stop_keeps_to_the_fields_length() {
+        let mut k = Keyboard::default();
+        let mut s = "abc".to_string();
+        let t0 = Instant::now();
+        assert!(k.press_at(Key::Space, &mut s, 4, t0));
+        assert!(!k.press_at(Key::Space, &mut s, 4, t0 + QUICK), "full: nothing changes");
+        assert_eq!((s.as_str(), k.shift), ("abc ", Shift::Off));
+        let mut s = "abc".to_string();
+        k.press_at(Key::Space, &mut s, 5, t0);
+        assert!(k.press_at(Key::Space, &mut s, 5, t0 + QUICK));
+        assert_eq!(s, "abc. ");
+    }
+
+    #[test]
+    fn delete_takes_back_the_capital_the_full_stop_brought_but_not_one_pressed() {
+        let mut k = Keyboard::default();
+        let mut s = two_spaces(&mut k, "hello", QUICK);
+        assert!(k.press(Key::Back, &mut s, 256));
+        assert_eq!((s.as_str(), k.shift), ("hello.", Shift::Off));
+        // once it is let go, a shift pressed afterwards is the writer's own
+        k.press(Key::Shift, &mut s, 256);
+        k.press(Key::Back, &mut s, 256);
+        assert_eq!((s.as_str(), k.shift), ("hello", Shift::Once));
+        // and a shift pressed over the full stop's makes it theirs
+        let mut k = Keyboard::default();
+        let mut s = two_spaces(&mut k, "hello", QUICK);
+        k.press(Key::Shift, &mut s, 256);
+        k.press(Key::Shift, &mut s, 256);
+        k.press(Key::Back, &mut s, 256);
+        assert_eq!(k.shift, Shift::Once);
+    }
+
+    #[test]
+    fn a_word_is_deleted_back_to_the_space_before_it_and_never_further() {
+        for (text, want) in [("hello", ""), ("hello world", "hello "), ("hello world   ", "hello "), ("one  two", "one  "), ("   ", ""),
+            ("a", ""), ("Hi. There", "Hi. "), ("line\nnext", "line\n"), ("café crème", "café "), ("hi 👋🏽", "hi "), ("日本 語", "日本 "),
+            ("x\u{a0}y", "x\u{a0}")] {
+            let mut s = text.to_string();
+            assert!(delete_word(&mut s), "{text:?}");
+            assert_eq!(s, want, "{text:?}");
+        }
+        let mut empty = String::new();
+        assert!(!delete_word(&mut empty) && empty.is_empty());
+        assert!(!Keyboard::default().press(Key::BackWord, &mut empty, 256));
+    }
+
+    #[test]
+    fn delete_held_takes_letters_at_first_then_whole_words() {
+        let mut k = Keyboard::default();
+        let (x, y) = at(Key::Back);
+        assert_eq!(k.touch(TOUCH_DOWN, x, y, "text"), vec![Key::Back]);
+        let t0 = k.held.unwrap().repeat.unwrap() - REPEAT_AFTER;
+        // letters every 60 ms from 400 ms: twenty of them before words begin
+        let (keys, _) = k.tick_at(t0 + WORDS_AFTER - Duration::from_millis(1));
+        assert_eq!(keys, vec![Key::Back; 20]);
+        // from then on a word every 150 ms
+        let (keys, _) = k.tick_at(t0 + WORDS_AFTER + 2 * WORD_EVERY);
+        assert_eq!(keys, vec![Key::BackWord; 3]);
+        assert_eq!(k.next_tick(), Some(t0 + WORDS_AFTER + 3 * WORD_EVERY));
+        // lifted, it stops; held again, it starts with letters again
+        k.touch(TOUCH_UP, x, y, "");
+        assert!(k.tick_at(t0 + Duration::from_secs(10)).0.is_empty());
+        k.touch(TOUCH_DOWN, x, y, "text");
+        let t1 = k.held.unwrap().repeat.unwrap() - REPEAT_AFTER;
+        assert_eq!(k.tick_at(t1 + REPEAT_AFTER).0, vec![Key::Back]);
+    }
+
+    #[test]
+    fn delete_held_over_any_text_empties_it_and_stops_there() {
+        let mut k = Keyboard::default();
+        let (x, y) = at(Key::Back);
+        let mut s = String::from("Grüße aus 東京 👋🏽, the quick brown fox  jumps\nover the lazy dog. Again and again and again");
+        for key in k.touch(TOUCH_DOWN, x, y, &s) {
+            k.press(key, &mut s, 256);
+        }
+        let t0 = k.held.unwrap().repeat.unwrap() - REPEAT_AFTER;
+        let mut was = s.chars().count();
+        let mut t = t0;
+        while t < t0 + Duration::from_secs(30) {
+            t += Duration::from_millis(16);
+            for key in k.tick_at(t).0 {
+                let changed = k.press(key, &mut s, 256);
+                assert_eq!(changed, was > 0, "{key:?} at {:?}", t - t0);
+                let now = s.chars().count();
+                assert!(now < was || was == 0, "each delete takes something while there is text");
+                was = now;
+            }
+        }
+        assert!(s.is_empty());
     }
 }
 

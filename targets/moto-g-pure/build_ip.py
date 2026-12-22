@@ -17,19 +17,24 @@ def objects(repo, out, common):
     dest = out / "lwip"
     dest.mkdir(exist_ok=True)
     flag_strs = set(map(str, common))
-    fogona = out.name.startswith("fogona") or "-DFOGONA_CELL_IPV6" in flag_strs or "-DVIOLET_CELL_IPV6" in flag_strs
+    fogona_wide = "-DVIOLET_FOGONA_WIDE_SOCKETS" in flag_strs
+    fogona = fogona_wide or out.name.startswith("fogona") or "-DFOGONA_CELL_IPV6" in flag_strs or "-DVIOLET_CELL_IPV6" in flag_strs
+    native_vpn = fogona_wide and "--target=aarch64-none-elf" in flag_strs
     flags = [*common, android_target(common), "-I", port, "-I", root / "include", "-I", root]
     if fogona and "-DFOGONA_CELL_IPV6" not in flag_strs:
         flags.append("-DFOGONA_CELL_IPV6")
+    if native_vpn:
+        flags.append("-DVIOLET_NATIVE_VPN")
     if "--target=aarch64-none-elf" in flag_strs and not any(str(f).startswith("-DMEM_ALIGNMENT=") for f in flags):
         flags.append("-DMEM_ALIGNMENT=8")
-    files = sources(root, port, ipv6=fogona)
+    files = sources(root, port, ipv6=fogona, native_vpn=native_vpn)
     deps = [
         Path(__file__),
         port / "arch/cc.h",
         port / "lwipopts.h",
         port / "cell_netif.h",
         port / "clat464.h",
+        port / "vpn_netif.h",
     ]
     def compile(src):
         obj = dest / (src.stem + ".o")
@@ -40,7 +45,7 @@ def objects(repo, out, common):
         return list(pool.map(compile, files))
 
 
-def sources(root, port, ipv6=False):
+def sources(root, port, ipv6=False, native_vpn=False):
     names = """
         core/init core/def core/inet_chksum core/ip core/mem core/memp
         core/netif core/pbuf core/sys core/tcp core/tcp_in core/tcp_out core/timeouts core/udp
@@ -56,4 +61,4 @@ def sources(root, port, ipv6=False):
         port / "sockets.c",
         port / "cell_netif.c",
         port / "clat464.c",
-    ]
+    ] + ([port / "vpn_netif.c"] if native_vpn else [])
