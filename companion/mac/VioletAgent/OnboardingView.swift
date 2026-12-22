@@ -26,6 +26,7 @@ enum ShellRequest: Equatable {
 final class ShellRouter: ObservableObject {
     static let shared = ShellRouter()
     @Published var pending: ShellRequest?
+    @Published var previewOnly = OnboardingLaunch.previewOnly(CommandLine.arguments)
     /// Settings opens on Models (read as the page is made), and turns to it when already open
     var openModels = false
     @Published var modelsAsked = 0

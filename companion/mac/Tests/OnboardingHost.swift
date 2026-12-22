@@ -37,6 +37,9 @@ struct OnboardingHost {
         check(OnboardingLaunch.decide(record: nil, signals: ExistingSignals(macChat: true), arguments: [], fresh: false) == .migrate, "an earlier chat is an existing user")
         check(OnboardingLaunch.decide(record: nil, signals: ExistingSignals(chatGPTSignedIn: true), arguments: [], fresh: false) == .migrate, "a ChatGPT sign-in is an existing user")
         check(OnboardingLaunch.decide(record: nil, signals: nobody, arguments: ["app", "--preview", "home"], fresh: false) == .skip, "previews skip setup")
+        check(OnboardingLaunch.decide(record: nil, signals: nobody, arguments: ["app", "--preview-only"], fresh: false) == .skip, "live Preview-only launch skips setup")
+        check(OnboardingLaunch.previewOnly(["app", "--preview-only"]), "Preview-only requests the compact layout")
+        check(!OnboardingLaunch.previewOnly(["app", "--emulator"]), "ordinary emulator launches retain their layout")
         check(OnboardingLaunch.decide(record: done, signals: ExistingSignals(savedPhones: 2), arguments: [], fresh: true) == .show, "the fixture shows it whatever is on disk")
         check(OnboardingRecord.existingUser.path == nil && OnboardingRecord.existingUser.done, "an existing user has nothing chosen and nothing gated")
 

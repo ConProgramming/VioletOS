@@ -354,7 +354,8 @@ struct AgentShell<PhonePage: View>: View {
                 // on Violet phone the phone is the page itself, so the panel slides away; back on Agent it slides in
                 ZStack {
                     if panelShown {
-                        PhonePanel(emulator: Emulator.shared, close: hidePhone, pair: { tab = .phone })
+                        PhonePanel(emulator: Emulator.shared, close: hidePhone, pair: { tab = .phone },
+                                   compact: { router.previewOnly = true })
                             .id(stamp)
                             .transition(.move(edge: .trailing).combined(with: .opacity))
                     }

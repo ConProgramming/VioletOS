@@ -16,6 +16,8 @@ See [the release guide](UPDATER.md) to assemble a distributable app with its own
 
 ## The window
 
+Pass `--preview-only` to launch directly in compact Preview. The Preview menu also offers Hide chat, and its Show chat control restores the main window. These actions do not change saved sidebar visibility.
+
 The window is your agent ([Sidebar.swift](VioletAgent/Sidebar.swift), [AgentView.swift](VioletAgent/AgentView.swift), [Composer.swift](VioletAgent/Composer.swift)), in a look drawn from references measured with extract-taste ([taste](taste): apple.com, 1x.tech/neo, truffle.net, gentle.systems, the ChatGPT iPhone app) and from ChatGPT's Mac app read with REA ([taste/chatgpt-study.md](taste/chatgpt-study.md)). The values are in [Style.swift](VioletAgent/Style.swift).
 
 - **The window** has the Mac's own close, minimise and zoom buttons, set in from the corner in a 52-point bar, and the rounder corners the Mac gives a window with a toolbar (an empty unified toolbar under a hidden title, as ChatGPT's and Codex's windows have: `WindowChrome` in Style.swift).

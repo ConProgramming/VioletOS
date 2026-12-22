@@ -10,13 +10,21 @@ struct AgentWindow: View {
     @State private var pairing = false
     @AppStorage("appearance") private var appearance: Appearance = .system
     @ObservedObject private var onboarding = AppDelegate.shared.onboarding
+    @ObservedObject private var router = ShellRouter.shared
 
     /// The active conversation is scoped to this instance’s selected phone or emulator.
     private var phone: PairedPhone? { host.shownPhone }
 
     var body: some View {
         Group {
-            if onboarding.needed {
+            if router.previewOnly && !onboarding.needed {
+                PhonePanel(emulator: Emulator.shared, close: { router.previewOnly = false },
+                           pair: { router.previewOnly = false; router.pending = .violetTab },
+                           showChat: true)
+                    .padding(.top, 40)
+                    .background(Violet.side)
+                    .background(WindowChrome())
+            } else if onboarding.needed {
                 // first run: which models to use, before anything else (never a phone)
                 OnboardingView(onboarding: onboarding, chat: .shared, host: host)
             } else if let phone, let model = host.tenants[phone.key] {
@@ -30,7 +38,8 @@ struct AgentWindow: View {
                 MacConversation(chat: .shared, pair: { pairing = true })
             }
         }
-        .frame(minWidth: 760, minHeight: 560)
+        .frame(minWidth: router.previewOnly && !onboarding.needed ? 340 : 760,
+               maxWidth: router.previewOnly && !onboarding.needed ? 340 : .infinity, minHeight: 560)
         .ignoresSafeArea()
         .modifier(WhatsNewPresentation(controller: host.whatsNew, onboarding: onboarding.needed, pairing: pairing))
         .preferredColorScheme(appearance.scheme)
