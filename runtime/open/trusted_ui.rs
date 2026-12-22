@@ -184,6 +184,31 @@ fn st() -> &'static mut State {
 pub(super) fn call(m: Message) -> Message {
     let r = m.call(sys::SLOT_DISPLAY);
     st().word = r.value;
+    // Every SYNC consumes Display events, including the immediate screen-off call.
+    if m.key == SCREEN_SYNC && r.op == OK && r.arg & EV_PROMPT_GONE != 0 {
+        let gone = u32::from_le_bytes(r.data[16..20].try_into().unwrap());
+        if gone != 0 {
+            // A withdrawn question has no answer to save in /data/.grants.
+            let s = st();
+            if s.asked.is_some_and(|(pid, _)| pid == gone) {
+                s.asked = None;
+                s.consent.cancel(gone);
+            }
+            if s.screen_prompt.as_ref().is_some_and(|(pid, _, _)| *pid == gone) {
+                s.screen_prompt = None;
+            }
+            if s.enroll_prompt.as_ref().is_some_and(|(pid, _, _)| *pid == gone) {
+                s.enroll_prompt = None;
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let bt = super::btlink::service();
+                if bt.prompt.up(gone) {
+                    bt.prompt.refused(&mut bt.host);
+                }
+            }
+        }
+    }
     r
 }
 

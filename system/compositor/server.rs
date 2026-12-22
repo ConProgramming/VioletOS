@@ -668,6 +668,15 @@ struct SystemAsk {
     stage: SystemStage,
 }
 
+/// The final frame without the trusted question must reach the panel before
+/// normal app input or the cable can become active.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AskRetire {
+    Idle,
+    Painted,
+    Submitted,
+}
+
 pub struct Display {
     pub comp: Compositor,
     pub ui: Ui,
@@ -726,7 +735,7 @@ pub struct Display {
     page_tone: Option<(u32, u32)>,
     /// The Open Runtime's contact Display cancelled under it (the pour covering its rows): a lift
     /// owed to it (marked cancelled) before any report of a new one.
-    lift_owed: bool,
+    lift_owed: Option<(i32, i32)>,
     /// A frame was handed over since the agent's page came in front (or since the runtime was
     /// told to bring it, `agent_asked`: its refresh may come before it says so).
     page_handed: bool,
@@ -741,6 +750,11 @@ pub struct Display {
     drop_top: bool,
     /// What the Open Runtime said of the next prompt besides its title (SCREEN_PROMPT_WHY).
     pub words: trusted::Words,
+    /// A question has been fully painted, then its flip has retired; no tap counts before this.
+    prompt_painted: bool,
+    prompt_armed: bool,
+    /// A question lost its context without an answer; reported separately from the user's answer.
+    cancelled_prompt: u32,
     /// (9 Dec) The agent's key stands at the foot of Home and Home is in front (SYNC tail[7] bit
     /// 2): no droplet there.
     key_home: bool,
@@ -770,6 +784,7 @@ pub struct Display {
     /// and, once answered, when it began to go (`ask_frame` draws it on its way out).
     ask_last: Option<(Option<trusted::Ask>, bool, bool)>,
     ask_out_ns: u64,
+    ask_retire: AskRetire,
     /// Seconds of back-off last drawn.
     wait: u64,
     /// For the Open Runtime's next SYNC: EV_* bits, and the pid answered.
@@ -868,13 +883,16 @@ impl Display {
             px_ps: 4_000,
             row_ns: 1_000,
             page_tone: None,
-            lift_owed: false,
+            lift_owed: None,
             page_handed: false,
             agent_asked: false,
             front_since: 0,
             droplet_cover: false,
             drop_top: false,
             words: trusted::Words::NONE,
+            prompt_painted: false,
+            prompt_armed: false,
+            cancelled_prompt: 0,
             key_home: false,
             agent_was_front: false,
             counts: (0, 0),
@@ -889,6 +907,7 @@ impl Display {
             ask_drawn: 0,
             ask_last: None,
             ask_out_ns: 0,
+            ask_retire: AskRetire::Idle,
             wait: 0,
             events: 0,
             answered: 0,
@@ -963,6 +982,11 @@ impl Display {
         let mode = self.ui.underlying_mode();
         let grant_prompt = operation == SNAPSHOT_ASK_GRANT;
         let approved = operation == SNAPSHOT_BEGIN_GRANTED;
+        // A full-display share may freeze a settled question and put its own confirmation
+        // over it. Never capture a question still coming in, or its outgoing sheet.
+        if self.question_closing() || (mode == Mode::Prompt && !self.prompt_armed) {
+            return Message::error(BUSY);
+        }
         if grant_prompt && (mode != Mode::App || self.front_pid != requester) {
             return Message::error(DENIED);
         }
@@ -1026,6 +1050,7 @@ impl Display {
         };
         if !approved {
             self.ui.snapshot_prompt = true;
+            self.reset_question_paint(now, mode == Mode::Prompt);
             self.band_handed = false;
             self.band_press = None;
             self.dirty = true;
@@ -1123,12 +1148,33 @@ impl Display {
         self.ui.snapshot_prompt = false;
         if self.comp.scene.front() == OPEN {
             self.focused = false;
-            self.comp.scene.set_band(0);
+            self.settle(hw, now);
         }
+        self.comp.scene.set_band(0);
+        self.comp.scene.set_under(false);
         self.comp.scene.set_power(true);
-        match self.comp.present_classic(hw, m.value, first, end) {
+        // If a classic app replaces a question on the glass, its first
+        // present must replace the whole sheet, even if its damage was partial.
+        let replacing_question = self.question_closing() && self.ui.mode() == Mode::App;
+        if replacing_question && !hw.scanout_pair_ready() {
+            return Message::error(BUSY);
+        }
+        let (first, end) = if replacing_question { (0, super::display::CLASSIC_H as u32) } else { (first, end) };
+        match self.comp.present_classic_with(hw, m.value, first, end, ui::idle_trust_row) {
             Ok(_) => {
+                let cue = Rect::new(trusted::TRUST_RING_X - trusted::TRUST_RING_GUARD_RADIUS,
+                    trusted::TRUST_RING_TOP, trusted::TRUST_RING_X + trusted::TRUST_RING_GUARD_RADIUS,
+                    trusted::TRUST_RING_BOTTOM);
+                // Partial classic presents may not touch the cue. It still belongs to Display,
+                // while any presented row already had its reserved pixels masked before copy.
+                ui::trust_ring(&mut Pen::new(hw, cue), false);
+                hw.clean(cue.y0, cue.y1);
+                hw.scanout_wrote(cue);
                 hw.scanout_commit();
+                if replacing_question {
+                    self.ask_out_ns = 0;
+                    self.ask_retire = AskRetire::Submitted;
+                }
                 Message::result(0)
             }
             Err(_) => Message::error(INVALID),
@@ -1144,6 +1190,8 @@ impl Display {
         if self.idle(now) {
             self.settle(hw, now);
         }
+        self.finish_ask_retire(hw);
+        self.arm_painted_prompt(hw);
         // Reading a frozen image does not drive animation or touch handling.
         if m.key == SCREEN_SNAPSHOT && m.value == SNAPSHOT_READ {
             let mut r = self.snapshot_request(hw, &m, now);
@@ -1157,12 +1205,13 @@ impl Display {
             SCREEN_BACK => {
                 // A surface that waited too long for the end of the panel's
                 // frame goes on the layer now (no interrupt came).
-                self.comp.frame_done(hw, true);
+                self.poll_frame(hw);
                 Message::result(0)
             }
             SCREEN_TOUCH => self.touches(hw, &m, now),
             SCREEN_TOUCH_SLOTS => self.touch_slots(),
             SCREEN_PASSCODE => self.passcode(hw, &m),
+            SCREEN_PROMPT | SCREEN_PROMPT_WHY if m.op != EXECUTE => Message::error(INVALID),
             SCREEN_PROMPT if trusted::is_system_cap(m.value) => match self.ask_system(hw, m.arg, m.value) {
                 Ok(()) => Message::result(0),
                 Err(why) => Message::error(why),
@@ -1170,7 +1219,22 @@ impl Display {
             SCREEN_PROMPT => {
                 let ok = if m.value == 0 {
                     self.withdraw(m.arg);
+                    // The Runtime is explicitly abandoning this question. An
+                    // uncollected answer or dismissal must go with it, before
+                    // any later question can reuse the same PID.
+                    if m.arg == 0 || self.answered == m.arg {
+                        self.events &= !(EV_ANSWER | EV_ALLOW);
+                        self.answered = 0;
+                    }
+                    if m.arg == 0 || self.cancelled_prompt == m.arg {
+                        self.events &= !EV_PROMPT_GONE;
+                        self.cancelled_prompt = 0;
+                    }
                     true
+                } else if !self.focused || self.off || self.ui.snapshot_prompt || self.question_closing()
+                    || self.prompt_response_pending()
+                {
+                    false
                 } else if m.value == trusted::CAP_PAIR && self.pair_by != OPEN {
                     // The Bluetooth service asks for its own pairings: a
                     // pairing prompt from the Open Runtime is a forgery.
@@ -1219,6 +1283,7 @@ impl Display {
                             && self.focused
                             && !self.off
                             && self.ui.mode() == Mode::App
+                            && !self.question_closing()
                     });
                     if ok {
                         if self.screen_share.is_some_and(|s| s.one_shot) {
@@ -1294,6 +1359,7 @@ impl Display {
             r.data[4..8].copy_from_slice(&core::mem::take(&mut self.print_most_us).to_le_bytes());
             r.data[8..12].copy_from_slice(&core::mem::take(&mut self.prints).to_le_bytes());
             r.data[12..16].copy_from_slice(&self.print_us.to_le_bytes());
+            r.data[16..20].copy_from_slice(&core::mem::take(&mut self.cancelled_prompt).to_le_bytes());
         }
         if m.key == SCREEN_LIP && r.op == OK {
             // the print this hold asked for, if it asked for one at once (µs), and the most since
@@ -1308,7 +1374,8 @@ impl Display {
     /// The state word every answer to the Open Runtime carries.
     pub fn state(&mut self, hw: &mut impl Board) -> u32 {
         let p = &self.ui.pass;
-        self.ui.mode() as u32
+        let mode = if self.focused && self.question_closing() { Mode::Prompt } else { self.ui.mode() };
+        mode as u32
             | (p.locked as u32) * ST_LOCKED
             | (p.opened as u32) * ST_OPENED
             | (p.is_set() as u32) * ST_PIN_SET
@@ -1328,11 +1395,11 @@ impl Display {
     /// of the system covers its rows (not a key of the lock screen or the
     /// pad). Held when an overlay goes, it is told so in that answer.
     fn client_down(&self) -> bool {
-        (self.down || self.client_any_down) && self.focused && self.ui.mode() == Mode::App
+        (self.down || self.client_any_down) && self.focused && self.ui.mode() == Mode::App && !self.comp.scene.covered()
     }
 
     fn client_multi(&self) -> bool {
-        self.mt_dirty && self.focused && self.ui.mode() == Mode::App
+        self.mt_dirty && self.focused && self.ui.mode() == Mode::App && !self.comp.scene.covered()
     }
 
     /// The idle lock: no touch for trusted::AUTO_LOCK_NS. Run on every
@@ -1357,14 +1424,29 @@ impl Display {
             return;
         }
         let _ = self.idle(now);
-        if self.ui.mode() != Mode::App {
+        self.finish_ask_retire(hw);
+        self.arm_painted_prompt(hw);
+        if self.ui.mode() != Mode::App || self.question_closing() {
             self.system_touches(hw, now);
         }
         self.work(hw, now);
         self.check_fp(hw, now);
-        self.comp.frame_done(hw, true);
+        self.poll_frame(hw);
         self.settle(hw, now);
         self.commit(hw);
+    }
+
+    fn poll_frame(&mut self, hw: &mut impl Board) {
+        if self.ui.mode() == Mode::Prompt || self.question_closing() {
+            // The ordinary frame timeout assumes that a missed interrupt
+            // meant the flip happened. For a question, only a confirmed
+            // hardware latch may arm its controls or release its coverage.
+            if hw.scanout_poll_hw() {
+                self.comp.frame_done(hw, false);
+            }
+        } else {
+            self.comp.frame_done(hw, true);
+        }
     }
 
     // A Home/Agent swap changes what the opaque part of the liquid hides.
@@ -1381,6 +1463,64 @@ impl Display {
             self.comp.pair_overlay = false;
         }
         hw.scanout_commit();
+        if self.ask_retire == AskRetire::Painted {
+            self.ask_retire = AskRetire::Submitted;
+        }
+        self.finish_ask_retire(hw);
+        self.arm_painted_prompt(hw);
+    }
+
+    fn question_closing(&self) -> bool {
+        self.ask_out_ns != 0 || self.ask_retire != AskRetire::Idle
+    }
+
+    /// One Open Runtime answer slot carries a PID, not a question ID.
+    /// Do not start another question until SYNC consumes the prior response.
+    fn prompt_response_pending(&self) -> bool {
+        self.events & (EV_ANSWER | EV_PROMPT_GONE) != 0
+    }
+
+    fn finish_ask_retire(&mut self, hw: &mut impl Board) {
+        if self.ask_retire != AskRetire::Submitted || !hw.scanout_pair_ready()
+            || !self.focused || self.off || self.ui.mode() != Mode::App
+        {
+            return;
+        }
+        self.ask_retire = AskRetire::Idle;
+        self.comp.scene.set_cover(self.droplet_cover);
+        self.comp.scene.damage.add(Rect::new(0, 0, W, H));
+        self.drawn_band = None;
+        self.band_dirty = true;
+        self.dirty = true;
+    }
+
+    /// The underlying Mode can stay Prompt while an authorized screenshot confirmation replaces
+    /// a question, or returns to it. Treat each visible sheet as a fresh question.
+    fn reset_question_paint(&mut self, now: u64, nested: bool) {
+        self.prompt_painted = false;
+        self.prompt_armed = false;
+        self.ui.arm(now, self.down);
+        if nested && self.ui.studio && cfg!(band_over_app) {
+            // Recompose the card over the app's surface, not over a previous trusted card.
+            self.ask_ns = 1;
+            self.ask_drawn = 0;
+            self.ask_last = None;
+        }
+        self.dirty = true;
+    }
+
+    /// Once the question is fully painted and its swap no longer pending, start the
+    /// quiet interval. A delayed display flip must never arm an unseen button.
+    fn arm_painted_prompt(&mut self, hw: &mut impl Board) {
+        if self.prompt_painted && !self.prompt_armed && self.ui.mode() == Mode::Prompt
+            && self.focused && !self.off && hw.scanout_pair_ready()
+        {
+            self.prompt_armed = true;
+            self.ui.arm(hw.now_ns(), self.down);
+            if self.ui.snapshot_prompt {
+                self.snapshot.armed = true;
+            }
+        }
     }
 
     /// Touch signalled a report in its ring (handset). True: the Open
@@ -1389,7 +1529,7 @@ impl Display {
     /// starts Display, which then routes them). Otherwise Display reads
     /// them itself.
     pub fn touch_arrived(&mut self, hw: &mut impl Board) -> bool {
-        if !self.started || self.ui.mode() == Mode::App {
+        if !self.started || (self.ui.mode() == Mode::App && !self.question_closing()) {
             return true;
         }
         self.tick(hw);
@@ -1411,7 +1551,7 @@ impl Display {
         if !self.started {
             return None;
         }
-        let covered = self.ui.mode() != Mode::App && self.focused && !self.off;
+        let covered = (self.ui.mode() != Mode::App || self.question_closing()) && self.focused && !self.off;
         let mut ms = None;
         let mut at = |m: u32| ms = Some(ms.map_or(m, |n: u32| n.min(m)));
         if self.ui.pass.busy() {
@@ -1427,9 +1567,12 @@ impl Display {
             let poll = if self.fp_armed(now) { FP_POLL_MS } else { COVERED_RING_MS };
             at(if ring { poll } else { COVERED_SAMPLE_MS.min(poll) });
             // Studio's question coming in: back at the next panel frame (or when the beam lets it)
-            if self.ask_ns != 0 {
+            if self.ask_ns != 0 || self.ask_out_ns != 0 {
                 let next = if self.print_at > now { self.print_at } else { self.ask_drawn + self.pace.period };
                 at((next.saturating_sub(now).div_ceil(1_000_000) as u32).clamp(1, ISLAND_ANIM_MS));
+            }
+            if self.ask_retire != AskRetire::Idle {
+                at(ISLAND_ANIM_MS);
             }
         } else if self.focused && !self.off && self.voice.animating() {
             at(VOICE_ANIM_MS);
@@ -1467,9 +1610,6 @@ impl Display {
     /// all the system's (the scene routes nothing to a covered client).
     fn system_touches(&mut self, hw: &mut impl Board, now: u64) {
         self.clear_client_mt();
-        if self.ui.snapshot_prompt && !hw.scanout_ready() {
-            self.ui.arm(now, self.down);
-        }
         for _ in 0..4 * TOUCH_REPORTS {
             let Some((x, y, down)) = hw.ring_next() else { break };
             self.sampled = Some((x, y, down));
@@ -1530,6 +1670,7 @@ impl Display {
             self.settle(hw, now);
         }
         let r = match m.key {
+            SCREEN_PROMPT if m.op != EXECUTE => Message::error(INVALID),
             SCREEN_PROMPT if m.value == 0 => {
                 self.ui.withdraw_by(BLUETOOTH);
                 self.bt_state = 0;
@@ -1539,7 +1680,7 @@ impl Display {
                 let name = m.text();
                 let mut ask = Ask::pair(self.front_pid, &name[..TITLE], &name[24..30], name[30]);
                 ask.by = BLUETOOTH;
-                if !self.pairing_allowed() {
+                if !self.pairing_allowed() || self.ui.snapshot_prompt || self.question_closing() {
                     Message::error(DENIED)
                 } else if self.ui.prompt.is_some_and(|p| p.by != BLUETOOTH) {
                     // A consent prompt is up: the pairing waits for it.
@@ -1599,7 +1740,7 @@ impl Display {
         self.key_home = m.tail[7] & 4 != 0;
         // (never while a prompt or the screenshot's confirmation is up: its keys stay where
         // they were drawn)
-        if self.ui.prompt.is_none() && !self.ui.snapshot_prompt {
+        if self.ui.prompt.is_none() && !self.ui.snapshot_prompt && !self.question_closing() {
             // (Studio's prompts are only in the phone's Display: elsewhere the plain ones, and their keys)
             self.ui.studio = m.tail[7] & 2 != 0 && cfg!(band_over_app);
         }
@@ -1626,6 +1767,9 @@ impl Display {
         // A built-in app's gesture in progress is cancelled (it is not in front).
         let _ = self.comp.scene.set_front(OPEN, 1, 1);
         self.comp.scene.set_band(BAND_H);
+        if self.question_closing() {
+            self.comp.scene.set_cover(true);
+        }
         // Everything of ours again: the client's rows from the surface, the
         // band and the overlay (drawn in `settle`).
         self.comp.scene.damage.add(Rect::new(0, 0, W, H));
@@ -1802,8 +1946,7 @@ impl Display {
         // the contact Display cancelled under it ends before anything else is said (swipe
         // recognition 9: else the runtime holds a finger that lifted long ago, and the next
         // press reads as its move, so a swipe from the bottom edge is not seen)
-        if core::mem::take(&mut self.lift_owed) {
-            let (x, y) = self.last_xy;
+        if let Some((x, y)) = self.lift_owed.take() {
             push(x, y, false, REPORT_CANCELLED, 0, &mut n);
         }
         // (a press on the band may be handed over: room for it and the move that hands it)
@@ -1868,6 +2011,12 @@ impl Display {
         // hold on the gesture ends too: its press was the system's when it came down, and a
         // grab left behind swallowed the next tap)
         if self.band_handed {
+            if self.comp.scene.covered() || self.ui.mode() != Mode::App || !self.focused {
+                self.band_handed = false;
+                self.band_down = None;
+                self.comp.scene.route(x, y, false, false, false);
+                return None;
+            }
             self.band_handed = down;
             if !down {
                 self.comp.scene.route(x, y, false, false, false);
@@ -1898,6 +2047,9 @@ impl Display {
     /// on the band (held a second, it goes Home; short tap on left/right ear
     /// controls the voice session).
     fn system_touch(&mut self, x: i32, y: i32, down: bool, now: u64) {
+        if self.question_closing() || (self.ui.mode() == Mode::Prompt && !self.prompt_armed) {
+            return;
+        }
         if self.ui.snapshot_prompt {
             if self.snapshot.state == SnapshotState::Waiting && self.snapshot.armed && now < self.snapshot.until {
                 if let Some(button) = self.ui.taps.touch(trusted::snapshot_hit(x, y, self.ui.studio), down, now) {
@@ -2116,7 +2268,9 @@ impl Display {
     /// is for that manifest alone. DENIED: not now
     /// (locked, asleep, another prompt or the pad is up); INVALID: Storage holds nothing to ask about.
     fn ask_system(&mut self, hw: &mut impl Board, pid: u32, cap: u32) -> Result<(), u32> {
-        if pid == 0 || !self.focused || self.off || self.system.is_some() || self.ui.mode() != Mode::App {
+        if pid == 0 || !self.focused || self.off || self.system.is_some()
+            || self.ui.mode() != Mode::App || self.question_closing() || self.prompt_response_pending()
+        {
             return Err(DENIED);
         }
         let (ask, manifest) = if cap == trusted::CAP_USB {
@@ -2154,11 +2308,6 @@ impl Display {
             return Err(DENIED);
         }
         self.system = Some(SystemAsk { pid, cap, manifest, stage: SystemStage::Asked });
-        // The answer to the prompt before, not collected yet, is not this one's.
-        if self.answered == pid {
-            self.answered = 0;
-            self.events &= !(EV_ANSWER | EV_ALLOW);
-        }
         Ok(())
     }
 
@@ -2245,7 +2394,7 @@ impl Display {
     fn usb_private_now(&self) -> bool {
         // (a question of Studio's is there until it has gone down under the foot; what was there
         // when a built-in app took the front stays until we draw again)
-        self.ui.mode() != Mode::App || self.ask_out_ns != 0 || (self.usb_private && !self.focused && !self.off)
+        self.ui.mode() != Mode::App || self.question_closing() || (self.usb_private && !self.focused && !self.off)
     }
 
     /// Say what the cable may do now (protocol.rs USB_*). Called before anything is drawn, so a
@@ -2278,8 +2427,7 @@ impl Display {
         }
         if self.ui.snapshot_prompt && self.snapshot.state != SnapshotState::Waiting {
             self.ui.snapshot_prompt = false;
-            self.ui.arm(now, self.down);
-            self.dirty = true;
+            self.reset_question_paint(now, self.ui.underlying_mode() == Mode::Prompt);
         }
         if let Some((pid, allow)) = self.ui.answer.take() {
             let cap = self.ui.answer_cap;
@@ -2300,22 +2448,40 @@ impl Display {
                         self.revoke_screen_share(false);
                     }
                 }
-                self.events |= EV_ANSWER | if allow { EV_ALLOW } else { 0 };
+                self.events = self.events & !EV_ALLOW | EV_ANSWER | if allow { EV_ALLOW } else { 0 };
                 self.answered = pid;
             }
         }
         self.settle_system(hw);
+        if let Some(p) = self.ui.prompt.filter(|p| p.by == 0 && !trusted::is_system_cap(p.cap)) {
+            if !self.focused || self.off || self.ui.pass.locked || self.ui.pass.step.is_some()
+                || (trusted::is_screen_share_cap(p.cap) && !self.screen_share_prompt_allowed(p.pid))
+            {
+                self.ui.withdraw(p.pid);
+                self.cancelled_prompt = p.pid;
+                self.events |= EV_PROMPT_GONE;
+            }
+        }
+        if !self.focused || self.off {
+            if self.question_closing() {
+                // A temporary focus loss can race with the final hardware
+                // flip. Keep the closing gate for the next foreground app.
+                // A power-off blank may also be pending. When there is no
+                // passcode screen to take over, require a fresh replacement
+                // on wake before exposing app input again.
+                if self.off {
+                    self.ask_out_ns = if self.ui.mode() == Mode::App { now.max(1) } else { 0 };
+                    self.ask_retire = AskRetire::Idle;
+                }
+                self.comp.scene.set_cover(self.ui.mode() != Mode::App || self.droplet_cover);
+            }
+            self.ask_last = None;
+        }
         // The Bluetooth service's prompt goes when its app leaves the front,
         // the phone locks, the pad comes up or the screen goes off.
         if self.ui.prompt.is_some_and(|p| p.by == BLUETOOTH) && !self.pairing_allowed() {
             self.ui.withdraw_by(BLUETOOTH);
             self.bt_state = PROMPT_GONE;
-        }
-        // Screen-share prompts stay bound to the foreground app while unlocked and awake.
-        if let Some(p) = self.ui.prompt.filter(|p| p.by == 0 && trusted::is_screen_share_cap(p.cap)) {
-            if !self.screen_share_prompt_allowed(p.pid) {
-                self.ui.withdraw(p.pid);
-            }
         }
         // Screen share never survives lock, passcode entry, screen off, or focus loss.
         if self.ui.pass.locked || self.ui.pass.step.is_some() || self.off || !self.focused {
@@ -2331,7 +2497,14 @@ impl Display {
             // Covered, the client's gesture in progress reaches no one; the
             // client's rows come back from its surface when the cover goes.
             self.comp.scene.set_cover(mode != Mode::App);
-            // Armed from now, when it is drawn: nothing counted before this.
+            if mode != Mode::App && self.band_handed {
+                self.lift_owed = Some(self.last_xy);
+            }
+            self.band_handed = false;
+            self.band_down = None;
+            self.prompt_painted = false;
+            self.prompt_armed = false;
+            // A question arms only after its full paint and swap; other trusted UI retains its timing.
             self.ui.arm(now, self.down || self.ui.taps.held);
             self.dirty = true;
             self.clear = mode == Mode::Prompt && from != Mode::App && !self.ui.snapshot_prompt;
@@ -2341,8 +2514,11 @@ impl Display {
             self.ask_ns = if self.scrim && self.ui.studio && cfg!(band_over_app) { now.max(1) } else { 0 };
             self.ask_drawn = 0;
             // answered over the app: the question goes on its own way out (`ask_frame`), from where it stood
-            self.ask_out_ns = if from == Mode::Prompt && mode == Mode::App && self.ui.studio && cfg!(band_over_app) && self.ask_last.is_some() { now.max(1) } else { 0 };
-            if self.ask_out_ns != 0 {
+            // Even an unanimated question needs the replacement frame to
+            // retire before granting the client another gesture.
+            self.ask_retire = AskRetire::Idle;
+            self.ask_out_ns = if from == Mode::Prompt && mode == Mode::App { now.max(1) } else { 0 };
+            if self.focused && self.question_closing() {
                 self.comp.scene.set_cover(true);
             }
             self.band_press = None;
@@ -2355,7 +2531,11 @@ impl Display {
         // The band over the app (the owner, 3 December: "it should flow beyond that, at the whole
         // screen"): on a board whose app rows are copied, or with alpha-blended `DMA0`, the app has
         // every row, and the band is the time, charge, and lamps over its pixels. System UI keeps its own band.
-        self.over_app = cfg!(band_over_app) && mode == Mode::App && (!hw.has_open_layer() || hw.open_layer_alpha());
+        // When focus is lost the alpha app layer may be copied into
+        // scanout before the next classic client presents. Its pixels must
+        // stop below the trusted band on that transition as well.
+        self.over_app = cfg!(band_over_app) && self.focused && !self.off
+            && mode == Mode::App && (!hw.has_open_layer() || hw.open_layer_alpha());
         self.comp.scene.set_band(BAND_H);
         self.comp.scene.set_under(self.over_app);
         self.comp.top_rows = if self.over_app && self.voice.active && self.voice.style == ui::VoiceStyle::Edge {
@@ -2398,8 +2578,8 @@ impl Display {
         // The hardware layer (planes.rs) off before system UI is drawn under
         // it, and while the Open Runtime is not in front or the screen is
         // off; on again once the client's rows are its own.
-        self.comp.sync_layer(hw, if self.focused && !self.off && self.ask_out_ns == 0 { OPEN } else { 0 });
-        if !self.over_app || !hw.open_layer_alpha() || self.comp.layer.is_none() || self.ask_out_ns != 0 {
+        self.comp.sync_layer(hw, if self.focused && !self.off && !self.question_closing() { OPEN } else { 0 });
+        if !self.over_app || !hw.open_layer_alpha() || self.comp.layer.is_none() || self.question_closing() {
             self.alpha_band_live = false;
         }
         self.draw(hw, mode, now);
@@ -2553,8 +2733,13 @@ impl Display {
                 self.drop_force = true;
             }
             // covered, the app's contact under it reaches no one: it is owed a lift
-            if self.comp.scene.set_cover(cover || mode != Mode::App || self.ask_out_ns != 0) == Some(OPEN) {
-                self.lift_owed = true;
+            let cancelled = self.comp.scene.set_cover(cover || mode != Mode::App || (self.focused && self.question_closing()));
+            if cancelled == Some(OPEN) || (cover && self.band_handed) {
+                self.lift_owed = Some(self.last_xy);
+            }
+            if cover {
+                self.band_handed = false;
+                self.band_down = None;
             }
             self.drop_dirty = true;
         }
@@ -2612,7 +2797,8 @@ impl Display {
     /// runtime hand over to the app under it.
     fn lip(&mut self, m: &Message, now: u64) -> Message {
         let agent_front = &self.band.title[..self.band.len] == b"AGENT";
-        let able = self.over_app && self.focused && !self.off && self.ui.mode() == Mode::App;
+        let able = self.over_app && self.focused && !self.off && self.ui.mode() == Mode::App
+            && !self.question_closing();
         let x = f32::from_bits(m.arg);
         if !x.is_finite() {
             return Message::error(INVALID);
@@ -3016,6 +3202,8 @@ impl Display {
                 return resolve(s);
             }
         }
+        // The center sample excludes the protected top eight rows, even in
+        // the legacy copy path. A mixed header falls back to the system ground.
         resolve(hw.scanout())
     }
 
@@ -3142,6 +3330,10 @@ impl Display {
                 let mut pen = Pen { hw: &mut *hw, clip, row: Some((y, &mut row[..])) };
                 ui::paint_header(&mut pen, self.band.status, self.band.indicators, &j.voice, j.palette, self.band.studio, self.band.ground);
             }
+            if (trusted::TRUST_RING_TOP..trusted::TRUST_RING_BOTTOM).contains(&y) {
+                let mut pen = Pen { hw: &mut *hw, clip, row: Some((y, &mut row[..])) };
+                ui::trust_ring(&mut pen, false);
+            }
             hw.put_row(y, a, &row[a as usize..b as usize]);
         } else if j.alpha_overlay && self.droplet.lip_p().is_some() && !j.top && y >= j.band_rows && j.now && !self.edge.visible() && j.dn.is_none() {
             // No other ink on this row. Fill each side of the single
@@ -3169,7 +3361,7 @@ impl Display {
         } else {
             // (a board that does not let Display read the surface: the row copied into scanout and
             // painted over there, as before)
-            self.comp.recopy(hw, clip);
+            self.recopy_row_outside_cue(hw, clip);
             let mut pen = Pen::new(&mut *hw, clip);
             self.lay(&mut pen, y, j, cn);
         }
@@ -3206,6 +3398,9 @@ impl Display {
         }
         if band_row {
             ui::paint_header(pen, self.band.status, self.band.indicators, &j.voice, j.palette, self.band.studio, self.band.ground);
+        }
+        if (trusted::TRUST_RING_TOP..trusted::TRUST_RING_BOTTOM).contains(&y) {
+            ui::trust_ring(pen, false);
         }
     }
 
@@ -3279,6 +3474,16 @@ impl Display {
         // the scrim: black at 18 % of the way there, as an integer weight of 256
         let dim = (p * ASK_SCRIM * 256.0 + 0.5) as u32;
         let (status, indicators) = (self.band.status, self.band.indicators);
+        // The frame that finishes leaving shows the regular over-app
+        // header, so releasing the hardware plane later does not flash an
+        // opaque system band in between.
+        let closing_palette = if leaving && still && self.over_app {
+            hw.open_surface_rows(buf, 16, 48).map(|surface| {
+                ui::header_colors(|x, y| surface.get((y * W + x) as usize).copied().unwrap_or(0),
+                    self.palette, self.band.studio, self.band.ground)
+            })
+        } else { None };
+        let closing_voice = self.voice.render();
         let t0 = hw.ticks();
         let mut y = 0;
         while y < H {
@@ -3292,14 +3497,25 @@ impl Display {
                 }
                 if dim > 0 {
                     for px in row.iter_mut() {
-                        let ch = |s: u32| ((((*px >> s) & 255) * (256 - dim)) >> 8) << s;
-                        *px = 0xff00_0000 | ch(16) | ch(8) | ch(0);
+                        *px = ui::scrim_pixel(*px, dim);
                     }
                 }
                 if r < BAND_H {
                     // the band as it stands while the system asks, in its own ink over the scrim
                     let mut pen = Pen { hw: &mut *hw, clip: Rect::new(0, r, W, r + 1), row: Some((r, &mut row[..])) };
-                    ui::band_system_on(&mut pen, Mode::Prompt, indicators, status, true, self.band.ground);
+                    if let Some(palette) = closing_palette {
+                        if let Some(rgb) = palette.fade {
+                            ui::head_fade_in(&mut pen, r, rgb);
+                        }
+                        ui::paint_header(&mut pen, status, indicators, &closing_voice,
+                            palette, self.band.studio, self.band.ground);
+                        ui::trust_ring(&mut pen, false);
+                    } else {
+                        ui::band_system_on(&mut pen, Mode::Prompt, indicators, status, true, self.band.ground);
+                        if leaving || !still {
+                            ui::trust_ring(&mut pen, false);
+                        }
+                    }
                 }
                 hw.put_row(r, 0, &row[..]);
             }
@@ -3314,19 +3530,14 @@ impl Display {
         self.drawn_band = Some((Mode::Prompt, self.band));
         if still {
             if leaving {
-                // gone: the app's own rows from here (its damage is composed as the cover went)
+                // The new frame is drawn, but the previous question may
+                // still be on the glass until its flip retires.
                 self.ask_out_ns = 0;
                 self.ask_last = None;
-                self.drawn_band = None;
-                self.comp.scene.set_cover(self.droplet_cover);
-                self.comp.sync_layer(hw, if self.focused && !self.off { OPEN } else { 0 });
-                if hw.open_layer_alpha() && self.comp.layer.is_some() {
-                    self.over_app = cfg!(band_over_app);
-                    self.alpha_band_live = false;
-                    return false;
-                }
+                self.ask_retire = AskRetire::Painted;
             } else {
                 self.ask_ns = 0;
+                self.prompt_painted = true;
             }
         }
         true
@@ -3338,8 +3549,62 @@ impl Display {
         false
     }
 
+    /// Restore one app row while leaving the opaque cue and its margin owned by Display.
+    fn recopy_row_outside_cue<B: Board>(&mut self, hw: &mut B, row: Rect) {
+        if let Some((left, right)) = trusted::trust_ring_span(row.y0) {
+            for part in row.outside(Rect::new(left, row.y0, right, row.y1)) {
+                if !part.is_empty() {
+                    self.comp.recopy(hw, part);
+                }
+            }
+        } else {
+            self.comp.recopy(hw, row);
+        }
+    }
+
+    /// Restore a normal frame when the animated compositor cannot read the
+    /// app's surface, or when the question uses the classic unanimated UI.
+    /// Keep the opaque system band while restoring the app below it, which
+    /// avoids ever copying untrusted pixels over the reserved cue.
+    fn paint_closing_fallback<B: Board>(&mut self, hw: &mut B) {
+        let t0 = hw.ticks();
+        let rows = Rect::new(0, BAND_H, W, H);
+        let restored = self.comp.recopy(hw, rows);
+        if !restored {
+            Pen::new(hw, rows).rect(0, BAND_H, W, H - BAND_H,
+                ui::band_ground(self.band.studio, self.band.ground));
+        }
+        if self.over_app && restored {
+            // Restore the app around, never through, the reserved camera disk.
+            for y in 0..BAND_H {
+                self.recopy_row_outside_cue(hw, Rect::new(0, y, W, y + 1));
+            }
+            let surface = hw.scanout();
+            let palette = ui::header_colors(|x, y| surface.get((y * W + x) as usize).copied().unwrap_or(0),
+                self.palette, self.band.studio, self.band.ground);
+            let mut pen = Pen::new(hw, Rect::new(0, 0, W, BAND_H));
+            if let Some(rgb) = palette.fade {
+                for y in 0..BAND_H {
+                    ui::head_fade_in(&mut pen, y, rgb);
+                }
+            }
+            ui::paint_header(&mut pen, self.band.status, self.band.indicators,
+                &self.voice.render(), palette, self.band.studio, self.band.ground);
+            ui::trust_ring(&mut pen, false);
+        } else {
+            let mut pen = Pen::new(hw, Rect::new(0, 0, W, BAND_H));
+            ui::band_app_on(&mut pen, self.band.status, self.band.indicators,
+                &self.voice.render(), self.band.studio, self.band.ground);
+        }
+        hw.scanout_wrote(Rect::new(0, 0, W, H));
+        self.comp.finish(hw, t0, (W * H) as u64, 0, H);
+        self.ask_out_ns = 0;
+        self.ask_last = None;
+        self.ask_retire = AskRetire::Painted;
+    }
+
     fn draw<B: Board>(&mut self, hw: &mut B, mode: Mode, now: u64) {
-        if !self.focused || self.off {
+        if !self.focused || self.off || self.ask_retire != AskRetire::Idle {
             return;
         }
         // In dual-pipe zero-copy mode, `VIG0` (`OPEN_SURFACE`) must never wait on `DMA0` (`fb_pending`).
@@ -3349,14 +3614,20 @@ impl Display {
         if !hw.scanout_ready() {
             return;
         }
+        // On Fogona, a free DMA0 buffer alone cannot submit a trusted
+        // single-plane frame while VIG0 is still flipping. Only mark a sheet
+        // painted when its subsequent commit can actually reach the panel.
+        if (mode == Mode::Prompt || self.question_closing()) && !hw.scanout_pair_ready() {
+            return;
+        }
         self.comp.flush_uncover_copy(hw);
         let clip = self.comp.scene.system_region();
         if mode == Mode::App && self.ask_out_ns != 0 {
-            if self.ask_frame(hw, now) {
+            if self.ui.studio && self.ask_last.is_some() && self.ask_frame(hw, now) {
                 return;
             }
-            self.ask_out_ns = 0;
-            self.ask_last = None;
+            self.paint_closing_fallback(hw);
+            return;
         }
         if mode == Mode::Prompt && self.ask_ns != 0 {
             if self.ask_frame(hw, now) {
@@ -3393,8 +3664,6 @@ impl Display {
                     let scrim = core::mem::take(&mut self.scrim);
                     if self.ui.snapshot_prompt {
                         ui::snapshot_prompt(&mut pen, self.snapshot.grant_prompt, studio.then_some(scrim));
-                        self.ui.arm(now, self.down);
-                        self.snapshot.armed = true;
                     } else if let Some(ask) = self.ui.prompt.as_ref() {
                         ui::prompt(&mut pen, ask, clear, studio.then_some(scrim));
                     }
@@ -3413,6 +3682,9 @@ impl Display {
             hw.scanout_wrote(painted);
             let pixels = (W * (y1 - y0)) as u64;
             self.comp.finish(hw, t0, pixels, y0, y1);
+            if mode == Mode::Prompt {
+                self.prompt_painted = true;
+            }
         }
         if self.over_app {
             // the app's rows (never its pixels under the liquid), then the band and the liquid
