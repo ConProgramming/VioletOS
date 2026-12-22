@@ -180,4 +180,3 @@ fn embedded_backend_retries_after_unsupported_scene() {
     // Ensure a later frame actually reaches the accelerator again.
     assert_eq!(calls.get(), 2);
 }
-
