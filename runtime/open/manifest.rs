@@ -216,7 +216,7 @@ impl Runtime {
             .filter(|c| c.bit() & policy::CONSENT != 0 && declares(p.text(), *c))
             .filter(|c| match p.origin {
                 Origin::Installed => true,
-                Origin::Image => *c == Cap::Location,
+                Origin::Image => matches!(*c, Cap::Location | Cap::UsbSerial),
                 Origin::Other => false,
             })
             .map(|c| (c, policy::ask(&p, &self.book.grants, name, c)))

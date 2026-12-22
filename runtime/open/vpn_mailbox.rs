@@ -24,11 +24,18 @@ const TO_KIND: usize = 0x80;
 const TO_LEN: usize = 0x84;
 const CLAIM: usize = 0x88;
 const HEARTBEAT: usize = 0x8c;
+const RESOLVE_SEQ: usize = 0x90;
+const RESOLVE_ACK: usize = 0x94;
+const RESOLVE_CLAIM: usize = 0x98;
+const RESOLVE_LEN: usize = 0x9c;
+const RESOLVE_IP: usize = 0xa0;
 const FROM_BUF: usize = 0x100;
 const TO_BUF: usize = 0x700;
+const RESOLVE_NAME: usize = 0xd00;
 const START: u32 = 1;
 const STOP: u32 = 2;
 const LOCK: u32 = 3;
+const REVOKED: u32 = 4;
 
 const EPROTO: i32 = -71;
 const ENETDOWN: i32 = -100;
@@ -38,6 +45,7 @@ const EBUSY: i32 = -16;
 const ENODEV: i32 = -19;
 const EINVAL: i32 = -22;
 const EMSGSIZE: i32 = -90;
+const EHOSTUNREACH: i32 = -113;
 const MAX_OUTER: usize = 1472;
 const MAX_FRAME: usize = MAX_OUTER + 1;
 
@@ -63,6 +71,26 @@ struct Config {
     port: u16,
     mtu: u16,
 }
+fn real_ipv4(ip: u32) -> bool {
+    let first = ip >> 24;
+    first != 0 && first != 127 && first < 224 && ip & 0xfffe_0000 != 0xc612_0000
+}
+
+fn valid_hostname(name: &[u8]) -> bool {
+    let Some(last) = name.rsplit(|b| *b == b'.').next() else { return false; };
+    let numeric_tail = last.iter().all(u8::is_ascii_digit) ||
+        ((last.starts_with(b"0x") || last.starts_with(b"0X")) && last[2..].iter().all(u8::is_ascii_hexdigit));
+    name.len() <= 253 && name.contains(&b'.') && !numeric_tail &&
+        name.split(|b| *b == b'.').all(|label| !label.is_empty() && label.len() <= 63 &&
+            label[0] != b'-' && label[label.len() - 1] != b'-' &&
+            label.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-'))
+}
+
+fn resolver_off() -> bool {
+    get(SIGNATURE) == MAGIC && matches!(get(MODE), 0 | STOP) &&
+        get(STATUS) == 0 && get(COMMAND) == get(COMMAND_ACK)
+}
+
 impl Config {
     fn decode(data: &[u8]) -> Result<Self, i32> {
         if data.len() != 20 || &data[..4] != b"VPN1" { return Err(EINVAL); }
@@ -70,8 +98,7 @@ impl Config {
         let c = Self { local: ip(4), peer: ip(8), dns: ip(12),
             port: u16::from_be_bytes(data[16..18].try_into().unwrap()),
             mtu: u16::from_be_bytes(data[18..20].try_into().unwrap()) };
-        let unicast = |v: u32| v != 0 && (v >> 24) != 0 && (v >> 24) != 127 && (v >> 24) < 224;
-        if !unicast(c.local) || !unicast(c.peer) || !unicast(c.dns) ||
+        if !real_ipv4(c.local) || !real_ipv4(c.peer) || !real_ipv4(c.dns) ||
             c.local == c.peer || c.port == 0 || !(1280..=1420).contains(&c.mtu) {
             return Err(EINVAL);
         }
@@ -110,10 +137,12 @@ fn command(mode: u32, config: Option<Config>) {
 pub struct Service {
     session: Option<(u32, u32)>,
     config: Option<Config>,
+    lookup: Option<u32>,
 }
 impl Service {
-    pub const fn new() -> Self { Self { session: None, config: None } }
+    pub const fn new() -> Self { Self { session: None, config: None, lookup: None } }
     pub fn after_fault() -> Self {
+        if get(SIGNATURE) == MAGIC { put(RESOLVE_CLAIM, 0); }
         if get(SIGNATURE) == MAGIC && matches!(get(MODE), START | LOCK) {
             command(LOCK, None);
         }
@@ -134,16 +163,56 @@ impl Service {
     }
     fn active(&self) -> Result<Config, i32> {
         let c = self.config.ok_or(EAGAIN)?;
-        if get(SIGNATURE) != MAGIC || get(MODE) != START { return Err(ENETDOWN); }
+        if get(SIGNATURE) != MAGIC { return Err(ENETDOWN); }
+        if get(MODE) != START { return Err(EBADF); }
         if get(COMMAND) != get(COMMAND_ACK) { return Err(EAGAIN); }
+        // Radio can reopen a carrier-failed interface; a rebooted or expired
+        // claim cannot silently re-authorize itself on the old descriptor.
+        if get(STATUS) == REVOKED { return Err(EBADF); }
         if get(STATUS) != 2 { return Err(ENETDOWN); }
         Ok(c)
     }
+    fn cancel_lookup(&mut self) {
+        if self.lookup.take().is_some() { put(RESOLVE_CLAIM, 0); }
+    }
+
+    fn begin_lookup(&mut self, claim: u32, name: &[u8]) -> Result<u32, i32> {
+        if !resolver_off() { return Err(ENETDOWN); }
+        if self.lookup.is_some() { return Err(EBUSY); }
+        if !valid_hostname(name) { return Err(EINVAL); }
+        // The query is visible only to Radio while the route is off. The
+        // claim and sequence bind its one response to this exact descriptor.
+        copy_out(RESOLVE_NAME, name);
+        put(RESOLVE_LEN, name.len() as u32);
+        put(RESOLVE_CLAIM, claim);
+        let seq = get(RESOLVE_SEQ).wrapping_add(1).max(1);
+        put(RESOLVE_SEQ, seq);
+        self.lookup = Some(seq);
+        Ok((name.len() + 4) as u32)
+    }
+
+    fn read_lookup(&mut self, claim: u32, out: &mut [u8]) -> Result<u32, i32> {
+        let seq = self.lookup.ok_or(EAGAIN)?;
+        if !resolver_off() || get(RESOLVE_CLAIM) != claim {
+            self.cancel_lookup();
+            return Err(ENETDOWN);
+        }
+        if get(RESOLVE_ACK) != seq { return Err(EAGAIN); }
+        if out.len() < 4 { return Err(EMSGSIZE); }
+        let ip = get(RESOLVE_IP);
+        self.cancel_lookup();
+        if !real_ipv4(ip) { return Err(EHOSTUNREACH); }
+        out[..4].copy_from_slice(&ip.to_be_bytes());
+        Ok(4)
+    }
+
     pub fn write(&mut self, owner: u32, claim: u32, data: &[u8]) -> Result<u32, i32> {
         self.held(owner, claim)?;
         heartbeat();
         if self.config.is_none() {
             if get(SIGNATURE) != MAGIC { return Err(ENODEV); }
+            if let Some(name) = data.strip_prefix(b"VPNR") { return self.begin_lookup(claim, name); }
+            if self.lookup.is_some() { return Err(EBUSY); }
             let config = Config::decode(data)?;
             command(START, Some(config));
             self.config = Some(config);
@@ -164,6 +233,7 @@ impl Service {
     pub fn read(&mut self, owner: u32, claim: u32, out: &mut [u8]) -> Result<u32, i32> {
         self.held(owner, claim)?;
         heartbeat();
+        if self.config.is_none() { return self.read_lookup(claim, out); }
         let c = self.active()?;
         let seq = get(FROM_RADIO);
         if seq == get(FROM_ACK) { return Err(EAGAIN); }
@@ -187,7 +257,13 @@ impl Service {
     pub fn poll(&self, owner: u32, claim: u32) -> Result<u32, i32> {
         self.held(owner, claim)?;
         heartbeat();
-        if self.config.is_none() { return Ok(4); }
+        if self.config.is_none() {
+            return Ok(match self.lookup {
+                Some(_) if !resolver_off() || get(RESOLVE_CLAIM) != claim => 0x18,
+                Some(seq) => u32::from(get(RESOLVE_ACK) == seq),
+                None => 4,
+            });
+        }
         match self.active() {
             Ok(_) => Ok(u32::from(get(FROM_RADIO) != get(FROM_ACK)) |
                 (u32::from(get(TO_RADIO) == get(TO_ACK)) << 2)),
@@ -202,6 +278,7 @@ impl Service {
     }
     pub fn release(&mut self, owner: u32) {
         if self.session.is_some_and(|s| s.0 == owner) {
+            self.cancel_lookup();
             if self.config.take().is_some() { command(LOCK, None); }
             self.session = None;
         }
@@ -221,6 +298,7 @@ impl Service {
     }
     pub fn stop(&mut self) -> Result<u32, i32> {
         if get(SIGNATURE) != MAGIC { return Err(ENODEV); }
+        self.cancel_lookup();
         self.config = None;
         self.session = None;
         command(STOP, None);
@@ -234,6 +312,15 @@ pub mod host {
     pub fn support() { put(SIGNATURE, MAGIC); }
     pub fn command_mode() -> u32 { get(MODE) }
     pub fn settings() -> [u32; 5] { [get(LOCAL), get(PEER), get(DNS), get(PORT), get(MTU)] }
+    pub fn lookup_request() -> (u32, u32, alloc::vec::Vec<u8>) {
+        let mut name = alloc::vec![0; get(RESOLVE_LEN) as usize];
+        copy_in(RESOLVE_NAME, &mut name);
+        (get(RESOLVE_SEQ), get(RESOLVE_CLAIM), name)
+    }
+    pub fn lookup_reply(seq: u32, ip: u32) {
+        put(RESOLVE_IP, ip);
+        put(RESOLVE_ACK, seq);
+    }
     pub fn acknowledge(status: u32) {
         put(TO_ACK, get(TO_RADIO));
         put(STATUS, status);

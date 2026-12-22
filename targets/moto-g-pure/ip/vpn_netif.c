@@ -15,10 +15,14 @@ enum {
   TX_SEQ = 0x68, TX_ACK = 0x6c, TX_KIND = 0x70, TX_LEN = 0x74,
   RX_SEQ = 0x78, RX_ACK = 0x7c, RX_KIND = 0x80, RX_LEN = 0x84,
   CLAIM = 0x88, HEARTBEAT = 0x8c,
+  RESOLVE_SEQ = 0x90, RESOLVE_ACK = 0x94, RESOLVE_CLAIM = 0x98,
+  RESOLVE_LEN = 0x9c, RESOLVE_IP = 0xa0,
   TX_BUFFER = 0x100, RX_BUFFER = 0x700,
+  RESOLVE_NAME = 0xd00, RESOLVE_MAX = 253,
 };
 _Static_assert(TX_BUFFER + VNP1_CAPACITY <= RX_BUFFER, "VPN mailboxes overlap");
-_Static_assert(RX_BUFFER + VNP1_CAPACITY <= 0x1000, "VPN mailbox exceeds NET2 header page");
+_Static_assert(RX_BUFFER + VNP1_CAPACITY <= RESOLVE_NAME, "VPN mailboxes overlap resolver");
+_Static_assert(RESOLVE_NAME + RESOLVE_MAX <= 0x1000, "VPN mailbox exceeds NET2 header page");
 
 static uint8_t *shared;
 static struct netif tunnel;
@@ -32,6 +36,7 @@ static ip_addr_t saved_dns[DNS_MAX_SERVERS];
 static uint8_t packet[VNP1_CAPACITY], rx_packet[VNP1_CAPACITY];
 static uint32_t enforced_dns, claim_generation, heartbeat;
 static unsigned heartbeat_ms;
+static unsigned lookup_seq, lookup_claim;
 extern unsigned radio_monotonic_ms(void);
 extern int station_net_has_address(void);
 
@@ -77,7 +82,67 @@ static void set_ip(ip_addr_t *out, uint32_t ip) {
 static uint32_t host_ip(const ip_addr_t *ip) { return lwip_ntohl(ip4_addr_get_u32(ip_2_ip4(ip))); }
 static int unicast(uint32_t ip) {
   unsigned first = ip >> 24;
-  return first != 0 && first != 127 && first < 224;
+  return first != 0 && first != 127 && first < 224 && (ip & 0xfffe0000u) != 0xc6120000u;
+}
+
+/* The app-facing resolver returns per-process stand-ins. The trusted VPN
+ * service needs the real A record for its dedicated outer PCB. Resolve at
+ * most one explicitly requested name while ordinary Wi-Fi is still enabled;
+ * never add an underlay DNS exception to the physical egress gate. */
+static int lookup_allowed(unsigned seq, unsigned claim) {
+  return seq == load(RESOLVE_SEQ) && claim && claim == load(RESOLVE_CLAIM) &&
+      claim == load(CLAIM) && !vpn_netif_protected() &&
+      load(CMD_SEQ) == load(CMD_ACK) && station_net_has_address() &&
+      station_wifi_netif() && netif_default == station_wifi_netif();
+}
+
+static void lookup_done(const char *name, const ip_addr_t *addr, void *arg) {
+  (void)name;
+  unsigned seq = (unsigned)(uintptr_t)arg;
+  if (seq != lookup_seq || seq != load(RESOLVE_SEQ)) return;
+  uint32_t ip = 0;
+  if (lookup_allowed(seq, lookup_claim) && addr && IP_IS_V4(addr)) {
+    uint32_t candidate = host_ip(addr);
+    if (unicast(candidate)) ip = candidate;
+  }
+  publish(RESOLVE_IP, ip);
+  publish(RESOLVE_ACK, seq);
+  lookup_seq = 0;
+}
+
+static void poll_lookup(int wifi_ready) {
+  unsigned seq = load(RESOLVE_SEQ);
+  if (seq == load(RESOLVE_ACK)) return;
+  unsigned claim = load(RESOLVE_CLAIM), len = load(RESOLVE_LEN);
+  if (!wifi_ready || !lookup_allowed(seq, claim) || !len || len > RESOLVE_MAX) {
+    lookup_seq = 0;
+    publish(RESOLVE_IP, 0);
+    publish(RESOLVE_ACK, seq);
+    return;
+  }
+  if (lookup_seq == seq && lookup_claim == claim) return;
+  char name[RESOLVE_MAX + 1];
+  memcpy(name, shared + RESOLVE_NAME, len);
+  name[len] = 0;
+  /* The privileged bridge checks the hostname grammar. Reject a raced or
+   * malformed name again here before passing it to lwIP. */
+  for (unsigned i = 0; i < len; i++) {
+    unsigned c = (unsigned char)name[i];
+    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+          (c >= '0' && c <= '9') || c == '-' || c == '.')) {
+      publish(RESOLVE_IP, 0);
+      publish(RESOLVE_ACK, seq);
+      return;
+    }
+  }
+  if (!lookup_allowed(seq, claim)) return;
+  lookup_seq = seq;
+  lookup_claim = claim;
+  ip_addr_t address;
+  err_t rc = dns_gethostbyname_addrtype(name, &address, lookup_done,
+      (void *)(uintptr_t)seq, LWIP_DNS_ADDRTYPE_IPV4);
+  if (rc == ERR_OK) lookup_done(name, &address, (void *)(uintptr_t)seq);
+  else if (rc != ERR_INPROGRESS) lookup_done(name, NULL, (void *)(uintptr_t)seq);
 }
 static int ipv4_packet(const uint8_t *p, unsigned len) {
   if (len < 20 || (p[0] >> 4) != 4 || (p[0] & 15) < 5) return 0;
@@ -299,8 +364,9 @@ static void check_watchdog(void) {
   }
   if (load(MODE) == VNP1_MODE_START && load(CLAIM) == claim_generation && (unsigned)(now - heartbeat_ms) < 10000u) return;
   configured = 0;
+  set_status(VNP1_STATUS_REVOKED);
   close_interfaces();
-  set_status(VNP1_STATUS_LOCKED);
+  publish(TX_SEQ, load(TX_ACK));
   publish(RX_ACK, load(RX_SEQ));
   override_route(station_net_has_address());
   cell_netif_vpn_changed();
@@ -343,7 +409,7 @@ void vpn_netif_poll(void *net2_page, unsigned online) {
     radio_lwip_init();
     if (restarting_locked) {
       protected = 1;
-      set_status(VNP1_STATUS_LOCKED);
+      set_status(VNP1_STATUS_REVOKED);
       cell_netif_vpn_changed();
     }
     publish(MAGIC, VNP1_MAGIC);
@@ -351,6 +417,7 @@ void vpn_netif_poll(void *net2_page, unsigned online) {
   const int wifi_ready = online == 1 && station_net_has_address();
   unsigned seq = load(CMD_SEQ);
   if (seq != load(CMD_ACK)) handle_command(seq, wifi_ready, online);
+  poll_lookup(wifi_ready);
   if (!protected && vpn_netif_protected()) {
     protected = 1;
     set_status(VNP1_STATUS_LOCKED);
@@ -361,8 +428,10 @@ void vpn_netif_poll(void *net2_page, unsigned online) {
   if (configured) {
     struct netif *wifi = station_wifi_netif();
     if (attached && (!wifi_ready || !wifi || host_ip(&wifi->ip_addr) != underlay_ip)) {
-      close_interfaces();
       set_status(VNP1_STATUS_LOCKED);
+      close_interfaces();
+      publish(TX_SEQ, load(TX_ACK));
+      publish(RX_ACK, load(RX_SEQ));
       cell_netif_vpn_changed();
     }
     if (wifi_ready && !attached) {
@@ -372,6 +441,9 @@ void vpn_netif_poll(void *net2_page, unsigned online) {
   }
   override_route(wifi_ready);
   /* Don't leave a queued stale bridge packet blocking a later restart. */
-  if (!vpn_netif_active()) publish(RX_ACK, load(RX_SEQ));
+  if (!vpn_netif_active()) {
+    publish(TX_SEQ, load(TX_ACK));
+    publish(RX_ACK, load(RX_SEQ));
+  }
   else vpn_netif_pump();
 }

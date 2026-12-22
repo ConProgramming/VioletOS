@@ -506,7 +506,7 @@ impl Runtime {
             let _ = self.fs.unlink("/tmp/.agent-screen", false);
         }
         // ui_prompt
-        let (want, asked) = with(|s| (s.consent.prompt.as_ref().map(|p| (p.pid, p.cap.0)), s.asked));
+        let (want, asked) = with(|s| (s.consent.prompt.as_ref().map(|p| (p.pid, p.cap.display_word())), s.asked));
         if want != asked {
             if let Some((pid, _)) = with(|s| s.asked.take()) {
                 call(Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(pid));

@@ -47,10 +47,13 @@ print(ok)' ); \
 	touch $@
 build/sel4/viewer: tools/emulator/viewer.c
 	mkdir -p $(@D)
-	$(CC) $(VIEWER_FLAGS) -std=c11 -O2 -Wall -Wextra $(shell sdl2-config --cflags) $< -o $@ $(shell sdl2-config --libs)
+	$(CC) $(VIEWER_FLAGS) -std=c11 -O2 -Wall -Wextra $(shell sdl2-config --cflags) $< -o $@ $(shell sdl2-config --libs) $(VIEWER_LIBS)
 VIEWER := build/sel4/viewer
 ifeq ($(shell uname -s),Darwin)
 VIEWER_FLAGS := -x objective-c
+# viewer.c sets the Dock icon with AppKit; link it explicitly, since sdl2-config
+# --libs names no frameworks for a shared SDL2 such as Homebrew's.
+VIEWER_LIBS := -framework AppKit -framework Foundation
 VIEWER := build/sel4/VioletOS.app/Contents/MacOS/viewer
 $(VIEWER): build/sel4/viewer tools/emulator/Info.plist tools/emulator/VioletOS.icns
 	mkdir -p $(@D)

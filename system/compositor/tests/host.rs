@@ -1824,6 +1824,7 @@ fn every_question_is_a_sentence_as_the_design_asks_it() {
     use trusted::*;
     for (cap, words) in [
         (CAP_LOCATION, "use where you are"),
+        (CAP_USB_SERIAL, "read and write the serial port"),
         (CAP_NET, "use the internet"),
         (CAP_MIC, "use the microphone"),
         (CAP_CAMERA, "use the camera"),

@@ -12,6 +12,7 @@
 #define VNP1_STATUS_LOCKED 1u
 #define VNP1_STATUS_ACTIVE 2u
 #define VNP1_STATUS_FAILED 3u
+#define VNP1_STATUS_REVOKED 4u  /* restart or expired/different claim, unlike carrier loss */
 #define VNP1_PLAINTEXT 1u
 #define VNP1_WIREGUARD 2u
 

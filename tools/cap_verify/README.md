@@ -79,9 +79,14 @@ python3 -m tools.cap_verify \
   --supervisor /tmp/mutated_supervisor.c
 ```
 
+## seL4 proof coverage
+
+The [seL4 proofs](https://github.com/seL4/l4v) use Isabelle/HOL to check kernel properties such as functional correctness for [specific configurations](https://docs.sel4.systems/projects/sel4/verified-configurations.html). `cap_verify` checks the VioletOS capability graph using seL4 access-control rules.
+
+The [Fogona build](../../targets/moto-g-play-2024/build.py) runs seL4 17.0.0 on eight AArch64 cores with SMC calls enabled and three local patches (`linux-svc`, `ellis-timer`, `fogona-reset`). The upstream proofs do not cover this configuration. The graph results depend on this kernel enforcing the modeled capability rules.
+
 ## Remaining Trust Assumptions
 
-1. **8-core SMP seL4 kernel (`fogona`):** VioletOS runs seL4 17.0.0 AArch64 with `KernelMaxNumNodes=8`, `KernelAllowSMCCalls=ON`, and local patches tracked in `kernel/sel4/delta.json` (`linux-svc`, `ellis-timer`, `fogona-reset`). Kernel soundness is assumed, not re-proved here.
-2. **Supervisor root task (`bootstrap`):** Trusted to execute `wire()` accurately, hold initial untypeds/SMC/IRQControl, and not leak root capabilities at runtime.
-3. **Hardware DMA / SMMU confinement:** seL4 capabilities confine CPU MMU accesses. DMA isolation for Adreno 610 (`kgsl-smmu CB0`), Camera (`TFE0 RDI0`), UFSHCI, WLAN/ADSP, and DWC3 USB relies on bootloader/TZ SMMU programming.
-4. **Trusted service logic & declassifiers:** Multi-hop data flow from `FG_PA_ROOT_KEY` to `OPEN_RT` is mediated by trusted services `STORAGE` (via `FILES`) and `SENTINEL` (via `SENTINEL_REPLY`); trusted UI touch/band enforcement and `PROCMGR` frame/W^X invariants are verified separately in `tests/formal/`.
+1. **Supervisor root task (`bootstrap`):** Trusted to execute `wire()` accurately, hold initial untypeds/SMC/IRQControl, and not leak root capabilities at runtime.
+2. **Hardware DMA / SMMU confinement:** seL4 capabilities confine CPU MMU accesses. DMA isolation for Adreno 610 (`kgsl-smmu CB0`), Camera (`TFE0 RDI0`), UFSHCI, WLAN/ADSP, and DWC3 USB relies on bootloader/TZ SMMU programming.
+3. **Trusted service logic & declassifiers:** Multi-hop data flow from `FG_PA_ROOT_KEY` to `OPEN_RT` is mediated by trusted services `STORAGE` (via `FILES`) and `SENTINEL` (via `SENTINEL_REPLY`); trusted UI touch/band enforcement and `PROCMGR` frame/W^X invariants are verified separately in `tests/formal/`.

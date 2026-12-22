@@ -173,6 +173,11 @@ impl Picker {
 
     pub(super) fn search_key(&mut self, key: Key) -> bool {
         if !self.searching { return false; }
+        if key == Key::BackWord {
+            super::delete_word(&mut self.query);
+            self.refresh();
+            return true;
+        }
         let target = match key {
             Key::Char(ch) | Key::Typed(ch) => Target::Char(ch),
             Key::Space => Target::Char(' '),
@@ -195,8 +200,7 @@ impl Picker {
 
     pub(super) fn cancel_touch(&mut self) { self.down = None; self.pressed = None; self.repeat = None; }
 
-    pub(super) fn tick(&mut self) -> (Vec<Key>, bool) {
-        let now = Instant::now();
+    pub(super) fn tick_at(&mut self, now: Instant) -> (Vec<Key>, bool) {
         let mut keys = Vec::new();
         let mut redraw = false;
         while self.repeat.is_some_and(|at| at <= now) {
@@ -307,6 +311,10 @@ mod tests {
         picker.page = index / picker.per_page();
         assert_eq!(picker.act(Target::Result(index % picker.per_page())), Some(Key::Emoji("❤️")));
         assert_eq!(picker.query, "heart");
+        for ch in " red".chars() { assert!(picker.search_key(Key::Typed(ch))); }
+        assert!(picker.search_key(Key::BackWord));
+        assert_eq!(picker.query, "heart ");
+        assert!(picker.results.iter().any(|e| e.text == "❤️"));
         picker.remember("❤️");
         picker.open();
         assert_eq!(picker.group, RECENT);

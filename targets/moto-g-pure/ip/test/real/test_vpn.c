@@ -19,7 +19,8 @@ static unsigned wire_len, inner_len;
 enum { MAGIC=0x40, CMD=0x44, ACK=0x48, MODE=0x4c, STATUS=0x50, LOCAL=0x54, PEER=0x58,
        DNS=0x5c, PORT=0x60, MTU=0x64, TX_SEQ=0x68, TX_ACK=0x6c, TX_KIND=0x70, TX_LEN=0x74,
        RX_SEQ=0x78, RX_ACK=0x7c, RX_KIND=0x80, RX_LEN=0x84, CLAIM=0x88, HEARTBEAT=0x8c,
-       TX_BUFFER=0x100, RX_BUFFER=0x700 };
+       RESOLVE_SEQ=0x90, RESOLVE_ACK=0x94, RESOLVE_CLAIM=0x98, RESOLVE_LEN=0x9c, RESOLVE_IP=0xa0,
+       TX_BUFFER=0x100, RX_BUFFER=0x700, RESOLVE_NAME=0xd00 };
 
 unsigned radio_monotonic_ms(void) { return now; }
 u32_t sys_now(void) { return now; }
@@ -73,16 +74,55 @@ static void command(unsigned mode,unsigned online) {
 static void consume_tx(unsigned kind) { assert(WORD(TX_SEQ)!=WORD(TX_ACK)); assert(WORD(TX_KIND)==kind); WORD(TX_ACK)=WORD(TX_SEQ); }
 static void configure(void) { WORD(LOCAL)=0xc633640a; WORD(PEER)=0xc0000202; WORD(DNS)=0xc6336435; WORD(PORT)=51820; WORD(MTU)=1420; WORD(CLAIM)=1; WORD(HEARTBEAT)=1; }
 
+static void ask_peer(const char *name, unsigned claim) {
+  unsigned n=strlen(name); memcpy(page+RESOLVE_NAME,name,n); WORD(RESOLVE_LEN)=n;
+  WORD(RESOLVE_CLAIM)=claim; __atomic_add_fetch(&WORD(RESOLVE_SEQ),1,__ATOMIC_RELEASE);
+  vpn_netif_poll(page,1);
+}
+
+static unsigned dns_answer(uint8_t *reply,uint32_t address) {
+  assert(wire_len>=40 && get16(wire+22)==53 && get32(wire+16)==0xc0000235);
+  uint8_t dns[512]; unsigned n=wire_len-28; assert(n+16<=sizeof dns);
+  memcpy(dns,wire+28,n); put16(dns+2,0x8180); put16(dns+6,1);
+  put16(dns+n,0xc00c); put16(dns+n+2,1); put16(dns+n+4,1);
+  put32(dns+n+6,60); put16(dns+n+10,4); put32(dns+n+12,address);
+  return ipv4_udp(reply,0xc0000235,0xc000020a,53,get16(wire+20),dns,n+16);
+}
+
+static void feed_wifi(const uint8_t *bytes,unsigned len) {
+  struct pbuf *p=pbuf_alloc(PBUF_RAW,len,PBUF_POOL);
+  assert(p && pbuf_take(p,bytes,len)==ERR_OK && ip4_input(p,&wifi)==ERR_OK);
+}
+
+static void test_peer_lookup(void) {
+  WORD(CLAIM)=1;
+  ask_peer("peer.synthetic.invalid",1); assert(WORD(RESOLVE_ACK)!=WORD(RESOLVE_SEQ) && raw_tx==1);
+  uint8_t answer[600]; unsigned len=dns_answer(answer,0xc0000202);
+  feed_wifi(answer,len); assert(WORD(RESOLVE_ACK)==WORD(RESOLVE_SEQ) && WORD(RESOLVE_IP)==0xc0000202);
+  ask_peer("stale.synthetic.invalid",1); unsigned stale=WORD(RESOLVE_SEQ);
+  uint8_t stale_answer[600]; unsigned stale_len=dns_answer(stale_answer,0xc0000203);
+  WORD(RESOLVE_CLAIM)=0; vpn_netif_poll(page,1);
+  assert(WORD(RESOLVE_ACK)==stale && !WORD(RESOLVE_IP));
+  WORD(CLAIM)=2; ask_peer("fresh.synthetic.invalid",2); len=dns_answer(answer,0xc0000204);
+  feed_wifi(stale_answer,stale_len); assert(WORD(RESOLVE_ACK)!=WORD(RESOLVE_SEQ));
+  feed_wifi(answer,len); assert(WORD(RESOLVE_ACK)==WORD(RESOLVE_SEQ) && WORD(RESOLVE_IP)==0xc0000204);
+  WORD(RESOLVE_CLAIM)=0;
+  raw_tx=0;
+  puts("PASS native IPv4 DNS bootstrap while off; canceled and stale replies cannot cross claims");
+}
+
 int main(int argc,char **argv) {
   radio_lwip_init(); ip4_addr_t a,m,g; IP4_ADDR(&a,192,0,2,10); IP4_ADDR(&m,255,255,255,0); IP4_ADDR(&g,192,0,2,1);
   assert(netif_add(&wifi,&a,&m,&g,NULL,wifi_setup,ip4_input)); netif_set_up(&wifi); netif_set_link_up(&wifi); netif_set_default(&wifi);
   ip_addr_t dns,peer,dest; set_ip(&dns,0xc0000235); dns_setserver(0,&dns); set_ip(&peer,0xc0000202); set_ip(&dest,0xc0000222);
   if (argc>1 && !strcmp(argv[1],"restart")) {
     configure(); WORD(CMD)=WORD(ACK)=1; WORD(MODE)=1; WORD(STATUS)=2;
-    vpn_netif_poll(page,1); assert(WORD(STATUS)==1 && vpn_netif_protected() && !vpn_netif_active() && !netif_default);
+    vpn_netif_poll(page,1); assert(WORD(STATUS)==VNP1_STATUS_REVOKED && vpn_netif_protected() && !vpn_netif_active() && !netif_default);
+    ask_peer("locked.synthetic.invalid",1); assert(WORD(RESOLVE_ACK)==WORD(RESOLVE_SEQ) && !WORD(RESOLVE_IP) && !raw_tx);
     puts("PASS Radio restart retains kill switch"); return 0;
   }
   vpn_netif_poll(page,1); assert(WORD(MAGIC)==VNP1_MAGIC && WORD(STATUS)==0);
+  test_peer_lookup();
   struct udp_pcb *app=udp_new_ip_type(IPADDR_TYPE_V4); assert(app && udp_bind(app,IP4_ADDR_ANY,5555)==ERR_OK); udp_recv(app,udp_in,NULL);
   const char sample[]="private synthetic data"; struct pbuf *p=payload(sample,sizeof sample);
   assert(udp_sendto(app,p,&dest,7777)==ERR_OK && raw_tx==1); pbuf_free(p);
@@ -96,6 +136,9 @@ int main(int argc,char **argv) {
   vpn_netif_poll(page,1); assert(WORD(CMD)==WORD(ACK));
   assert(WORD(TX_SEQ)==WORD(TX_ACK) && WORD(RX_SEQ)==WORD(RX_ACK));
   assert(WORD(STATUS)==2 && vpn_netif_active() && netif_default!=&wifi && netif_default->mtu==1420);
+  ask_peer("protected.synthetic.invalid",1);
+  assert(WORD(RESOLVE_ACK)==WORD(RESOLVE_SEQ) && !WORD(RESOLVE_IP) && raw_tx==1);
+  puts("PASS protected route refuses endpoint lookup without underlay DNS");
   assert(cell_netif_route_generation()!=generation && get32((const uint8_t *)&ip_2_ip4(dns_getserver(0))->addr)==WORD(DNS));
   p=payload(sample,sizeof sample); assert(udp_sendto(app,p,&dest,7777)==ERR_OK); pbuf_free(p);
   unsigned pending_seq=WORD(TX_SEQ);
@@ -136,11 +179,13 @@ int main(int argc,char **argv) {
   ip6_addr_t v6; ip6_addr_set_zero(&v6); memset(msg,0,40); msg[0]=0x60;
   p=payload(msg,40); assert(cell->output_ip6(cell,p,&v6)==ERR_RTE); pbuf_free(p);
   #endif
+  WORD(TX_SEQ)=WORD(TX_ACK)+1; WORD(RX_SEQ)=WORD(RX_ACK)+1;
   wifi_ready=0; vpn_netif_poll(page,1); assert(WORD(STATUS)==3 && vpn_netif_protected() && !netif_default);
+  assert(WORD(TX_SEQ)==WORD(TX_ACK) && WORD(RX_SEQ)==WORD(RX_ACK));
   assert(!vpn_netif_allow_wifi_frame(f,len+14,0)); wifi_ready=1; WORD(HEARTBEAT)++; vpn_netif_poll(page,1); assert(WORD(STATUS)==2);
-  now+=10001; vpn_netif_poll(page,1); assert(WORD(STATUS)==1 && !netif_default && vpn_netif_protected());
-  WORD(HEARTBEAT)++; vpn_netif_poll(page,1); assert(WORD(STATUS)==1); // no silent restart on stale claim
-  command(1,1); assert(WORD(STATUS)==2); WORD(CLAIM)++; vpn_netif_poll(page,1); assert(WORD(STATUS)==1 && vpn_netif_protected());
+  now+=10001; vpn_netif_poll(page,1); assert(WORD(STATUS)==VNP1_STATUS_REVOKED && !netif_default && vpn_netif_protected());
+  WORD(HEARTBEAT)++; vpn_netif_poll(page,1); assert(WORD(STATUS)==VNP1_STATUS_REVOKED); // no silent restart on stale claim
+  command(1,1); assert(WORD(STATUS)==2); WORD(CLAIM)++; vpn_netif_poll(page,1); assert(WORD(STATUS)==VNP1_STATUS_REVOKED && vpn_netif_protected());
   WORD(MTU)=1500; command(1,1); assert(WORD(STATUS)==3 && vpn_netif_protected());
   command(2,1); assert(WORD(STATUS)==0 && !vpn_netif_protected() && netif_default==&wifi);
   assert(get32((const uint8_t *)&ip_2_ip4(dns_getserver(0))->addr)==0xc0000235);
