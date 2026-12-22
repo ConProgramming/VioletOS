@@ -37,8 +37,8 @@ is `-`; other payloads use hexadecimal. A result can report `pending`
 until the app replies. Poll the existing request ID, without repeating a
 possibly completed operation.
 
-Only the live advertising foreground process receives requests. Runtime
-refuses calls while locked, off, covered, or quarantined. Registration and
+Only the live advertising foreground process receives requests. Runtime confirms the current foreground with Display at the request and reply
+boundaries. It refuses calls while locked, off, covered, or quarantined. Registration and
 requests end on process exit or exec; outstanding requests also end on
 focus loss, agent disconnect, unpair, cancellation, or a ten-second timeout.
 A request is taken at most once. Cancellation does not undo an effect that

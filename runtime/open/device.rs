@@ -3915,6 +3915,16 @@ impl Runtime {
         self.apps[i].as_ref().map(|a| a.pid)
     }
 
+    /// Check Display at the actual request/reply boundary. A physical idle lock
+    /// or trusted question may have arrived since Runtime's last ordinary sync.
+    fn app_api_live_front(&mut self) -> Option<u32> {
+        let front = self.app_api_front().filter(|&pid| {
+            super::trusted_ui::call(Message::new(GET, SCREEN_APP_QUERY, 0).with_arg(pid)).op == OK
+        });
+        self.app_api.observe(front, sys::now_ns());
+        front
+    }
+
     pub(super) fn app_api_refresh(&mut self) {
         if !self.app_api.active() { return; }
         let front = self.app_api_front();
@@ -3933,8 +3943,8 @@ impl Runtime {
                 self.app_api.expose(pid, &methods)
             }
             "withdraw" if words.next().is_none() => { self.app_api.remove(pid); "ok\n".into() }
-            "take" if words.next().is_none() && self.app_api_front() == Some(pid) => self.app_api.take(pid),
-            "reply" if self.app_api_front() == Some(pid) => match (words.next().and_then(|n| n.parse().ok()), words.next(), words.next()) {
+            "take" if words.next().is_none() && self.app_api_live_front() == Some(pid) => self.app_api.take(pid),
+            "reply" if self.app_api_live_front() == Some(pid) => match (words.next().and_then(|n| n.parse().ok()), words.next(), words.next()) {
                 (Some(id), Some(payload), None) => self.app_api.reply(pid, id, payload),
                 _ => "error invalid_request\n".into(),
             },
@@ -3950,8 +3960,7 @@ impl Runtime {
     /// the same mailbox. A process can only receive its own advertised calls.
     pub(super) fn app_api_owner(&mut self, caller: super::app_api::Caller, verb: &str,
                                mut words: core::str::SplitWhitespace<'_>) -> String {
-        let front = self.app_api_front();
-        self.app_api.observe(front, sys::now_ns());
+        let front = self.app_api_live_front();
         match verb {
             "discover" if words.next().is_none() => {
                 let identity = front.and_then(|pid| {
