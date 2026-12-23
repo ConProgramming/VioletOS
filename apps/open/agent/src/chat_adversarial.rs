@@ -184,7 +184,8 @@ fn picker_snapshot(selected: &str, revision: &str) -> Value {
     json!({"t":"chat_models","selected":selected,"revision":revision,"options":[
         {"id":"local","label":"Violet","available":true,"reason":""},
         {"id":"bro","label":"Bro","available":false,"reason":"Connect Bro on your Mac."},
-        {"id":"codex","label":"ChatGPT","available":true,"reason":""}
+        {"id":"codex","label":"ChatGPT","available":true,"reason":""},
+        {"id":"antigravity","label":"Antigravity","available":true,"reason":""}
     ]})
 }
 

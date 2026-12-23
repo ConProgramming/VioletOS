@@ -35,7 +35,7 @@ import violet_toolchain as tc
 from fogona_firmware import firmware_cache, require_touch, touch_path, verify_touch
 ARCH = "aarch64"
 ROOT_PA = 0xc0400000
-ROOT_BYTES = 0x200000
+ROOT_BYTES = 0x300000
 FOGONA_BOOT_PARTITION_BYTES = 96 * 1024 * 1024
 FOGONA_BOOT_MANIFEST_RESERVE = 4096
 FOGONA_BOOT_V4_MAX_BYTES = FOGONA_BOOT_PARTITION_BYTES - FOGONA_BOOT_MANIFEST_RESERVE

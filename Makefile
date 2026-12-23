@@ -385,3 +385,13 @@ shield-train-tiny:
 TRACES ?= $(wildcard targets/qemu/shield-traces/benign/*.log)
 shield-fp-report:
 	HOST_RUSTC="$(HOST_RUSTC)" targets/qemu/test_shield_host.sh replay $(REPLAY) $(TRACES)
+.PHONY: showphone
+PLATFORM_TOOLS ?= $(HOME)/Library/Android/sdk/platform-tools
+showphone: build/moto-debug
+	@export PATH="$$PATH:$(PLATFORM_TOOLS)"; \
+	fastboot=$$(fastboot devices 2>/dev/null | awk 'NF>=2 {print $$1}'); \
+	android=$$(adb devices 2>/dev/null | awk 'NF==2 {print $$1" ("$$2")"}'); \
+	violet=$$($< 2>/dev/null >/dev/null && echo answering); \
+	echo "Bootloader (fastboot): $${fastboot:-not found}"; \
+	echo "Android (adb):         $${android:-not found}"; \
+	echo "VioletOS (USB):        $${violet:-not found}"

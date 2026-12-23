@@ -133,15 +133,22 @@ struct PhoneDetails: View {
             if let arch = model.phoneArch { row("System", arch) }
             row("On this Mac", model.localModelsSummary.shortLabel)
             row("ChatGPT", model.codexSignIn == .signedIn ? "Signed in" : model.codexSignIn == .inBrowser ? "Signing in…" : "Not signed in")
+            row("Google Antigravity", model.antigravitySignIn == .signedIn ? "Signed in" : model.antigravitySignIn == .inBrowser ? "Signing in…" : "Not signed in")
             if model.codexSignIn != .signedIn, let message = model.codexConnectionMessage {
                 Text(message).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
             }
             HStack(spacing: 6) {
                 if model.codexSignIn == .inBrowser {
-                    Button("Cancel sign-in", action: model.cancelCodexSignIn).buttonStyle(Pill())
+                    Button("Cancel ChatGPT sign-in", action: model.cancelCodexSignIn).buttonStyle(Pill())
                 } else if model.codexSignIn != .signedIn {
                     Button("Sign in to ChatGPT", action: model.signInToCodex).buttonStyle(Pill())
                         .accessibilityIdentifier("phone_details.signin_chatgpt")
+                }
+                if model.antigravitySignIn == .inBrowser {
+                    Button("Cancel Antigravity sign-in", action: model.cancelAntigravitySignIn).buttonStyle(Pill())
+                } else if model.antigravitySignIn != .signedIn {
+                    Button("Sign in to Antigravity", action: model.signInToAntigravity).buttonStyle(Pill())
+                        .accessibilityIdentifier("phone_details.signin_antigravity")
                 }
             }
             .padding(.top, 4)
