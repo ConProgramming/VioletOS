@@ -3921,12 +3921,14 @@ impl Runtime {
         let front = self.app_api_front().filter(|&pid| {
             super::trusted_ui::call(Message::new(GET, SCREEN_APP_QUERY, 0).with_arg(pid)).op == OK
         });
+        self.app_api.retain_preview_session(self.shm.live_session());
         self.app_api.observe(front, sys::now_ns());
         front
     }
 
     pub(super) fn app_api_refresh(&mut self) {
         if !self.app_api.active() { return; }
+        self.app_api.retain_preview_session(self.shm.live_session());
         let front = self.app_api_front();
         self.app_api.observe(front, sys::now_ns());
         if !self.agent_paired() { self.app_api.revoke_agent(); }
@@ -3961,6 +3963,9 @@ impl Runtime {
     pub(super) fn app_api_owner(&mut self, caller: super::app_api::Caller, verb: &str,
                                mut words: core::str::SplitWhitespace<'_>) -> String {
         let front = self.app_api_live_front();
+        if matches!(caller, super::app_api::Caller::Preview(session) if self.shm.live_session() != Some(session)) {
+            return "error unavailable\n".into();
+        }
         match verb {
             "discover" if words.next().is_none() => {
                 let identity = front.and_then(|pid| {

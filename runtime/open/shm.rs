@@ -148,6 +148,18 @@ mod imp {
             }
         }
 
+        /// The current attached Preview session, only while its header is live.
+        pub fn live_session(&self) -> Option<u32> {
+            let magic = ro_u32(H2G_CMD_HDR_VA + H2G_OFF_MAGIC);
+            let version = ro_u32(H2G_CMD_HDR_VA + H2G_OFF_VERSION);
+            let session = ro_u32(H2G_CMD_HDR_VA + H2G_OFF_SESSION);
+            if magic == VSHM_MAGIC && version == VSHM_VERSION && session != 0 && session == self.session {
+                Some(session)
+            } else {
+                None
+            }
+        }
+
         pub fn has_pending_cmd(&self) -> bool {
             let magic = ro_u32(H2G_CMD_HDR_VA + H2G_OFF_MAGIC);
             let ver = ro_u32(H2G_CMD_HDR_VA + H2G_OFF_VERSION);
@@ -288,9 +300,11 @@ mod imp {
             let ver = ro_u32(H2G_CMD_HDR_VA + H2G_OFF_VERSION);
             let sess = ro_u32(H2G_CMD_HDR_VA + H2G_OFF_SESSION);
             if magic != VSHM_MAGIC || ver != VSHM_VERSION || sess == 0 {
+                self.app_api.retain_preview_session(None);
                 return false;
             }
             if sess != self.shm.session {
+                self.app_api.retain_preview_session(Some(sess));
                 let prev = self.shm.session;
                 fence(Ordering::Acquire);
                 let head = ro_u32(H2G_CMD_HDR_VA + H2G_OFF_CMD_HEAD);
@@ -408,10 +422,12 @@ mod imp {
             fence(Ordering::Acquire);
             let mut processed = 0usize;
             while self.shm.cmd_tail != head && processed < CMD_RING_CAP {
+                if self.shm.live_session().is_none() { break; }
                 if head.wrapping_sub(self.shm.cmd_tail) > CMD_RING_CAP as u32 {
                     self.shm.cmd_tail = head.wrapping_sub(CMD_RING_CAP as u32);
                 }
                 let cmd = read_cmd_slot(self.shm.cmd_tail);
+                if self.shm.live_session().is_none() { break; }
                 self.shm.cmd_tail = self.shm.cmd_tail.wrapping_add(1);
                 fence(Ordering::Release);
                 rw_w32(G2H_HDR_VA + G2H_OFF_CMD_TAIL, self.shm.cmd_tail);
@@ -419,6 +435,9 @@ mod imp {
 
                 let plen = (cmd.payload_len as usize).min(CMD_PAYLOAD_MAX);
                 let (status, arg0, arg1, body) = self.shm_exec(&cmd, &cmd.payload[..plen]);
+                // A response belongs to the session that submitted it. A reconnect may
+                // reset the event ring and reuse request IDs before this call returns.
+                if self.shm.live_session().is_none() { break; }
                 push_event(&mut self.shm, cmd.req_id, status, arg0, arg1, &body, sys::now_ns());
             }
             processed
@@ -818,6 +837,9 @@ mod imp {
                     }
                 }
                 CMD_SHELL_SYS => {
+                    if cmd.payload_len as usize > CMD_PAYLOAD_MAX {
+                        return (-22, 0, 0, format_err_json("command payload exceeds VSHM slot"));
+                    }
                     let out = self.shm_shell_query(text);
                     (0, out.len() as u32, 0, out.into_bytes())
                 }
@@ -1020,7 +1042,10 @@ mod imp {
                     alloc::format!("apps={} limit={} presents={}\n", used, self.app_limit, self.frames.flips)
                 }
                 Some("ui-tree") => self.sys_ui_tree(),
-                Some("app-api") => self.app_api_owner(super::super::app_api::Caller::Preview, words.next().unwrap_or(""), words),
+                Some("app-api") => match self.shm.live_session() {
+                    Some(session) => self.app_api_owner(super::super::app_api::Caller::Preview(session), words.next().unwrap_or(""), words),
+                    None => String::from("error unavailable\n"),
+                },
                 _ => String::from("error unsupported shm query\n"),
             }
         }
@@ -1041,6 +1066,8 @@ mod imp {
         pub const fn new() -> Self { Self }
         #[inline(always)]
         pub fn has_pending_cmd(&self) -> bool { false }
+        #[inline(always)]
+        pub fn live_session(&self) -> Option<u32> { None }
         #[inline(always)]
         pub fn note_touch_delivered(&mut self, _now_ns: u64) {}
     }

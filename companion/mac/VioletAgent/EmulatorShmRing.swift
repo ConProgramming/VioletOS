@@ -204,6 +204,10 @@ final class EmulatorShmRing {
     private let readerWakeCond = NSCondition()
     private var waiters: [UInt32: (waiter: CmdWaiter, sentAtNs: UInt64)] = [:]
 
+    private static let sessionLock = NSLock()
+    // Exactly one cold preparation can be adopted; a subsequent attach
+    // (including after a Mac restart) starts a new owner session.
+    private static var preparedSession: (path: String, id: UInt32)?
     private static var nextSessionSeed: UInt32 = UInt32(truncatingIfNeeded: DispatchTime.now().uptimeNanoseconds) | 1
 
     deinit {
@@ -236,13 +240,28 @@ final class EmulatorShmRing {
 
         let session = nextNonZeroSessionId()
         initShmMemory(base: ptr, sessionId: session)
+        sessionLock.lock()
+        preparedSession = (ramURL.standardizedFileURL.path, session)
+        sessionLock.unlock()
         return session
     }
 
     private static func nextNonZeroSessionId() -> UInt32 {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
         nextSessionSeed = nextSessionSeed &+ 0x9e37_79b9
         if nextSessionSeed == 0 { nextSessionSeed = 1 }
         return nextSessionSeed
+    }
+
+    private static func consumePreparedSession(ramURL: URL, id: UInt32) -> Bool {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        guard let prepared = preparedSession, prepared.path == ramURL.standardizedFileURL.path else {
+            return false
+        }
+        preparedSession = nil
+        return id == prepared.id
     }
 
     private static func initShmMemory(base: UnsafeMutableRawPointer, sessionId: UInt32) {
@@ -286,12 +305,14 @@ final class EmulatorShmRing {
         }
 
         stateLock.lock()
-        // If `prepareGuestRAMBeforeLaunch` already seeded a valid session, adopt it so we don't drop early-boot events.
+        // Adopt a freshly prepared cold boot once so early-boot events survive.
+        // A reconnect or snapshot restore rotates the previous owner session.
         OSMemoryBarrier()
         let existingMagic = Self.loadU32(ptr, Self.offH2GCmdHdr + 0x00)
         let existingSess = Self.loadU32(ptr, Self.offH2GCmdHdr + 0x08)
         let sess: UInt32
-        if existingMagic == Self.vshmMagic && existingSess != 0 {
+        if Self.consumePreparedSession(ramURL: ramURL, id: existingSess),
+           existingMagic == Self.vshmMagic && existingSess != 0 {
             sess = existingSess
             self.touchSeq = Self.loadU32(ptr, Self.offH2GTouchHdr + 0x10)
             self.cmdHead = Self.loadU32(ptr, Self.offH2GCmdHdr + 0x10)
@@ -384,6 +405,13 @@ final class EmulatorShmRing {
         let oldFD = clearDoorbell ? doorbellFD : -1
         if clearDoorbell {
             doorbellFD = -1
+        }
+        // The guest must see the owner disconnect even if no subsequent
+        // connection arrives. Leave its own header untouched.
+        if let ptr {
+            Self.storeU32(ptr, Self.offH2GCmdHdr, 0)
+            Self.storeU32(ptr, Self.offH2GTouchHdr, 0)
+            OSMemoryBarrier()
         }
         basePtr = nil
         readerShouldStop = true

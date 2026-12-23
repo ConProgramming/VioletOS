@@ -11,12 +11,14 @@ use alloc::{
 const MAX_ENDPOINTS: usize = 32;
 const MAX_METHODS: usize = 16;
 const MAX_PAYLOAD_HEX: usize = 2048;
+/// Leaves room for the longest PID, method and command in a 484-byte VSHM slot.
+const MAX_PREVIEW_PAYLOAD_HEX: usize = 416;
 const TIMEOUT_NS: u64 = 10_000_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Caller {
     Agent(u32),
-    Preview,
+    Preview(u32),
 }
 
 struct Request {
@@ -90,6 +92,15 @@ impl Api {
     pub fn active(&self) -> bool {
         self.request.is_some()
     }
+    pub fn retain_preview_session(&mut self, session: Option<u32>) {
+        if self
+            .request
+            .as_ref()
+            .is_some_and(|r| matches!(r.caller, Caller::Preview(id) if Some(id) != session))
+        {
+            self.request = None;
+        }
+    }
     pub fn revoke_agent(&mut self) {
         if self
             .request
@@ -129,6 +140,9 @@ impl Api {
         self.observe(front, now);
         if front != Some(target) {
             return Err("wrong_app");
+        }
+        if matches!(caller, Caller::Preview(_)) && payload.len() > MAX_PREVIEW_PAYLOAD_HEX {
+            return Err("payload_too_large");
         }
         if !payload_valid(payload) || !method_valid(method) {
             return Err("invalid_request");
@@ -220,15 +234,15 @@ mod tests {
             "ok 7 calculator read calculate\n"
         );
         assert_eq!(
-            api.call(Caller::Preview, Some(8), 7, "read", "-", 1),
+            api.call(Caller::Preview(1), Some(8), 7, "read", "-", 1),
             Err("wrong_app")
         );
         assert_eq!(
-            api.call(Caller::Preview, Some(7), 7, "unknown", "-", 1),
+            api.call(Caller::Preview(1), Some(7), 7, "unknown", "-", 1),
             Err("unsupported_method")
         );
         assert_eq!(
-            api.call(Caller::Preview, Some(7), 7, "read", "00\n", 1),
+            api.call(Caller::Preview(1), Some(7), 7, "read", "00\n", 1),
             Err("invalid_request")
         );
         let owner = Caller::Agent(99);
@@ -237,7 +251,7 @@ mod tests {
         assert_eq!(api.reply(7, id, "33"), "error no_request\n");
         assert_eq!(api.take(7), format!("ok {id} calculate 3132\n"));
         assert_eq!(api.take(7), "empty\n");
-        assert_eq!(api.result(Caller::Preview, id), "error no_request\n");
+        assert_eq!(api.result(Caller::Preview(1), id), "error no_request\n");
         assert_eq!(api.reply(7, id, "33"), "ok\n");
         assert_eq!(api.result(owner, id), "ok 33\n");
         assert_eq!(api.result(owner, id), "error no_request\n");
@@ -248,16 +262,75 @@ mod tests {
         api.expose(7, &["read"]);
         let owner = Caller::Agent(9);
         let id = api.call(owner, Some(7), 7, "read", "-", 1).unwrap();
-        assert_eq!(api.cancel(Caller::Preview, id), "error no_request\n");
+        assert_eq!(api.cancel(Caller::Preview(1), id), "error no_request\n");
         api.revoke_agent();
         assert_eq!(api.take(7), "empty\n");
         let id = api
-            .call(Caller::Preview, Some(7), 7, "read", "-", 2)
+            .call(Caller::Preview(1), Some(7), 7, "read", "-", 2)
             .unwrap();
         api.revoke_agent();
         assert_eq!(api.take(7), format!("ok {id} read -\n"));
-        assert_eq!(api.cancel(Caller::Preview, id), "ok\n");
+        assert_eq!(api.cancel(Caller::Preview(1), id), "ok\n");
         assert_eq!(api.reply(7, id, "-"), "error no_request\n");
+    }
+
+    #[test]
+    fn preview_requests_belong_to_one_live_session() {
+        let mut api = Api::default();
+        api.expose(7, &["read"]);
+        let old = Caller::Preview(41);
+        let new = Caller::Preview(42);
+        let id = api.call(old, Some(7), 7, "read", "-", 1).unwrap();
+        api.retain_preview_session(Some(41));
+        assert_eq!(api.result(new, id), "error no_request\n");
+        assert_eq!(api.result(old, id), "pending\n");
+        api.retain_preview_session(Some(42));
+        assert_eq!(api.take(7), "empty\n");
+        assert_eq!(api.result(new, id), "error no_request\n");
+        let id = api.call(new, Some(7), 7, "read", "-", 2).unwrap();
+        assert!(api.take(7).starts_with("ok "));
+        assert_eq!(api.reply(7, id, "00"), "ok\n");
+        api.retain_preview_session(None);
+        assert_eq!(api.result(new, id), "error no_request\n");
+        let id = api
+            .call(Caller::Agent(9), Some(7), 7, "read", "-", 3)
+            .unwrap();
+        api.retain_preview_session(None);
+        assert_eq!(api.result(Caller::Agent(9), id), "pending\n");
+    }
+
+    #[test]
+    fn preview_payload_limit_fits_the_longest_wire_command() {
+        let mut api = Api::default();
+        let method = "m".repeat(32);
+        let target = u32::MAX;
+        api.expose(target, &[&method]);
+        let payload = "ab".repeat(MAX_PREVIEW_PAYLOAD_HEX / 2);
+        let command = format!("app-api call {target} {method} {payload}");
+        assert!(command.len() <= crate::open::shm_ring::CMD_PAYLOAD_MAX);
+        let caller = Caller::Preview(1);
+        let id = api
+            .call(caller, Some(target), target, &method, &payload, 1)
+            .unwrap();
+        assert!(api.take(target).ends_with(&format!("{payload}\n")));
+        let full_reply = "cd".repeat(MAX_PAYLOAD_HEX / 2);
+        assert_eq!(api.reply(target, id, &full_reply), "ok\n");
+        assert_eq!(api.result(caller, id), format!("ok {full_reply}\n"));
+        let oversized = format!("{payload}ab");
+        assert_eq!(
+            api.call(caller, Some(target), target, &method, &oversized, 2),
+            Err("payload_too_large")
+        );
+        assert!(api
+            .call(
+                Caller::Agent(9),
+                Some(target),
+                target,
+                &method,
+                &full_reply,
+                2
+            )
+            .is_ok());
     }
 
     #[test]

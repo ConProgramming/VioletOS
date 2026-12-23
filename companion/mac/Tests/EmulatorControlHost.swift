@@ -1255,6 +1255,17 @@ enum EmulatorControlHost {
         guestRunning = false
         shm.rotateSessionBeforeReset(ramURL: ramURL)
         try check(!shm.isGuestReady && !shm.isDisplayReady, "reset must invalidate previous guest acks until reboot")
+        let beforeReconnect = gLoad32(EmulatorShmRing.offH2GCmdHdr + 0x08)
+        shm.detach()
+        try check(gLoad32(EmulatorShmRing.offH2GCmdHdr) == 0, "detach must revoke the host session")
+        // Also cover reconnecting to a guest left by a crashed host.
+        gStore32(EmulatorShmRing.offH2GCmdHdr + 0x04, EmulatorShmRing.vshmVersion)
+        gStore32(EmulatorShmRing.offH2GCmdHdr + 0x08, beforeReconnect)
+        gStore32(EmulatorShmRing.offH2GCmdHdr, EmulatorShmRing.vshmMagic)
+        try check(shm.attach(ramURL: ramURL), "reconnect failed")
+        try check(gLoad32(EmulatorShmRing.offH2GCmdHdr + 0x08) != beforeReconnect,
+                  "reconnect must use a new owner session")
+        try check(!shm.isGuestReady, "the old guest acknowledgement must not authorize the new session")
     }
 
     // MARK: - 6. Live RAM Hot-Swap (VHSP) Protocol & initfs Override Persistence

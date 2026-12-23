@@ -1,7 +1,7 @@
 # App-owned operations
 
 Apps may advertise named operations through `violet::app_api`. The request
-and response are opaque bytes (up to 1,024 each). The app defines the
+and response are opaque bytes (up to 1,024 each on the paired Agent channel). The app defines the
 contract and what data it exposes. Operations run on the app's event loop,
 with its ordinary isolation and permissions. Apps should check their own
 state and obtain any confirmation needed for sensitive effects.
@@ -40,9 +40,12 @@ possibly completed operation.
 Only the live advertising foreground process receives requests. Runtime confirms the current foreground with Display at the request and reply
 boundaries. It refuses calls while locked, off, covered, or quarantined. Registration and
 requests end on process exit or exec; outstanding requests also end on
-focus loss, agent disconnect, unpair, cancellation, or a ten-second timeout.
+focus loss, agent disconnect, unpair, Preview reconnect/session rotation,
+cancellation, or a ten-second timeout.
 A request is taken at most once. Cancellation does not undo an effect that
 the app has already completed. The developer QEMU SHM shell query supports
 the same `app-api discover/call/result/cancel` commands independently of the
-paired Agent. Runtime neither interprets the payload nor synthesizes input
+paired Agent. Preview accepts up to 208 request bytes in its bounded 484-byte
+command slot; replies use the existing large-response transport and support up
+to 1,024 bytes. Runtime neither interprets the payload nor synthesizes input
 or grants additional device permissions.
