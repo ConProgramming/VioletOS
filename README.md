@@ -345,6 +345,12 @@ On November 30, 2026 CI jobs took 5.5 to 6.5 minutes, and up to 10.6 on a slow m
 
 The handset image and handset tests need the factory files and run locally. The public HTTPS endpoint test is separate: `make test-wifi-live`.
 
+## Community projects
+
+Made by others with VioletOS, and not run by the VioletOS project. To add yours, open a pull request with a line here.
+
+- [VioletOS.dev](https://violetos.dev) by [@its_xlab](https://x.com/its_xlab): VioletOS in a web browser, with nothing to install. [TinyARM](https://trylle.com/xlab/tinyarm), an AArch64 emulator in WebAssembly, boots the QEMU image, and terminal panes beside the phone run a shell on it ([source](https://github.com/xlab/violetOS-dev)).
+
 ## Design documents
 
 - [Developing on your Violet](docs/developing-on-your-violet.md): official release vs. local dev builds, key pinning (Key ID 1 vs. Key ID 2), A/B OTA channels, and returning to production OTAs.
