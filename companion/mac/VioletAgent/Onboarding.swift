@@ -3,6 +3,7 @@
 // and the one new chat a newly paired phone gets. Foundation only, so Tests/OnboardingHost.swift checks all of it.
 // OnboardingView.swift draws it and runs what it decides.
 import Foundation
+import CoreGraphics
 
 // MARK: the choice
 
@@ -122,6 +123,18 @@ enum OnboardingLaunch: Equatable {
 
     static func previewOnly(_ arguments: [String]) -> Bool {
         arguments.contains("--preview-only")
+    }
+
+    /// Restore the prior normal window when there is one. A direct compact
+    /// launch needs enough room for both the sidebar and the 340-point Preview.
+    static func restoredPreviewFrame(compact: CGRect, previous: CGRect?, visible: CGRect) -> CGRect {
+        var frame = previous ?? CGRect(x: compact.maxX - 1100, y: compact.minY,
+                                       width: 1100, height: compact.height)
+        frame.size.width = min(max(frame.width, 980), visible.width)
+        frame.size.height = min(frame.height, visible.height)
+        frame.origin.x = min(max(frame.minX, visible.minX), visible.maxX - frame.width)
+        frame.origin.y = min(max(frame.minY, visible.minY), visible.maxY - frame.height)
+        return frame
     }
 
     static func decide(record: OnboardingRecord?, signals: ExistingSignals, arguments: [String], fresh: Bool) -> OnboardingLaunch {

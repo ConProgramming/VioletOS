@@ -26,7 +26,29 @@ enum ShellRequest: Equatable {
 final class ShellRouter: ObservableObject {
     static let shared = ShellRouter()
     @Published var pending: ShellRequest?
-    @Published var previewOnly = OnboardingLaunch.previewOnly(CommandLine.arguments)
+    @Published private(set) var previewOnly = OnboardingLaunch.previewOnly(CommandLine.arguments)
+    private var normalWindowFrame: CGRect?
+
+    @MainActor func hideChat() {
+        normalWindowFrame = NSApp.keyWindow?.frame
+        previewOnly = true
+    }
+
+    @MainActor func showChat() {
+        let window = NSApp.keyWindow
+        let frame = window.flatMap { window in
+            window.screen.map {
+                OnboardingLaunch.restoredPreviewFrame(compact: window.frame,
+                    previous: normalWindowFrame, visible: $0.visibleFrame)
+            }
+        }
+        previewOnly = false
+        // Let SwiftUI restore the normal content-size constraints before sizing
+        // the window. Its minimum width alone can leave the chat clipped.
+        if let window, let frame {
+            DispatchQueue.main.async { window.setFrame(frame, display: true) }
+        }
+    }
     /// Settings opens on Models (read as the page is made), and turns to it when already open
     var openModels = false
     @Published var modelsAsked = 0

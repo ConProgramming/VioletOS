@@ -355,7 +355,7 @@ struct AgentShell<PhonePage: View>: View {
                 ZStack {
                     if panelShown {
                         PhonePanel(emulator: Emulator.shared, close: hidePhone, pair: { tab = .phone },
-                                   compact: { router.previewOnly = true })
+                                   compact: { router.hideChat() })
                             .id(stamp)
                             .transition(.move(edge: .trailing).combined(with: .opacity))
                     }

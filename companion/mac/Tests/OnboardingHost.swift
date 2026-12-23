@@ -2,6 +2,7 @@
 // choice screen offers, what the sidebar says about the local models, and a newly paired phone's one new chat.
 // Run by `make test-unit` on a Mac.
 import Foundation
+import CoreGraphics
 
 var failures = 0
 func check(_ ok: @autoclosure () -> Bool, _ what: String, line: Int = #line) {
@@ -40,6 +41,16 @@ struct OnboardingHost {
         check(OnboardingLaunch.decide(record: nil, signals: nobody, arguments: ["app", "--preview-only"], fresh: false) == .skip, "live Preview-only launch skips setup")
         check(OnboardingLaunch.previewOnly(["app", "--preview-only"]), "Preview-only requests the compact layout")
         check(!OnboardingLaunch.previewOnly(["app", "--emulator"]), "ordinary emulator launches retain their layout")
+        let visible = CGRect(x: 0, y: 0, width: 1512, height: 900)
+        let compact = CGRect(x: 893, y: 100, width: 340, height: 760)
+        let restored = OnboardingLaunch.restoredPreviewFrame(compact: compact, previous: nil, visible: visible)
+        check(restored.width == 1100 && visible.contains(restored), "direct launch restores usable chat within display")
+        let normal = CGRect(x: 80, y: 40, width: 1200, height: 800)
+        check(OnboardingLaunch.restoredPreviewFrame(compact: compact, previous: normal, visible: visible) == normal,
+              "compact toggle remembers regular window")
+        let smallDisplay = CGRect(x: 0, y: 0, width: 800, height: 600)
+        check(smallDisplay.contains(OnboardingLaunch.restoredPreviewFrame(compact: compact, previous: normal, visible: smallDisplay)),
+              "restoration stays on the current display")
         check(OnboardingLaunch.decide(record: done, signals: ExistingSignals(savedPhones: 2), arguments: [], fresh: true) == .show, "the fixture shows it whatever is on disk")
         check(OnboardingRecord.existingUser.path == nil && OnboardingRecord.existingUser.done, "an existing user has nothing chosen and nothing gated")
 

@@ -18,8 +18,8 @@ struct AgentWindow: View {
     var body: some View {
         Group {
             if router.previewOnly && !onboarding.needed {
-                PhonePanel(emulator: Emulator.shared, close: { router.previewOnly = false },
-                           pair: { router.previewOnly = false; router.pending = .violetTab },
+                PhonePanel(emulator: Emulator.shared, close: { router.showChat() },
+                           pair: { router.showChat(); router.pending = .violetTab },
                            showChat: true)
                     .padding(.top, 40)
                     .background(Violet.side)
