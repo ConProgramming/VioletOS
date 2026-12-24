@@ -29,6 +29,7 @@ final class HostModel: ObservableObject {
     private var wakeObserver: NSObjectProtocol?
     private var terminateObserver: NSObjectProtocol?
     private var lastAntigravityCheckAt = Date.distantPast
+    private var lastClaudeCheckAt = Date.distantPast
     private let activeFixtureMode = ModelInstallFixtureMode.fromEnvironment()
     private var modelInstaller: ModelInstallCoordinator!
     private var resourceMonitor: ModelResourceMonitor!
@@ -88,28 +89,43 @@ final class HostModel: ObservableObject {
     @Published private(set) var antigravitySignIn: CodexSignIn = .checking
     @Published private(set) var antigravityAccount: String?
     @Published private(set) var antigravitySignInProblem: String?
+    @Published private(set) var claudeInstalled: Bool = ClaudeCode.cloudBinary() != nil
+    @Published private(set) var claudeSignIn: CodexSignIn = .checking
+    @Published private(set) var claudeAccount: String?
+    @Published private(set) var claudeSignInProblem: String?
+    @Published private(set) var claudeSignInAcceptsCode = false
     @Published private(set) var defaultCloudProvider: CloudProviderDefault = CloudProviderDefault.saved() ?? .codex
     private var chatGPTAccountConnected = false
+    private(set) var cloudAccountGenerations = CloudAccountGenerations()
     private var antigravitySignInAttempt: AntigravitySignIn?
+    private var claudeSignInAttempt: ClaudeCodeSignIn?
 
     var codexConnected: Bool {
         chatGPTAccountConnected || tenants.values.contains { $0.codexSignIn == .signedIn }
     }
 
     /// Active default cloud provider for builds, Mac chat, and phone app Q&A.
-    /// Automatically uses Google Antigravity when only Antigravity is connected.
+    /// Automatically uses whichever cloud account is signed in when the saved default isn't connected.
     var effectiveCloudProvider: CloudProviderDefault {
         CloudProviderDefault.effective(
             preferred: CloudProviderDefault.saved() ?? defaultCloudProvider,
             codexSignedIn: codexConnected,
-            antigravitySignedIn: antigravitySignIn == .signedIn
+            antigravitySignedIn: antigravitySignIn == .signedIn,
+            claudeSignedIn: claudeSignIn == .signedIn
         )
     }
 
     func setDefaultCloudProvider(_ provider: CloudProviderDefault) {
         defaultCloudProvider = provider
         AgentIsolation.defaults.set(provider.rawValue, forKey: CloudProviderDefault.preferenceKey)
-        MacChat.shared.setCloudProvider(provider == .antigravity ? .antigravity : .codex)
+        let macProvider: ModelProvider = {
+            switch provider {
+            case .antigravity: return .antigravity
+            case .claude: return .claude
+            case .codex: return .codex
+            }
+        }()
+        MacChat.shared.setCloudProvider(macProvider)
         for tenant in tenants.values {
             tenant.syncPreferredAppBackend()
             tenant.refreshLocalModels(notifyHost: false)
@@ -206,6 +222,7 @@ final class HostModel: ObservableObject {
         modelChoices.onPick = { [weak self] provider in self?.modelPicked(provider) }
         modelChoices.fetchModels = { [weak self] done in self?.fetchChatGPTModels(done) ?? {} }
         modelChoices.fetchAntigravityModels = { [weak self] done in self?.fetchAntigravityModels(done) ?? {} }
+        modelChoices.fetchClaudeModels = { [weak self] done in self?.fetchClaudeModels(done) ?? {} }
         modelChoices.fetchBro = { BroAgent.fetchTaskModels(refresh: $0, $1) }
         appModel.send = { [weak self] key, message in self?.tenants[key]?.sendModel(message) }
         appModel.phoneLog = { [weak self] key, message in self?.tenants[key]?.log(message) }
@@ -226,6 +243,15 @@ final class HostModel: ObservableObject {
                 let login = AntigravityLogin(binary: binary)
                 return CodexAnswerer(session: agy, serviceName: "Antigravity", log: { [weak self] in self?.log($0) }) { ready in
                     agy.start(login: login, account: { _ in }, ready: ready)
+                }
+            case .claude(let binary):
+                guard let self else { return nil }
+                let workspace = self.support.appendingPathComponent("app-model")
+                try? FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+                let cc = ClaudeCode("apps", workspace: workspace, instructions: AppModelText.instructions, tools: [], sandbox: "read-only", effort: "low")
+                let login = ClaudeCodeLogin(binary: binary)
+                return CodexAnswerer(session: cc, serviceName: "Claude Code", log: { [weak self] in self?.log($0) }) { ready in
+                    cc.start(login: login, account: { _ in }, ready: ready)
                 }
             }
         }
@@ -255,6 +281,7 @@ final class HostModel: ObservableObject {
             self.tenants.values.forEach { $0.refreshLocalModels(notifyHost: false) }
             self.refreshLocalModels()
             self.recheckAntigravityAccountIfNeeded(force: false)
+            self.recheckClaudeAccountIfNeeded(force: false)
         }
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
@@ -262,6 +289,7 @@ final class HostModel: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             self?.recheckAntigravityAccountIfNeeded(force: true)
+            self?.recheckClaudeAccountIfNeeded(force: true)
         }
         terminateObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification,
@@ -270,7 +298,10 @@ final class HostModel: ObservableObject {
         ) { [weak self] _ in
             self?.antigravitySignInAttempt?.cancel()
             self?.antigravitySignInAttempt = nil
+            self?.claudeSignInAttempt?.cancel()
+            self?.claudeSignInAttempt = nil
             Antigravity.stopAll()
+            ClaudeCode.stopAll()
         }
         let executor: any ModelInstallExecutor
         if let fixture = activeFixtureMode {
@@ -350,31 +381,31 @@ final class HostModel: ObservableObject {
             // Completing setup is an explicit choice. Loading an older onboarding
             // record never invokes this callback or changes existing profiles.
             let selected: AgentBackendKind
-            switch path {
-            case .chatGPT:
-                selected = cloudProvider == .antigravity ? .antigravity : .codex
-                self.setDefaultCloudProvider(cloudProvider)
+            let activateChosenCloud = {
                 if cloudProvider == .antigravity && self.antigravitySignIn == .signedIn {
                     let login = Antigravity.cloudBinary().map(AntigravityLogin.init(binary:))
                     self.antigravityConnected(ChatGPTAccount(email: self.antigravityAccount, workspace: nil), client: nil)
-                    for tenant in self.tenants.values {
-                        tenant.syncAntigravity(status: .signedIn, login: login)
-                    }
+                    for tenant in self.tenants.values { tenant.syncAntigravity(status: .signedIn, login: login) }
+                } else if cloudProvider == .claude && self.claudeSignIn == .signedIn {
+                    let login = ClaudeCode.cloudBinary().map(ClaudeCodeLogin.init(binary:))
+                    self.claudeConnected(ChatGPTAccount(email: self.claudeAccount, workspace: nil), client: nil)
+                    for tenant in self.tenants.values { tenant.syncClaude(status: .signedIn, login: login) }
                 }
+            }
+            switch path {
+            case .chatGPT:
+                selected = cloudProvider == .antigravity ? .antigravity : (cloudProvider == .claude ? .claude : .codex)
+                self.setDefaultCloudProvider(cloudProvider)
+                activateChosenCloud()
             case .both:
                 selected = .local
                 self.setDefaultCloudProvider(cloudProvider)
-                if cloudProvider == .antigravity && self.antigravitySignIn == .signedIn {
-                    let login = Antigravity.cloudBinary().map(AntigravityLogin.init(binary:))
-                    self.antigravityConnected(ChatGPTAccount(email: self.antigravityAccount, workspace: nil), client: nil)
-                    for tenant in self.tenants.values {
-                        tenant.syncAntigravity(status: .signedIn, login: login)
-                    }
-                }
+                activateChosenCloud()
             case .local:
                 selected = .local
                 for tenant in self.tenants.values {
                     tenant.syncAntigravity(status: self.antigravitySignIn, login: nil)
+                    tenant.syncClaude(status: self.claudeSignIn, login: nil)
                 }
                 self.refreshAppBackendSelection()
                 self.refreshLocalModels()
@@ -393,7 +424,10 @@ final class HostModel: ObservableObject {
         }
         _ = ownerOS // goes on with a system that was on its way when the app last ended
         phoneTwinSync.transport = self
-        DispatchQueue.main.async { self.checkAntigravityAccount() }
+        DispatchQueue.main.async {
+            self.checkAntigravityAccount()
+            self.checkClaudeAccount()
+        }
         phoneTwinSync.applier = Emulator.shared
 
         let initialEmu = Emulator.shared
@@ -633,10 +667,27 @@ final class HostModel: ObservableObject {
 
     // MARK: model choices
 
+    /// Retires cached builders and phone app-model sessions bound to `provider` whenever its
+    /// account signs out or changes, across all tenants.
+    func retireCloudSessions(for provider: CloudProviderDefault, invalidateGeneration: Bool = false) {
+        if invalidateGeneration { cloudAccountGenerations.invalidate(provider) }
+        for tenant in tenants.values { tenant.invalidateCloudBuilder(for: provider) }
+        appModel.retireModel(where: { backend in
+            switch (provider, backend) {
+            case (.codex, .codex), (.claude, .claude), (.antigravity, .antigravity): return true
+            default: return false
+            }
+        })
+    }
+
     /// A sign-in check reported ready (the voice worker was started first): whose account it is, then its models.
     func chatGPTConnected(_ account: ChatGPTAccount, client: String?) {
         chatGPTAccountConnected = true
+        let generationChanged = cloudAccountGenerations.update(provider: .codex, signedIn: true, accountKey: account.key)
         modelChoices.signedIn(account, client: client)
+        if generationChanged || modelChoices.accountChanged {
+            retireCloudSessions(for: .codex, invalidateGeneration: !generationChanged)
+        }
         // nothing was said yet, so there is no chat to keep from the new account
         if modelChoices.accountChanged, MacChat.shared.lines.isEmpty, !tenants.values.contains(where: \.hasConversation) {
             modelChoices.newChat()
@@ -651,6 +702,7 @@ final class HostModel: ObservableObject {
     /// Signed out from one chat is signed out for every phone of this profile. Nothing local stops.
     func chatGPTDidSignOut() {
         chatGPTAccountConnected = false
+        retireCloudSessions(for: .codex, invalidateGeneration: true)
         for tenant in tenants.values { tenant.chatGPTSignedOut() }
         if MacChat.shared.status != .signIn { MacChat.shared.signedOut() }
         refreshLocalModels()
@@ -746,7 +798,11 @@ final class HostModel: ObservableObject {
     func antigravityDidSignOut() { applyAntigravity(status: .required, email: nil, notifySignOut: true) }
 
     func antigravityConnected(_ account: ChatGPTAccount, client: String?) {
+        let generationChanged = cloudAccountGenerations.update(provider: .antigravity, signedIn: true, accountKey: account.key)
         modelChoices.antigravitySignedIn(account, client: client)
+        if generationChanged || modelChoices.antigravityAccountChanged {
+            retireCloudSessions(for: .antigravity, invalidateGeneration: !generationChanged)
+        }
         if modelChoices.antigravityAccountChanged {
             if MacChat.shared.lines.isEmpty, !tenants.values.contains(where: \.hasConversation) { modelChoices.newChat() }
             else { tenants.values.forEach { $0.markAntigravityAccountChangedIfRunning() } }
@@ -770,7 +826,7 @@ final class HostModel: ObservableObject {
             }
             if CloudDiscoveryPolicy.shouldAutoSelectProvider(
                 explicitUserAction: explicitUserAction,
-                codexConnected: codexConnected,
+                codexConnected: codexConnected || claudeSignIn == .signedIn,
                 savedDefault: CloudProviderDefault.saved()
             ) {
                 defaultCloudProvider = .antigravity
@@ -783,8 +839,11 @@ final class HostModel: ObservableObject {
                 antigravityConnected(ChatGPTAccount(email: email, workspace: nil), client: nil)
                 if !wasSignedIn && MacChat.shared.cloudProvider == .antigravity { MacChat.shared.signedInElsewhere() }
             }
-        } else if notifySignOut, MacChat.shared.cloudProvider == .antigravity, MacChat.shared.status != .signIn {
-            MacChat.shared.signedOut()
+        } else if notifySignOut || wasSignedIn {
+            retireCloudSessions(for: .antigravity, invalidateGeneration: true)
+            if notifySignOut, MacChat.shared.cloudProvider == .antigravity, MacChat.shared.status != .signIn {
+                MacChat.shared.signedOut()
+            }
         }
         let tenantLogin = isLocalOnlyMode ? nil : login
         for tenant in tenants.values {
@@ -794,10 +853,169 @@ final class HostModel: ObservableObject {
         objectWillChange.send()
     }
 
+    // MARK: Claude Code
+
+    func installClaude() {
+        if ChatGPTBrowser.open(ClaudeCodeLogin.installURL) {
+            claudeSignInProblem = nil
+        } else {
+            claudeSignInProblem = "Couldn’t open your browser. Install the Claude Code CLI (claude) from \(ClaudeCodeLogin.installURL.absoluteString)"
+        }
+    }
+
+    func recheckClaudeAccountIfNeeded(force: Bool) {
+        let nowInstalled = ClaudeCode.cloudBinary() != nil
+        let installChanged = nowInstalled != claudeInstalled
+        if installChanged {
+            claudeInstalled = nowInstalled
+            if nowInstalled { claudeSignInProblem = nil }
+        }
+        guard claudeSignInAttempt == nil, nowInstalled,
+              force || installChanged || Date().timeIntervalSince(lastClaudeCheckAt) >= 30 else { return }
+        checkClaudeAccount(notifySignOutIfPreviouslySignedIn: claudeSignIn == .signedIn)
+    }
+
+    func checkClaudeAccount(notifySignOutIfPreviouslySignedIn: Bool = false) {
+        guard let binary = ClaudeCode.cloudBinary() else {
+            claudeInstalled = false
+            applyClaude(status: .required, email: nil)
+            return
+        }
+        claudeInstalled = true
+        lastClaudeCheckAt = Date()
+        if !notifySignOutIfPreviouslySignedIn { claudeSignIn = .checking }
+        ClaudeCodeLogin(binary: binary).checkStatus { [weak self] st in
+            guard let self else { return }
+            let wasSignedIn = notifySignOutIfPreviouslySignedIn || self.claudeSignIn == .signedIn
+            self.applyClaude(status: st.signedIn ? .signedIn : .required, email: st.signedIn ? st.email : nil,
+                             notifySignOut: wasSignedIn && !st.signedIn, explicitUserAction: false)
+        }
+    }
+
+    func signInToClaude() {
+        claudeSignInAttempt?.cancel()
+        claudeSignInAttempt = nil
+        claudeSignInProblem = nil
+        claudeSignInAcceptsCode = false
+        guard let binary = ClaudeCode.cloudBinary() else {
+            claudeSignInProblem = ClaudeCodeSignIn.Failure.start
+            return
+        }
+        let attempt = ClaudeCodeSignIn(login: ClaudeCodeLogin(binary: binary), openBrowser: ChatGPTBrowser.open)
+        attempt.onManualCodeAvailable = { [weak self, weak attempt] available in
+            guard let self, let attempt, self.claudeSignInAttempt === attempt else { return }
+            self.claudeSignInAcceptsCode = available
+        }
+        claudeSignInAttempt = attempt
+        applyClaude(status: .inBrowser, email: claudeAccount)
+        attempt.start { [weak self, weak attempt] outcome in
+            guard let self, let attempt, self.claudeSignInAttempt === attempt else { return }
+            self.claudeSignInAttempt = nil
+            self.claudeSignInAcceptsCode = false
+            switch outcome {
+            case .signedIn(let already, let email):
+                if !already { ChatGPTBrowser.comeBack() }
+                self.claudeSignInProblem = nil
+                self.applyClaude(status: .signedIn, email: email, runMissions: true, explicitUserAction: true)
+            case .canceled:
+                self.claudeSignInProblem = nil
+                self.applyClaude(status: .required, email: nil)
+            case .failed(let why):
+                self.claudeSignInProblem = why
+                self.applyClaude(status: .required, email: nil)
+            }
+        }
+    }
+
+    /// Submits a one-time authentication code to the active Claude Code login attempt without logging or storing it.
+    @discardableResult
+    func submitClaudeSignInCode(_ code: String) -> Bool {
+        let attempt = claudeSignInAttempt ?? MacChat.shared.activeClaudeSignInAttempt
+        guard let attempt, attempt.submitCode(code) else { return false }
+        claudeSignInAcceptsCode = false
+        return true
+    }
+
+    func cancelClaudeSignIn() {
+        claudeSignInAttempt?.cancel()
+        claudeSignInAttempt = nil
+        claudeSignInAcceptsCode = false
+        if claudeSignIn == .inBrowser { applyClaude(status: .required, email: nil) }
+    }
+
+    func signOutOfClaude() {
+        claudeSignInAttempt?.cancel()
+        claudeSignInAttempt = nil
+        claudeSignInAcceptsCode = false
+        applyClaude(status: .required, email: nil, notifySignOut: true)
+        if let binary = ClaudeCode.cloudBinary() { ClaudeCodeLogin(binary: binary).logout() }
+    }
+
+    func claudeDidSignIn() {
+        applyClaude(status: .signedIn, email: claudeAccount, runMissions: true, explicitUserAction: true)
+    }
+    func claudeDidSignOut() { applyClaude(status: .required, email: nil, notifySignOut: true) }
+
+    func claudeConnected(_ account: ChatGPTAccount, client: String?) {
+        let generationChanged = cloudAccountGenerations.update(provider: .claude, signedIn: true, accountKey: account.key)
+        modelChoices.claudeSignedIn(account, client: client)
+        if generationChanged || modelChoices.claudeAccountChanged {
+            retireCloudSessions(for: .claude, invalidateGeneration: !generationChanged)
+        }
+        if modelChoices.claudeAccountChanged {
+            if MacChat.shared.lines.isEmpty, !tenants.values.contains(where: \.hasConversation) { modelChoices.newChat() }
+            else { tenants.values.forEach { $0.markClaudeAccountChangedIfRunning() } }
+        }
+        DispatchQueue.main.async { [weak self] in
+            self?.modelChoices.refreshClaudeModels(.stale)
+            self?.tenants.values.forEach { $0.claudeReady() }
+        }
+    }
+
+    private func applyClaude(status: CodexSignIn, email: String?, notifySignOut: Bool = false,
+                             runMissions: Bool = false, explicitUserAction: Bool = false) {
+        let wasSignedIn = claudeSignIn == .signedIn
+        claudeSignIn = status
+        claudeAccount = status == .signedIn ? email : nil
+        let login = status == .signedIn ? ClaudeCode.cloudBinary().map(ClaudeCodeLogin.init(binary:)) : nil
+        if status == .signedIn {
+            claudeSignInProblem = nil
+            if let setup, CloudDiscoveryPolicy.shouldLeaveLocalMode(record: setup.record, explicitUserAction: explicitUserAction) {
+                setup.connectedChatGPT()
+            }
+            if CloudDiscoveryPolicy.shouldAutoSelectProvider(
+                explicitUserAction: explicitUserAction,
+                codexConnected: codexConnected || antigravitySignIn == .signedIn,
+                savedDefault: CloudProviderDefault.saved()
+            ) {
+                defaultCloudProvider = .claude
+                if !MacChat.shared.inTurn && MacChat.shared.cloudProvider != .claude {
+                    MacChat.shared.setCloudProvider(.claude)
+                }
+            }
+            let canActivate = setup.map { CloudDiscoveryPolicy.shouldActivateCloud(record: $0.record, onboardingNeeded: $0.needed) } ?? true
+            if canActivate {
+                claudeConnected(ChatGPTAccount(email: email, workspace: nil), client: nil)
+                if !wasSignedIn && MacChat.shared.cloudProvider == .claude { MacChat.shared.signedInElsewhere() }
+            }
+        } else if notifySignOut || wasSignedIn {
+            retireCloudSessions(for: .claude, invalidateGeneration: true)
+            if notifySignOut, MacChat.shared.cloudProvider == .claude, MacChat.shared.status != .signIn {
+                MacChat.shared.signedOut()
+            }
+        }
+        let tenantLogin = isLocalOnlyMode ? nil : login
+        for tenant in tenants.values {
+            tenant.syncClaude(status: status, login: tenantLogin, signedOut: notifySignOut, runMissions: runMissions)
+        }
+        refreshLocalModels()
+        objectWillChange.send()
+    }
+
     /// A pick reaches every agent at once, not only the phone shown.
     private func modelPicked(_ provider: ModelProvider) {
         for tenant in tenants.values { tenant.modelChoiceChanged(provider) }
-        if provider == .codex || provider == .antigravity { MacChat.shared.choiceChanged() }
+        if provider == .codex || provider == .claude || provider == .antigravity { MacChat.shared.choiceChanged() }
     }
 
     /// A phone started a new conversation after a cloud account changed: no other open session may carry the
@@ -843,6 +1061,22 @@ final class HostModel: ObservableObject {
         return { agy.stop() }
     }
 
+    /// The signed-in Claude Code account's available models over a short-lived stream-json session.
+    private func fetchClaudeModels(_ done: @escaping (FetchedModels?) -> Void) -> () -> Void {
+        guard let binary = ClaudeCode.cloudBinary() else {
+            done(nil)
+            return {}
+        }
+        let login = ClaudeCodeLogin(binary: binary)
+        let cc = ClaudeCode("models", workspace: support, instructions: "", tools: [])
+        cc.start(login: login, listOnly: true, account: { _ in }, ready: { error in
+            guard error == nil else { return done(nil) }
+            done(FetchedModels(account: ChatGPTAccount(email: cc.accountEmail, workspace: nil),
+                               client: cc.clientVersion, models: CatalogModel.list(cc.available)))
+        })
+        return { cc.stop() }
+    }
+
     static let unifiedChatResetNotification = Notification.Name("violet.unifiedChat.reset")
 
     /// Resets transient chat state and queued messages across MacChat and all paired device models.
@@ -853,7 +1087,7 @@ final class HostModel: ObservableObject {
         modelChoices.newChat()
         MacChat.shared.newChat()
         for tenant in tenants.values {
-            if ChatSendRouter.newChatEnds(shown: tenant === source, chatGPT: tenant.backendKind == .codex || tenant.backendKind == .antigravity, accountChanged: accountChanged) {
+            if ChatSendRouter.newChatEnds(shown: tenant === source, chatGPT: tenant.backendKind == .codex || tenant.backendKind == .claude || tenant.backendKind == .antigravity, accountChanged: accountChanged) {
                 tenant.clearActiveChatState()
             } else { tenant.forgetCloudContext() }
             ConversationLedger.of(tenant).resetForNewChat()
@@ -1258,6 +1492,7 @@ final class HostModel: ObservableObject {
             switch appModel.backend {
             case .chat(let port): appBackendSnap = .localChat(port: port)
             case .codex: appBackendSnap = .codex
+            case .claude: appBackendSnap = .claude
             case .antigravity: appBackendSnap = .antigravity
             case nil: appBackendSnap = .none
             }
@@ -1292,6 +1527,7 @@ final class HostModel: ObservableObject {
                     choice: AppBuilderChoice.select(
                         codexSignedIn: codexConnected,
                         antigravitySignedIn: antigravitySignIn == .signedIn,
+                        claudeSignedIn: claudeSignIn == .signedIn,
                         defaultCloud: effectiveCloudProvider,
                         preferLocal: isLocalOnlyMode || AgentIsolation.defaults.bool(forKey: AppBuilderChoice.preferenceKey)
                     ),
@@ -1796,17 +2032,18 @@ final class HostModel: ObservableObject {
             return
         }
         // Prefer the user's effective default cloud account, then any other signed-in cloud account, then local.
-        let preferAgy = effectiveCloudProvider == .antigravity
+        let preferredCloud = effectiveCloudProvider
         let preferred = ready.first { entry in
             switch entry.0 {
-            case .antigravity: return preferAgy
-            case .codex: return !preferAgy
+            case .antigravity: return preferredCloud == .antigravity
+            case .claude: return preferredCloud == .claude
+            case .codex: return preferredCloud == .codex
             case .chat: return false
             }
         }
         let anyCloud = ready.first { entry in
             switch entry.0 {
-            case .codex, .antigravity: return true
+            case .codex, .claude, .antigravity: return true
             case .chat: return false
             }
         }

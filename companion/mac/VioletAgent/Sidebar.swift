@@ -457,6 +457,9 @@ struct AgentShell<PhonePage: View>: View {
                          antigravityConnected: !host.isLocalOnlyMode && (state.antigravity == true || host.antigravitySignIn == .signedIn),
                          connectAntigravity: actions.connectAntigravity ?? { host.signInToAntigravity() },
                          signOutAntigravity: actions.signOutAntigravity ?? { host.signOutOfAntigravity() },
+                         claudeConnected: !host.isLocalOnlyMode && (state.claude == true || host.claudeSignIn == .signedIn),
+                         connectClaude: actions.connectClaude ?? { host.signInToClaude() },
+                         signOutClaude: actions.signOutClaude ?? { host.signOutOfClaude() },
                          openUpdate: updater.beginInstallFromSidebar)
         case .builder(let id):
             let catalog = coexistingApps
@@ -1007,6 +1010,9 @@ private struct SettingsPage: View {
     var antigravityConnected: Bool = false
     var connectAntigravity: (() -> Void)? = nil
     var signOutAntigravity: (() -> Void)? = nil
+    var claudeConnected: Bool = false
+    var connectClaude: (() -> Void)? = nil
+    var signOutClaude: (() -> Void)? = nil
     let openUpdate: () -> Void
     @ObservedObject private var host = AppDelegate.shared
 
@@ -1090,7 +1096,16 @@ private struct SettingsPage: View {
 
     private var cloudModels: some View {
         let effective = host.effectiveCloudProvider
-        let bothConnected = cloudConnected && antigravityConnected
+        let connectedCount = (cloudConnected ? 1 : 0) + (claudeConnected ? 1 : 0) + (antigravityConnected ? 1 : 0)
+        let multipleConnected = connectedCount > 1
+        let claudeSigningIn = !claudeConnected && host.claudeSignIn == .inBrowser
+        let claudeProblem = host.claudeSignInProblem
+        let claudeSubtitle = claudeProblem
+            ?? (claudeSigningIn
+                ? ClaudeCodeSignIn.handoff
+                : (host.claudeInstalled
+                    ? "Claude models for chat, voice, and app builds"
+                    : "Requires the Claude Code CLI (claude)"))
         let agyProblem = host.antigravitySignInProblem
         let agySubtitle = agyProblem
             ?? (host.antigravityInstalled
@@ -1102,9 +1117,26 @@ private struct SettingsPage: View {
             ModelsAccountRow(
                 connected: cloudConnected,
                 isDefault: cloudConnected && effective == .codex,
-                makeDefault: bothConnected ? { host.setDefaultCloudProvider(.codex) } : nil,
+                makeDefault: multipleConnected ? { host.setDefaultCloudProvider(.codex) } : nil,
                 connect: connectCloud,
                 signOut: signOutCloud
+            )
+            ModelsAccountRow(
+                title: "Claude Code",
+                subtitle: claudeSubtitle,
+                subtitleIsProblem: claudeProblem != nil,
+                connected: claudeConnected,
+                signingIn: claudeSigningIn,
+                isDefault: claudeConnected && effective == .claude,
+                makeDefault: multipleConnected ? { host.setDefaultCloudProvider(.claude) } : nil,
+                connect: host.claudeInstalled ? connectClaude : nil,
+                cancelSignIn: { host.cancelClaudeSignIn() },
+                acceptsCode: host.claudeSignInAcceptsCode,
+                submitCode: { host.submitClaudeSignInCode($0) },
+                installTitle: "Install CLI",
+                installHint: "Opens the Claude Code CLI (claude) installation instructions in your browser",
+                install: host.claudeInstalled ? nil : { host.installClaude() },
+                signOut: signOutClaude
             )
             ModelsAccountRow(
                 title: "Google Antigravity",
@@ -1112,7 +1144,7 @@ private struct SettingsPage: View {
                 subtitleIsProblem: agyProblem != nil,
                 connected: antigravityConnected,
                 isDefault: antigravityConnected && effective == .antigravity,
-                makeDefault: bothConnected ? { host.setDefaultCloudProvider(.antigravity) } : nil,
+                makeDefault: multipleConnected ? { host.setDefaultCloudProvider(.antigravity) } : nil,
                 connect: host.antigravityInstalled ? connectAntigravity : nil,
                 installTitle: "Install CLI",
                 installHint: "Opens the Antigravity CLI (agy) installation instructions in your browser",

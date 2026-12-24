@@ -62,13 +62,19 @@ final class MacChat: ObservableObject {
     /// the model this chat's Codex is too old for, though the account's list has it
     @Published private(set) var needsNewChatFor: String?
 
-    /// Active cloud provider for this Mac chat (`.codex` for ChatGPT or `.antigravity` for Google Antigravity).
+    /// Active cloud provider for this Mac chat (`.codex` for ChatGPT, `.claude` for Claude Code, or `.antigravity` for Google Antigravity).
     @Published private(set) var cloudProvider: ModelProvider = .codex
-    var providerName: String { cloudProvider == .antigravity ? "Google Antigravity" : "ChatGPT" }
+    var providerName: String {
+        switch cloudProvider {
+        case .antigravity: return "Google Antigravity"
+        case .claude: return "Claude Code"
+        default: return "ChatGPT"
+        }
+    }
 
-    /// Switch between ChatGPT (`.codex`) and Google Antigravity (`.antigravity`), preserving the visible chat.
+    /// Switch between ChatGPT (`.codex`), Claude Code (`.claude`), and Google Antigravity (`.antigravity`), preserving the visible chat.
     func setCloudProvider(_ next: ModelProvider) {
-        let normalized: ModelProvider = next == .antigravity ? .antigravity : .codex
+        let normalized: ModelProvider = (next == .antigravity || next == .claude) ? next : .codex
         guard normalized != cloudProvider else { return }
         pause()
         cloudProvider = normalized
@@ -121,6 +127,9 @@ final class MacChat: ObservableObject {
     private var turnLineIDs: [String] = []
     private var signingIn: ChatGPTSignIn?
     private var antigravitySigningIn: AntigravitySignIn?
+    private var claudeSigningIn: ClaudeCodeSignIn?
+    var activeClaudeSignInAttempt: ClaudeCodeSignIn? { claudeSigningIn }
+    @Published private(set) var claudeSignInAcceptsCode = false
     /// someone else shows the answer (the preview): the words so far, then the whole answer
     private var listener: Listener?
     typealias Listener = (_ partial: String?, _ final: String?, _ failed: Bool) -> Void
@@ -195,11 +204,11 @@ final class MacChat: ObservableObject {
         self.codexHome = codexHome
         self.workspace = workspace
         if let cloudProvider {
-            self.cloudProvider = cloudProvider == .antigravity ? .antigravity : .codex
+            self.cloudProvider = (cloudProvider == .antigravity || cloudProvider == .claude) ? cloudProvider : .codex
         } else if let saved = AgentIsolation.defaults.string(forKey: "models.defaultCloudProvider")
-                    ?? AgentIsolation.defaults.string(forKey: Self.providerPreferenceKey),
-                  saved == ModelProvider.antigravity.rawValue {
-            self.cloudProvider = .antigravity
+                    ?? AgentIsolation.defaults.string(forKey: Self.providerPreferenceKey) {
+            if saved == ModelProvider.antigravity.rawValue { self.cloudProvider = .antigravity }
+            else if saved == ModelProvider.claude.rawValue { self.cloudProvider = .claude }
         }
         // the chat that was open when the app last quit: its words again, and the cloud provider hears them with the next message
         if let data = try? Data(contentsOf: linesFile), let saved = try? JSONDecoder().decode([Line].self, from: data), !saved.isEmpty {
@@ -222,7 +231,8 @@ final class MacChat: ObservableObject {
         default: break
         }
         let isAntigravity = cloudProvider == .antigravity
-        if !isAntigravity, let fixture {
+        let isClaude = cloudProvider == .claude
+        if !isAntigravity && !isClaude, let fixture {
             switch fixture {
             case .signedIn: account = "you@example.com"; status = .ready
             case .missing: status = .failed("Codex isn’t on this Mac, so ChatGPT can’t answer here.")
@@ -230,11 +240,13 @@ final class MacChat: ObservableObject {
             }
             return
         }
-        let binary = isAntigravity ? Antigravity.cloudBinary() : Codex.cloudBinary()
+        let binary: String? = isAntigravity ? Antigravity.cloudBinary() : (isClaude ? ClaudeCode.cloudBinary() : Codex.cloudBinary())
         guard let binary else {
             let why = isAntigravity
                 ? "Google Antigravity CLI (`agy`) isn’t installed on this Mac."
-                : "Codex isn’t on this Mac, so ChatGPT can’t answer here."
+                : (isClaude
+                    ? "Claude Code CLI (`claude`) isn’t installed on this Mac."
+                    : "Codex isn’t on this Mac, so ChatGPT can’t answer here.")
             stopped = false
             status = .failed(why)
             giveBackWaiting()
@@ -252,12 +264,25 @@ final class MacChat: ObservableObject {
         let s: any CloudAgentSession
         let startSession: (@escaping (Bool) -> Void, @escaping (String?) -> Void) -> Void
         let onConnected: () -> Void
+        let chatDeniedDirectories: [URL] = [
+            codexHome,
+            AppDelegate.shared.support.deletingLastPathComponent(),
+            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".chariot"),
+        ]
         if isAntigravity {
             let login = AntigravityLogin(binary: binary)
             let a = Antigravity("chat", workspace: chatWorkspace, instructions: Self.instructions, tools: tools, sandbox: chatSandbox, effort: first.effort)
+            a.deniedDirectories = chatDeniedDirectories
             s = a
             startSession = { acct, ready in a.start(login: login, account: acct, ready: ready) }
             onConnected = { AppDelegate.shared.antigravityConnected(ChatGPTAccount(email: a.accountEmail, workspace: nil), client: a.clientVersion) }
+        } else if isClaude {
+            let login = ClaudeCodeLogin(binary: binary)
+            let c = ClaudeCode("chat", workspace: chatWorkspace, instructions: Self.instructions, tools: tools, sandbox: chatSandbox, effort: first.effort)
+            c.deniedDirectories = chatDeniedDirectories
+            s = c
+            startSession = { acct, ready in c.start(login: login, account: acct, ready: ready) }
+            onConnected = { AppDelegate.shared.claudeConnected(ChatGPTAccount(email: c.accountEmail, workspace: nil), client: c.clientVersion) }
         } else {
             let login = CodexLogin(home: codexHome, binary: binary)
             try? login.prepare()
@@ -472,11 +497,15 @@ final class MacChat: ObservableObject {
         var said = why.sentence(model: asked.model, effort: asked.effort, provider: cloudProvider)
         if cloudProvider == .antigravity {
             choices.antigravityRefused(why, route: asked)
+        } else if cloudProvider == .claude {
+            choices.claudeRefused(why, route: asked)
         } else if choices.refused(why, route: asked, client: client) {
             needsNewChatFor = asked.model
             said = ModelFailure.newChatSentence(asked.model)
         }
-        if why == .loginRequired || (cloudProvider == .antigravity && why == .antigravityLoginRequired) {
+        if why == .loginRequired
+            || (cloudProvider == .antigravity && why == .antigravityLoginRequired)
+            || (cloudProvider == .claude && why == .claudeLoginRequired) {
             let old = session
             session = nil
             old?.stop()
@@ -503,9 +532,14 @@ final class MacChat: ObservableObject {
     }
 
     static var antigravityAvailable: Bool { Antigravity.cloudBinary() != nil }
+    static var claudeAvailable: Bool { ClaudeCode.cloudBinary() != nil }
 
     var providerAvailable: Bool {
-        cloudProvider == .antigravity ? Self.antigravityAvailable : Self.available
+        switch cloudProvider {
+        case .antigravity: return Self.antigravityAvailable
+        case .claude: return Self.claudeAvailable
+        default: return Self.available
+        }
     }
 
     /// False when it may not go now: why stands under the composer, and the caller keeps the words.
@@ -666,6 +700,12 @@ final class MacChat: ObservableObject {
             }
             return
         }
+        if activeProvider == .claude {
+            if let binary = ClaudeCode.cloudBinary() {
+                ClaudeCodeLogin(binary: binary).logout { AppDelegate.shared.claudeDidSignOut() }
+            }
+            return
+        }
         if fixture != nil { return }
         guard let binary = Codex.cloudBinary() else { return }
         let p = Process()
@@ -687,7 +727,7 @@ final class MacChat: ObservableObject {
         account = nil
         status = .signIn
         giveBackWaiting()
-        let why: ModelFailure = cloudProvider == .antigravity ? .antigravityLoginRequired : .loginRequired
+        let why: ModelFailure = cloudProvider == .antigravity ? .antigravityLoginRequired : (cloudProvider == .claude ? .claudeLoginRequired : .loginRequired)
         endTurn(.signedOut, saying: why.sentence(model: nil, provider: cloudProvider), failed: true)
     }
 
@@ -729,6 +769,32 @@ final class MacChat: ObservableObject {
                 self.antigravitySigningIn = nil
                 switch outcome {
                 case .signedIn(let already, _): finishSignIn(already, nil) { AppDelegate.shared.antigravityDidSignIn() }
+                case .canceled: self.signInPhase = .idle
+                case .failed(let why): finishSignIn(false, why) {}
+                }
+            }
+            return
+        }
+        if cloudProvider == .claude {
+            guard let binary = ClaudeCode.cloudBinary() else {
+                signInProblem = "Claude Code CLI (`claude`) isn’t installed on this Mac."
+                signInPhase = .failed
+                return
+            }
+            let attempt = ClaudeCodeSignIn(login: ClaudeCodeLogin(binary: binary), openBrowser: ChatGPTBrowser.open)
+            attempt.onManualCodeAvailable = { [weak self, weak attempt] available in
+                guard let self, let attempt, self.claudeSigningIn === attempt else { return }
+                self.claudeSignInAcceptsCode = available
+            }
+            claudeSigningIn = attempt
+            claudeSignInAcceptsCode = false
+            signInPhase = .waiting
+            attempt.start { [weak self, weak attempt] outcome in
+                guard let self, let attempt, self.claudeSigningIn === attempt else { return }
+                self.claudeSigningIn = nil
+                self.claudeSignInAcceptsCode = false
+                switch outcome {
+                case .signedIn(let already, _): finishSignIn(already, nil) { AppDelegate.shared.claudeDidSignIn() }
                 case .canceled: self.signInPhase = .idle
                 case .failed(let why): finishSignIn(false, why) {}
                 }
@@ -779,7 +845,18 @@ final class MacChat: ObservableObject {
         let agyAttempt = antigravitySigningIn
         antigravitySigningIn = nil
         agyAttempt?.cancel()
+        let claudeAttempt = claudeSigningIn
+        claudeSigningIn = nil
+        claudeSignInAcceptsCode = false
+        claudeAttempt?.cancel()
         signInPhase = .idle
+    }
+
+    @discardableResult
+    func submitClaudeSignInCode(_ code: String) -> Bool {
+        guard let attempt = claudeSigningIn, attempt.submitCode(code) else { return false }
+        claudeSignInAcceptsCode = false
+        return true
     }
 
     // MARK: building without a phone
@@ -837,11 +914,14 @@ final class MacChat: ObservableObject {
             $0.name == name && $0.phoneKey == phoneKey && ($0.status == .running || $0.status == .queued)
         }) else { return }
         let useAntigravity = cloudProvider == .antigravity
-        let binary: String? = useAntigravity ? Antigravity.cloudBinary() : Codex.cloudBinary()
+        let useClaude = cloudProvider == .claude
+        let binary: String? = useAntigravity ? Antigravity.cloudBinary() : (useClaude ? ClaudeCode.cloudBinary() : Codex.cloudBinary())
         guard let binary else {
             status = .failed(useAntigravity
                 ? "Google Antigravity CLI (`agy`) isn’t installed on this Mac, so nothing can be written here."
-                : "Codex isn’t on this Mac, so nothing can be written here.")
+                : (useClaude
+                    ? "Claude Code CLI (`claude`) isn’t installed on this Mac, so nothing can be written here."
+                    : "Codex isn’t on this Mac, so nothing can be written here."))
             return
         }
         let id = UUID().uuidString
@@ -977,6 +1057,11 @@ final class MacChat: ObservableObject {
                     let a = Antigravity("writer", workspace: folder, instructions: writerInstructions, tools: [], sandbox: "read-only", effort: "high")
                     writer = a
                     startWriter = { a.start(login: login, account: { _ in }, ready: $0) }
+                } else if useClaude {
+                    let login = ClaudeCodeLogin(binary: binary)
+                    let c = ClaudeCode("writer", workspace: folder, instructions: writerInstructions, tools: [], sandbox: "read-only", effort: "high")
+                    writer = c
+                    startWriter = { c.start(login: login, account: { _ in }, ready: $0) }
                 } else {
                     let login = CodexLogin(home: codexHome, binary: binary)
                     do {
@@ -1242,8 +1327,8 @@ final class MacChat: ObservableObject {
 
     /// what to say under the composer, if anything
     var notice: String? {
-        let handoff = cloudProvider == .antigravity ? AntigravitySignIn.handoff : ChatGPTSignIn.handoff
-        let didNotFinish = cloudProvider == .antigravity ? AntigravitySignIn.Failure.didNotFinish : ChatGPTSignIn.Failure.didNotFinish
+        let handoff = cloudProvider == .antigravity ? AntigravitySignIn.handoff : (cloudProvider == .claude ? ClaudeCodeSignIn.handoff : ChatGPTSignIn.handoff)
+        let didNotFinish = cloudProvider == .antigravity ? AntigravitySignIn.Failure.didNotFinish : (cloudProvider == .claude ? ClaudeCodeSignIn.Failure.didNotFinish : ChatGPTSignIn.Failure.didNotFinish)
         if signInPhase == .waiting { return handoff }
         if signInPhase == .failed, status != .ready { return signInProblem ?? didNotFinish }
         if let problem, status != .signIn { return problem }

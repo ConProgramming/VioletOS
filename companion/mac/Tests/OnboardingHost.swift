@@ -136,6 +136,16 @@ struct OnboardingHost {
               "offers Install Antigravity CLI when agy is not yet installed")
         check(installScreen.message?.text.contains("agy") == true && installScreen.message?.text.contains("desktop app") == true,
               "install message makes clear the separate agy CLI is required")
+        var claudeScreen = OnboardingScreen(support: .supported, chatGPT: .unavailable, claude: .signedOut, antigravity: .unavailable, cloudProvider: .claude, pick: .both)
+        check(claudeScreen.available(.both) && claudeScreen.available(.chatGPT), "Cloud and Both work when only Claude Code is available")
+        check(claudeScreen.primary == .connect && claudeScreen.primaryTitle == "Connect Claude Code", "Both + Claude connects Claude Code")
+        claudeScreen.claude = .signedIn("you@anthropic.com")
+        check(claudeScreen.primary == .go && claudeScreen.line(for: .chatGPT).contains("you@anthropic.com"), "Claude signed in continues")
+        check(OnboardingScreen.resolveCloud(.codex, chatGPT: .unavailable, antigravity: .unavailable, claude: .signedOut) == .claude, "falls back to Claude when available")
+        let claudeInstall = OnboardingScreen(support: .supported, chatGPT: .signedOut, claude: .unavailable, antigravity: .unavailable, cloudProvider: .claude, pick: .both)
+        check(claudeInstall.primary == .install && claudeInstall.primaryTitle == "Install Claude Code CLI" && claudeInstall.offersLater,
+              "offers Install Claude Code CLI when claude is not yet installed")
+        check(claudeInstall.message?.text.contains("claude") == true, "Claude install message names the claude CLI")
 
         // passive cloud discovery must never override an explicit Local choice or silently switch providers
         var localOnlyRecord = OnboardingRecord(); localOnlyRecord.done = true; localOnlyRecord.path = .local

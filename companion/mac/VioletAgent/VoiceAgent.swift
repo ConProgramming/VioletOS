@@ -118,6 +118,7 @@ final class VoiceAgent: VoiceBackend {
         log: URL,
         login: CodexLogin?,
         antigravityLogin: AntigravityLogin? = nil,
+        claudeLogin: ClaudeCodeLogin? = nil,
         assistant: AgentBackendKind,
         nanoPort: Int,
         emulatorTools: Bool = false,
@@ -138,11 +139,12 @@ final class VoiceAgent: VoiceBackend {
         let assistantArg: String = {
             switch assistant {
             case .codex: return "codex"
+            case .claude: return "claude"
             case .antigravity: return "antigravity"
             default: return login == nil ? "local" : "hybrid"
             }
         }()
-        let isLocalOnly = assistant != .antigravity && login == nil
+        let isLocalOnly = assistant != .antigravity && assistant != .claude && login == nil
         var args = [
             repo.appendingPathComponent("companion/mac/voice/violet_voice/host.py").path,
             "--profile", profile.path,
@@ -159,12 +161,20 @@ final class VoiceAgent: VoiceBackend {
         args += ["--nano-port", String(nanoPort)]
         p.arguments = args
 
-        var environment = assistant == .antigravity
-            ? (antigravityLogin?.environment ?? ProcessInfo.processInfo.environment)
-            : (login?.environment ?? ProcessInfo.processInfo.environment)
+        var environment: [String: String] = {
+            switch assistant {
+            case .antigravity: return antigravityLogin?.environment ?? ProcessInfo.processInfo.environment
+            case .claude: return claudeLogin?.environment ?? ProcessInfo.processInfo.environment
+            default: return login?.environment ?? ProcessInfo.processInfo.environment
+            }
+        }()
         if assistant == .antigravity, let antigravityLogin {
             environment.removeValue(forKey: "VIOLET_LOCAL_ONLY")
             environment["VIOLET_AGY_BIN"] = antigravityLogin.binary
+            if let node = CodexLogin.node(environment: environment) { environment["VIOLET_NODE_BIN"] = node }
+        } else if assistant == .claude, let claudeLogin {
+            environment.removeValue(forKey: "VIOLET_LOCAL_ONLY")
+            environment["VIOLET_CLAUDE_BIN"] = claudeLogin.binary
             if let node = CodexLogin.node(environment: environment) { environment["VIOLET_NODE_BIN"] = node }
         } else if let login {
             environment.removeValue(forKey: "VIOLET_LOCAL_ONLY")

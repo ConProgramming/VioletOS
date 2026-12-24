@@ -178,64 +178,136 @@ struct ModelsStateWord: View {
     }
 }
 
-/// A cloud account row (ChatGPT or Google Antigravity): connected, or the key that connects it.
+/// Masked one-time authentication code entry shown only when the user opts in during Claude Code browser sign-in.
+/// Clears the local text state immediately on submit, cancel, or disappear and never logs or persists the code.
+struct ClaudeAuthCodeEntry: View {
+    let submit: (String) -> Bool
+    @State private var expanded = false
+    @State private var code = ""
+
+    private var trimmed: String { code.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private func send() {
+        let value = trimmed
+        guard !value.isEmpty else { return }
+        _ = submit(value)
+        code = ""
+        expanded = false
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if expanded {
+                HStack(spacing: 8) {
+                    SecureField("Paste authentication code", text: $code)
+                        .textFieldStyle(.roundedBorder)
+                        .font(Violet.text(12.5))
+                        .onSubmit { send() }
+                        .accessibilityLabel("Claude Code authentication code")
+                    Button("Submit", action: send)
+                        .buttonStyle(Pill(kind: .dark, height: 28))
+                        .disabled(trimmed.isEmpty)
+                    Button("Hide") {
+                        code = ""
+                        expanded = false
+                    }
+                    .buttonStyle(.plain)
+                    .font(Violet.text(12))
+                    .foregroundStyle(Violet.inkSoft)
+                }
+            } else {
+                Button("Browser showed a code? Paste it here") {
+                    expanded = true
+                }
+                .buttonStyle(.plain)
+                .font(Violet.text(12))
+                .foregroundStyle(Violet.inkSoft)
+                .underline()
+                .accessibilityHint("Opens a masked field to finish Claude Code sign-in with an authentication code")
+            }
+        }
+        .onDisappear {
+            code = ""
+            expanded = false
+        }
+    }
+}
+
+/// A cloud account row (ChatGPT, Claude Code, or Google Antigravity): connected, or the key that connects it.
 struct ModelsAccountRow: View {
     var title: String = "ChatGPT"
     var subtitle: String = "Harder questions and app builds, on your ChatGPT plan"
     var subtitleIsProblem: Bool = false
     let connected: Bool
+    var signingIn: Bool = false
     var isDefault: Bool = false
     var makeDefault: (() -> Void)? = nil
     let connect: (() -> Void)?
+    var cancelSignIn: (() -> Void)? = nil
+    var acceptsCode: Bool = false
+    var submitCode: ((String) -> Bool)? = nil
     var installTitle: String = "Install"
     var installHint: String? = nil
     var install: (() -> Void)? = nil
     var signOut: (() -> Void)? = nil
 
     var body: some View {
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(Violet.text(15).weight(.medium))
-                    .foregroundStyle(Violet.ink)
-                Text(subtitle)
-                    .font(Violet.text(13))
-                    .foregroundStyle(subtitleIsProblem ? Violet.problemInk : Violet.inkSoft)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(title), \(subtitle.lowercased())")
-            .accessibilityValue(connected ? (isDefault ? "Connected, default" : "Connected") : "Not connected")
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(Violet.text(15).weight(.medium))
+                        .foregroundStyle(Violet.ink)
+                    Text(subtitle)
+                        .font(Violet.text(13))
+                        .foregroundStyle(subtitleIsProblem ? Violet.problemInk : Violet.inkSoft)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(title), \(subtitle.lowercased())")
+                .accessibilityValue(connected ? (isDefault ? "Connected, default" : "Connected") : (signingIn ? "Signing in" : "Not connected"))
 
-            if connected {
-                ModelsStateWord(text: isDefault ? "Default" : "Connected", ready: true)
-                    .accessibilityHidden(true)
-                if !isDefault, let makeDefault {
-                    Button("Set default", action: makeDefault)
-                        .buttonStyle(Pill(kind: .raised, height: 28))
+                if connected {
+                    ModelsStateWord(text: isDefault ? "Default" : "Connected", ready: true)
+                        .accessibilityHidden(true)
+                    if !isDefault, let makeDefault {
+                        Button("Set default", action: makeDefault)
+                            .buttonStyle(Pill(kind: .raised, height: 28))
+                            .fixedSize()
+                            .accessibilityLabel("Set \(title) as default cloud agent")
+                    }
+                    if let signOut {
+                        Button("Sign out", action: signOut)
+                            .buttonStyle(Pill(kind: .raised, height: 28))
+                            .fixedSize()
+                            .accessibilityLabel("Sign out of \(title)")
+                    }
+                } else if signingIn {
+                    AgentRing(mode: .load).frame(width: 14, height: 14)
+                    if let cancelSignIn {
+                        Button("Cancel", action: cancelSignIn)
+                            .buttonStyle(Pill(kind: .raised, height: 28))
+                            .fixedSize()
+                            .accessibilityLabel("Cancel \(title) sign-in")
+                    }
+                } else if connect == nil, let install {
+                    Button(installTitle, action: install)
+                        .buttonStyle(Pill(kind: .dark, height: 28))
                         .fixedSize()
-                        .accessibilityLabel("Set \(title) as default cloud agent")
-                }
-                if let signOut {
-                    Button("Sign out", action: signOut)
-                        .buttonStyle(Pill(kind: .raised, height: 28))
+                        .accessibilityLabel("\(installTitle) \(title)")
+                        .accessibilityHint(installHint ?? "Opens the \(title) installation instructions in your browser")
+                } else {
+                    Button("Connect") { connect?() }
+                        .buttonStyle(Pill(kind: .dark, height: 28))
                         .fixedSize()
-                        .accessibilityLabel("Sign out of \(title)")
+                        .disabled(connect == nil)
+                        .accessibilityLabel("Connect \(title)")
+                        .accessibilityHint("Signs in with your \(title) account")
                 }
-            } else if connect == nil, let install {
-                Button(installTitle, action: install)
-                    .buttonStyle(Pill(kind: .dark, height: 28))
-                    .fixedSize()
-                    .accessibilityLabel("\(installTitle) \(title)")
-                    .accessibilityHint(installHint ?? "Opens the \(title) installation instructions in your browser")
-            } else {
-                Button("Connect") { connect?() }
-                    .buttonStyle(Pill(kind: .dark, height: 28))
-                    .fixedSize()
-                    .disabled(connect == nil)
-                    .accessibilityLabel("Connect \(title)")
-                    .accessibilityHint("Signs in with your \(title) account")
+            }
+            if !connected, signingIn, acceptsCode, let submitCode {
+                ClaudeAuthCodeEntry(submit: submitCode)
             }
         }
         .padding(.horizontal, ModelsLayout.inset)
@@ -1002,7 +1074,7 @@ struct AgentModelDetailsView: View {
                 onResumeInstall: model.resumeInstall,
                 onRetryInstall: model.retryInstall,
                 onStartModel: model.startModel,
-                canChooseBuilder: !AppDelegate.shared.isLocalOnlyMode && (model.codexSignIn == .signedIn || model.antigravitySignIn == .signedIn),
+                canChooseBuilder: !AppDelegate.shared.isLocalOnlyMode && (model.codexSignIn == .signedIn || model.claudeSignIn == .signedIn || model.antigravitySignIn == .signedIn),
                 defaultCloudName: AppDelegate.shared.effectiveCloudProvider.displayName,
                 onRefresh: { model.refreshLocalModels(forceProbe: true) }
             )
@@ -1041,7 +1113,7 @@ struct HostLocalModelsView: View {
                 onResumeInstall: host.resumeInstall,
                 onRetryInstall: host.retryInstall,
                 onStartModel: host.startModel,
-                canChooseBuilder: !host.isLocalOnlyMode && (host.codexConnected || host.antigravitySignIn == .signedIn),
+                canChooseBuilder: !host.isLocalOnlyMode && (host.codexConnected || host.claudeSignIn == .signedIn || host.antigravitySignIn == .signedIn),
                 defaultCloudName: host.effectiveCloudProvider.displayName,
                 onRefresh: { host.refreshLocalModels(forceProbe: true) }
             ),

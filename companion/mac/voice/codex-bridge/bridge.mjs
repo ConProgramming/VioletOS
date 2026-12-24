@@ -1,12 +1,13 @@
-// Private stdio IPC for violet_voice -> Codex app-server or Google Antigravity ACP server.
+// Private stdio IPC for violet_voice -> Codex app-server, Claude Code CLI, or Google Antigravity ACP server.
 import { createInterface } from 'node:readline';
 import { Antigravity } from './antigravity.mjs';
+import { Claude } from './claude.mjs';
 import { Codex } from './codex.mjs';
 import { lifeResearchPolicy, publicPageReceipt } from './life-research.mjs';
 
-const IS_ANTIGRAVITY = process.env.VIOLET_BRIDGE_PROVIDER === 'antigravity';
-const Provider = IS_ANTIGRAVITY ? Antigravity : Codex;
-const PROVIDER_LABEL = IS_ANTIGRAVITY ? 'Antigravity' : 'Codex';
+const BRIDGE_PROVIDER = process.env.VIOLET_BRIDGE_PROVIDER || 'codex';
+const Provider = BRIDGE_PROVIDER === 'antigravity' ? Antigravity : (BRIDGE_PROVIDER === 'claude' ? Claude : Codex);
+const PROVIDER_LABEL = BRIDGE_PROVIDER === 'antigravity' ? 'Antigravity' : (BRIDGE_PROVIDER === 'claude' ? 'Claude Code' : 'Codex');
 
 const sessions = new Map();
 const calls = new Map();
@@ -178,6 +179,8 @@ async function handle(m) {
 const KNOWN_CODES = [
   'antigravity_missing',
   'antigravity_login_required',
+  'claude_missing',
+  'claude_login_required',
   'chatgpt_login_required',
   'account_changed',
   'model_required',
@@ -224,7 +227,7 @@ async function shutdown() {
   await new Promise(resolve => setImmediate(resolve));
   const stopped = await Promise.all(
     [...sessions.values()].map(c =>
-      IS_ANTIGRAVITY || c.runtime.publicResearch || c.runtime.characterLife ? c.closeConfirmed() : (c.close(), true)
+      BRIDGE_PROVIDER !== 'codex' || c.runtime.publicResearch || c.runtime.characterLife ? c.closeConfirmed() : (c.close(), true)
     )
   );
   process.exit(stopped.every(Boolean) ? 0 : 1);
