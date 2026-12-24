@@ -139,22 +139,96 @@ static void test_stream_req_and_accel_decode(void)
     assert(strcmp(cname, "stk83") == 0);
 }
 
+static const struct ssc_suid suid = {0x1111222233334444ull, 0x5555666677778888ull};
+static const uint8_t valid[] = {
+    0x0a, 18,
+    0x09, 0x44, 0x44, 0x33, 0x33, 0x22, 0x22, 0x11, 0x11,
+    0x11, 0x88, 0x88, 0x77, 0x77, 0x66, 0x66, 0x55, 0x55,
+    0x12, 33,
+    0x0d, 0x01, 0x04, 0x00, 0x00,
+    0x11, 20, 0, 0, 0, 0, 0, 0, 0,
+    0x1a, 17,
+    0x0d, 0x00, 0x00, 0x00, 0x00,
+    0x0d, 0x00, 0x00, 0x00, 0xbf,
+    0x0d, 0x0a, 0xe8, 0x1c, 0x41,
+    0x10, 0x03,
+};
+
+static void test_strict_status_is_transactional(void)
+{
+    struct ssc_accel_binding b;
+    struct ssc_accel_sample sample;
+    uint8_t unreliable[sizeof(valid)];
+    memcpy(unreliable, valid, sizeof(valid));
+    unreliable[sizeof(valid) - 1] = 0;
+    assert(ssc_accel_bind(&b, &suid, UINT64_MAX) == SSC_OK);
+    assert(ssc_decode_accel_event(&b, unreliable, sizeof(unreliable), 20, &sample) == SSC_E_STATUS);
+    assert(b.last_timestamp == 0 && b.accepted == 0 && b.refused == 1);
+    assert(sample.timestamp == 0 && sample.status == 0);
+    for (unsigned axis = 0; axis < 3; ++axis) assert(sample.xyz_um_s2[axis] == 0);
+    assert(ssc_decode_accel_event(&b, valid, sizeof(valid), 20, &sample) == SSC_OK);
+    assert(sample.timestamp == 20 && sample.status == 3 && b.accepted == 1);
+
+    /* Preserve an earlier reading and keep the refusal counter saturated. */
+    assert(ssc_accel_bind(&b, &suid, UINT64_MAX) == SSC_OK);
+    b.last_timestamp = 19;
+    b.accepted = 7;
+    b.refused = UINT32_MAX;
+    assert(ssc_decode_accel_event(&b, unreliable, sizeof(unreliable), 20, &sample) == SSC_E_STATUS);
+    assert(b.last_timestamp == 19 && b.accepted == 7 && b.refused == UINT32_MAX);
+    assert(ssc_decode_accel_event(&b, valid, sizeof(valid), 20, &sample) == SSC_OK);
+    assert(b.last_timestamp == 20 && b.accepted == 8 && b.refused == UINT32_MAX);
+
+    /* The batch interface intentionally passes through the reliability flag. */
+    assert(ssc_accel_bind(&b, &suid, UINT64_MAX) == SSC_OK);
+    unsigned events = 0;
+    assert(ssc_decode_accel_events(&b, unreliable, sizeof(unreliable), 20, &sample, &events) == SSC_OK);
+    assert(sample.timestamp == 20 && sample.status == 0 && events == 1);
+}
+
+static void test_truncation_and_mixed_reports(void)
+{
+    struct ssc_accel_binding b;
+    struct ssc_accel_sample sample;
+    unsigned events;
+    for (size_t n = 0; n < sizeof(valid); ++n) {
+        assert(ssc_accel_bind(&b, &suid, UINT64_MAX) == SSC_OK);
+        memset(&sample, 0xff, sizeof(sample));
+        events = 99;
+        assert(ssc_decode_accel_events(&b, valid, n, 20, &sample, &events) != SSC_OK);
+        assert(!events && !sample.timestamp && !b.last_timestamp && !b.accepted);
+        assert(ssc_decode_accel_events(&b, valid, sizeof(valid), 20, &sample, &events) == SSC_OK);
+        assert(events == 1 && sample.timestamp == 20);
+    }
+
+    /* A reading outside the sensor range must not supersede an ordinary
+     * reading in the same complete envelope, in either order. */
+    enum { envelope = 20, event_len = sizeof(valid) - envelope };
+    uint8_t pair[sizeof(valid) + event_len];
+    for (unsigned bad = 0; bad < 2; ++bad) {
+        memcpy(pair, valid, sizeof(valid));
+        memcpy(pair + sizeof(valid), valid + envelope, event_len);
+        uint8_t *event = pair + envelope + bad * event_len;
+        event[8] = 21; /* fixed64 timestamp */
+        event[21] = 0x80;
+        event[22] = 0x7f; /* first axis +infinity */
+        assert(ssc_accel_bind(&b, &suid, UINT64_MAX) == SSC_OK);
+        assert(ssc_decode_accel_events(&b, pair, sizeof(pair), 21, &sample, &events) == SSC_OK);
+        assert(events == 1 && sample.timestamp == 20 && b.last_timestamp == 20);
+        assert(sample.xyz_um_s2[1] == -500000);
+    }
+    /* Saturating telemetry must stay saturated across a two-reading batch. */
+    memcpy(pair, valid, sizeof(valid));
+    memcpy(pair + sizeof(valid), valid + envelope, event_len);
+    pair[sizeof(valid) + 8] = 21;
+    assert(ssc_accel_bind(&b, &suid, UINT64_MAX) == SSC_OK);
+    b.accepted = UINT32_MAX - 1;
+    assert(ssc_decode_accel_events(&b, pair, sizeof(pair), 21, &sample, &events) == SSC_OK);
+    assert(events == 2 && sample.timestamp == 21 && b.accepted == UINT32_MAX);
+}
+
 static void test_rejected_reports_preserve_accel_state(void)
 {
-    const struct ssc_suid suid = {0x1111222233334444ull, 0x5555666677778888ull};
-    const uint8_t valid[] = {
-        0x0a, 18,
-        0x09, 0x44, 0x44, 0x33, 0x33, 0x22, 0x22, 0x11, 0x11,
-        0x11, 0x88, 0x88, 0x77, 0x77, 0x66, 0x66, 0x55, 0x55,
-        0x12, 33,
-        0x0d, 0x01, 0x04, 0x00, 0x00,
-        0x11, 20, 0, 0, 0, 0, 0, 0, 0,
-        0x1a, 17,
-        0x0d, 0x00, 0x00, 0x00, 0x00,
-        0x0d, 0x00, 0x00, 0x00, 0xbf,
-        0x0d, 0x0a, 0xe8, 0x1c, 0x41,
-        0x10, 0x03,
-    };
     uint8_t wrong_suid[sizeof(valid)], malformed[sizeof(valid) + 1];
     memcpy(wrong_suid, valid, sizeof(valid));
     wrong_suid[3] ^= 1;
@@ -194,6 +268,8 @@ static void test_rejected_reports_preserve_accel_state(void)
 
 int main(void)
 {
+    test_strict_status_is_transactional();
+    test_truncation_and_mixed_reports();
     test_suid_roundtrip();
     test_stream_req_and_accel_decode();
     test_rejected_reports_preserve_accel_state();
