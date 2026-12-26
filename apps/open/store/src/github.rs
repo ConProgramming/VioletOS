@@ -1329,6 +1329,12 @@ fn read_chunk_exact_or_eof<R: Read>(reader: &mut R, buf: &mut Vec<u8>, cap: usiz
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum ReceiptStage {
+    BeforeCommit,
+    Denied,
+}
+
 /// Stream a `.vbdl` release archive directly through `APPSTORE` chunk commands, keeping at most
 /// one 64 KiB chunk buffer in memory and verifying the full-stream SHA-256 at `.bundle-end`.
 fn stream_vbdl_with_ops<R: Read>(
@@ -1340,7 +1346,7 @@ fn stream_vbdl_with_ops<R: Read>(
     title: &str,
     write_chunk: &mut impl FnMut(&[u8]) -> Result<(), String>,
     sys_cmd: &mut impl FnMut(&str) -> String,
-    before_commit: &mut impl FnMut() -> Result<(), String>,
+    receipt: &mut impl FnMut(ReceiptStage) -> Result<(), String>,
     progress: &impl Fn(InstallStage),
 ) -> Result<(String, u64), String> {
     if let Some(cl) = content_length {
@@ -1422,7 +1428,7 @@ fn stream_vbdl_with_ops<R: Read>(
             return Err(err);
         }
     }
-    if let Err(error) = before_commit() {
+    if let Err(error) = receipt(ReceiptStage::BeforeCommit) {
         let _ = sys_cmd(&format!("install-app .bundle-abort {pkg_id}"));
         return Err(error);
     }
@@ -1443,7 +1449,13 @@ fn stream_vbdl_with_ops<R: Read>(
         Ok((sha256, u64::from(offset)))
     } else {
         let _ = sys_cmd(&format!("install-app .bundle-abort {pkg_id}"));
-        Err(format_install_error(&reply))
+        let error = format_install_error(&reply);
+        // Runtime returns this verdict before committing. Anything else can
+        // be ambiguous after a lost reply, so the receipt stays pending.
+        if protected.is_some() && reply.trim() == "error credential migration denied" {
+            receipt(ReceiptStage::Denied).map_err(|restore| format!("{error}. {restore}"))?;
+        }
+        Err(error)
     }
 }
 
@@ -1572,7 +1584,10 @@ fn install_or_update_from_github(
                 &mut stream, content_len, Some(asset), protected.as_deref(), &pkg_id, &title,
                 &mut |chunk| fs::write(BUNDLE_CHUNK_FILE, chunk).map_err(|e| format!("Chunk staging failed: {e}")),
                 &mut |cmd| violet::sys(cmd),
-                &mut || versions::begin_receipt(&pkg_id),
+                &mut |stage| match stage {
+                    ReceiptStage::BeforeCommit => versions::begin_receipt(&pkg_id),
+                    ReceiptStage::Denied => versions::restore_denied_receipt(&pkg_id),
+                },
                 &progress,
             );
             let _ = fs::remove_file(BUNDLE_CHUNK_FILE);
@@ -2140,7 +2155,7 @@ mod tests {
                 cmds.push(cmd.to_string());
                 "ok\n".into()
             },
-            &mut || Ok(()),
+            &mut |_| Ok(()),
             &|st| stages.borrow_mut().push(st),
         );
         assert!(res.is_ok(), "{res:?}");
@@ -2169,7 +2184,7 @@ mod tests {
                 abort_cmds.push(cmd.to_string());
                 "ok\n".into()
             },
-            &mut || Ok(()),
+            &mut |_| Ok(()),
             &|_| {},
         )
         .unwrap_err();
@@ -2190,7 +2205,7 @@ mod tests {
                 bad_cmds.push(cmd.to_string());
                 "ok\n".into()
             },
-            &mut || Ok(()),
+            &mut |_| Ok(()),
             &|_| {},
         )
         .is_err());
@@ -2207,7 +2222,7 @@ mod tests {
                 &mut reader, Some(bundle.len() as u64), None, protected, "example", "Example",
                 &mut |_| Ok(()),
                 &mut |cmd| { commands.push(cmd.to_string()); "ok".into() },
-                &mut || Err("pending marker could not be stored".into()),
+                &mut |_| Err("pending marker could not be stored".into()),
                 &|_| {},
             ).unwrap_err();
             assert_eq!(error, "pending marker could not be stored");
@@ -2219,33 +2234,68 @@ mod tests {
     }
 
     #[test]
-    fn denied_protected_update_aborts_after_one_pending_marker() {
+    fn protected_update_restores_receipt_only_after_definite_denial() {
         let bundle = make_vbdl_header_blob(BUNDLE_CHUNK_BYTES + 123);
-        let metadata = "1 2 3 1.2.3 0000000000000000000000000000000000000001 account";
-        let mut commands = Vec::new();
-        let marker = std::cell::Cell::new(0);
-        let mut reader = std::io::Cursor::new(&bundle);
-        let error = stream_vbdl_with_ops(
-            &mut reader, Some(bundle.len() as u64), None, Some(metadata), "example", "Example",
-            &mut |_| Ok(()),
-            &mut |command| {
-                commands.push(command.to_string());
-                if command.starts_with("install-app .protected-end") {
-                    assert_eq!(marker.get(), 1);
-                    "error credential migration pending".into()
-                } else if command == "install-app .protected-confirm example" {
-                    "error credential migration denied".into()
-                } else {
-                    "ok".into()
-                }
-            },
-            &mut || { marker.set(marker.get() + 1); Ok(()) },
-            &|_| {},
-        ).unwrap_err();
-        assert_eq!(error, "credential migration denied");
-        assert_eq!(marker.get(), 1);
-        assert_eq!(commands.last().unwrap(), "install-app .bundle-abort example");
-        assert_eq!(commands.iter().filter(|c| *c == "install-app .protected-confirm example").count(), 1);
+        let metadata = "1 2 3 2.0.0 0000000000000000000000000000000000000001 account";
+        let old_receipt = format!(
+            r#"{{ "repo":"example/example", "version":"v1.0.0", "sha256":"{}", "commit":"", "bytes":50, "verified":true }}"#,
+            "a".repeat(64),
+        );
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("store-denial-{}-{nonce}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("store.p-example");
+        let scratch = root.join("store.q-example");
+
+        for (reply, installed_version) in [
+            ("error credential migration denied", "1.0.0"),
+            ("error transport interrupted", "2.0.0"),
+        ] {
+            fs::write(&path, &old_receipt).unwrap();
+            let previous = versions::read_receipt(&path).unwrap();
+            assert!(previous.verified);
+            let mut commands = Vec::new();
+            let mut installed = "1.0.0";
+            let mut reader = std::io::Cursor::new(&bundle);
+            let error = stream_vbdl_with_ops(
+                &mut reader, Some(bundle.len() as u64), None, Some(metadata), "example", "Example",
+                &mut |_| Ok(()),
+                &mut |command| {
+                    commands.push(command.to_string());
+                    if command.starts_with("install-app .protected-end") {
+                        assert!(versions::read_receipt(&path).is_none());
+                        "error credential migration pending".into()
+                    } else if command == "install-app .protected-confirm example" {
+                        installed = installed_version;
+                        reply.into()
+                    } else {
+                        "ok".into()
+                    }
+                },
+                &mut |stage| match stage {
+                    ReceiptStage::BeforeCommit => versions::stage_receipt(&path, &scratch),
+                    ReceiptStage::Denied => versions::restore_receipt(&path, &scratch),
+                }.map_err(|e| e.to_string()),
+                &|_| {},
+            ).unwrap_err();
+
+            assert_eq!(error, reply.strip_prefix("error ").unwrap());
+            assert_eq!(installed, installed_version);
+            assert_eq!(commands.last().unwrap(), "install-app .bundle-abort example");
+            assert_eq!(commands.iter().filter(|c| *c == "install-app .protected-confirm example").count(), 1);
+            if installed == "1.0.0" {
+                assert_eq!(versions::read_receipt(&path), Some(previous));
+                assert_eq!(fs::read(&path).unwrap(), old_receipt.as_bytes());
+            } else {
+                assert!(versions::read_receipt(&path).is_none());
+                // Declining a retry cannot resurrect provenance from before
+                // an earlier outcome that could not be determined.
+                versions::stage_receipt(&path, &scratch).unwrap();
+                versions::restore_receipt(&path, &scratch).unwrap();
+                assert!(versions::read_receipt(&path).is_none());
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2263,7 +2313,7 @@ mod tests {
         let success = stream_vbdl_with_ops(
             &mut reader, Some(bundle.len() as u64), Some(&asset), None, "example", "Example",
             &mut |chunk| { bytes.set(bytes.get() + chunk.len()); Ok(()) },
-            &mut |cmd| { cmds.push(cmd.to_string()); "ok".into() }, &mut || { commits.set(commits.get() + 1); Ok(()) }, &|_| {},
+            &mut |cmd| { cmds.push(cmd.to_string()); "ok".into() }, &mut |_| { commits.set(commits.get() + 1); Ok(()) }, &|_| {},
         );
         assert_eq!(commits.get(), 1);
         assert_eq!(success.unwrap(), (expected.clone(), bundle.len() as u64));
@@ -2282,7 +2332,7 @@ mod tests {
                 } else {
                     "ok".into()
                 }
-            }, &mut || { commits.set(commits.get() + 1); Ok(()) }, &|_| {},
+            }, &mut |_| { commits.set(commits.get() + 1); Ok(()) }, &|_| {},
         );
         assert!(protected.is_ok());
         assert_eq!(commits.get(), 2);
@@ -2294,7 +2344,7 @@ mod tests {
         cmds.clear();
         let failure = stream_vbdl_with_ops(
             &mut reader, None, Some(&asset), None, "example", "Example",
-            &mut |_| Ok(()), &mut |cmd| { cmds.push(cmd.to_string()); "ok".into() }, &mut || { commits.set(commits.get() + 1); Ok(()) }, &|_| {},
+            &mut |_| Ok(()), &mut |cmd| { cmds.push(cmd.to_string()); "ok".into() }, &mut |_| { commits.set(commits.get() + 1); Ok(()) }, &|_| {},
         ).unwrap_err();
         assert_eq!(commits.get(), 2);
         assert_eq!(failure, "Release checksum mismatch");

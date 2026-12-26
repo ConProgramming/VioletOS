@@ -9,12 +9,11 @@ and Update routes continue to support older releases without published digests
 and Python source fallback.
 
 Last Store install records the repository, release tag (or source fallback), source
-commit when available, artifact length and digest. The Store marks the receipt pending
-before it commits an installation, then stores and reopens the new receipt. If the
-receipt cannot be committed, the Store reports that source details are unavailable.
-Canceling confirmation or rejecting an invalid download before commit keeps the previous
-receipt. After a possibly mutating request, the receipt remains unavailable if the
-Store cannot verify completion. The receipt is local and belongs
+commit when available, artifact length and digest. Before asking Runtime to commit,
+the Store saves the previous receipt inside a pending record. The Store writes and
+reopens the new receipt on success and restores the previous receipt on a definitive
+protected-update denial. If the outcome is uncertain or the new receipt cannot be
+committed, source details remain unavailable. The receipt is local and belongs
 to the Store; if something else installs the same package, the record is still only
 the last installation performed by Store. The Store makes a GitHub release and
 source association visible. This is integrity and provenance metadata from the

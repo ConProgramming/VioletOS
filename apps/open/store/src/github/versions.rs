@@ -4,6 +4,8 @@ use std::io::Write;
 
 pub(super) const VERSION_LIMIT: usize = 8;
 const POLICY_ASSET: &str = "violet-install.json";
+const RECEIPT_MAX_BYTES: usize = 1024;
+const INSTALL_PENDING: &[u8] = b"install pending\n";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PolicyAsset {
@@ -433,7 +435,7 @@ fn encode_receipt(r: &Receipt) -> String {
 }
 
 fn decode_receipt(bytes: &[u8]) -> Option<Receipt> {
-    if bytes.len() > 1024 {
+    if bytes.len() > RECEIPT_MAX_BYTES {
         return None;
     }
     let root = json::parse(bytes).ok()?;
@@ -463,7 +465,7 @@ fn decode_receipt(bytes: &[u8]) -> Option<Receipt> {
     })
 }
 
-fn read_receipt(path: &Path) -> Option<Receipt> {
+pub(super) fn read_receipt(path: &Path) -> Option<Receipt> {
     decode_receipt(&fs::read(path).ok()?)
 }
 
@@ -495,8 +497,56 @@ pub(super) fn begin_receipt(pkg: &str) -> Result<(), String> {
         return Ok(());
     }
     let path = receipt_path(pkg, 'p').ok_or("Invalid install receipt package")?;
-    write_synced(&path, b"install pending\n")
+    let scratch = receipt_path(pkg, 'q').ok_or("Invalid install receipt package")?;
+    stage_receipt(&path, &scratch)
         .map_err(|e| format!("Could not record pending install: {e}"))
+}
+
+pub(super) fn restore_denied_receipt(pkg: &str) -> Result<(), String> {
+    if cfg!(target_os = "macos") && std::env::var_os("VIOLET_FAKE_DATA").is_none() {
+        return Ok(());
+    }
+    let path = receipt_path(pkg, 'p').ok_or("Invalid install receipt package")?;
+    let scratch = receipt_path(pkg, 'q').ok_or("Invalid install receipt package")?;
+    restore_receipt(&path, &scratch)
+        .map_err(|e| format!("Could not restore previous receipt: {e}"))
+}
+
+fn replace_receipt_bytes(path: &Path, scratch: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_synced(scratch, bytes)?;
+    fs::rename(scratch, path)?;
+    fs::File::open(path)?.sync_all()
+}
+
+pub(super) fn stage_receipt(path: &Path, scratch: &Path) -> std::io::Result<()> {
+    let mut previous = Vec::new();
+    match fs::File::open(path) {
+        Ok(file) => {
+            file.take((RECEIPT_MAX_BYTES + 1) as u64).read_to_end(&mut previous)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut staged = INSTALL_PENDING.to_vec();
+    // A previous ambiguous install is not a valid receipt and cannot be
+    // revived by declining a later one.
+    if decode_receipt(&previous).is_some() {
+        staged.extend_from_slice(&previous);
+    }
+    replace_receipt_bytes(path, scratch, &staged)
+}
+
+pub(super) fn restore_receipt(path: &Path, scratch: &Path) -> std::io::Result<()> {
+    let mut staged = Vec::new();
+    fs::File::open(path)?
+        .take((INSTALL_PENDING.len() + RECEIPT_MAX_BYTES + 1) as u64)
+        .read_to_end(&mut staged)?;
+    if let Some(previous) = staged.strip_prefix(INSTALL_PENDING) {
+        if decode_receipt(previous).is_some() {
+            replace_receipt_bytes(path, scratch, previous)?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn clear_update_guard(pkg: &str) {
@@ -515,10 +565,8 @@ pub(super) fn remove_receipt(pkg: &str) {
 }
 
 fn commit_receipt(path: &Path, pending: &Path, receipt: &Receipt) -> bool {
-    if write_synced(pending, encode_receipt(receipt).as_bytes())
-        .and_then(|_| fs::rename(pending, path))
-        .and_then(|_| fs::File::open(path)?.sync_all())
-        .is_ok() && read_receipt(path).as_ref() == Some(receipt)
+    if replace_receipt_bytes(path, pending, encode_receipt(receipt).as_bytes()).is_ok()
+        && read_receipt(path).as_ref() == Some(receipt)
     {
         return true;
     }
