@@ -608,6 +608,27 @@ fn the_open_runtimes_surface_is_shown_below_the_band_only_on(layer: bool) {
 }
 
 #[test]
+fn app_operations_require_the_fresh_display_foreground() {
+    for layer in [false, true] {
+        let (mut d, mut p) = phone_with(None, layer);
+        let mut front = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP);
+        front.put_text(b"CALCULATOR");
+        front.tail[..4].copy_from_slice(&7u32.to_le_bytes());
+        assert_eq!(call(&mut d, &mut p, front).op, OK);
+        let query = |pid| Message::new(GET, SCREEN_APP_QUERY, 0).with_arg(pid);
+        assert_eq!(call(&mut d, &mut p, query(7)).op, OK);
+        assert_eq!(call(&mut d, &mut p, query(8)).op, DENIED);
+        assert_eq!(call(&mut d, &mut p, query(0)).op, DENIED);
+        let mut prompt = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_MIC).with_arg(7);
+        prompt.put_text(b"CALCULATOR");
+        assert_eq!(call(&mut d, &mut p, prompt).op, OK);
+        assert_eq!(call(&mut d, &mut p, query(7)).op, DENIED);
+        assert_eq!(d.call(&mut p, RUNTIME_BADGE, Message::new(EXECUTE, POWER, 1)).op, OK);
+        assert_eq!(call(&mut d, &mut p, query(7)).op, DENIED);
+    }
+}
+
+#[test]
 fn the_rows_shown_are_cleaned_and_timed() {
     let (mut d, mut p) = phone(None);
     let frames = d.comp.budget.frames;

@@ -2579,6 +2579,7 @@ impl Runtime {
             return;
         }
         super::usb_serial::revoke();
+        self.app_api.cancel_current();
         let now = sys::now_ns();
         if let Some(f) = self.foreground {
             if let Some(app) = self.apps[f].as_mut() {
@@ -2688,6 +2689,7 @@ impl Runtime {
         let now_ns = sys::now_ns();
         let now = now_ns / 1000;
         if value == LIFECYCLE_FOCUS_LOST && self.foreground == Some(i) {
+            self.app_api.cancel_current();
             self.release_mt_slots(now_ns);
         }
         if value == LIFECYCLE_FOCUS_LOST && self.audio {
@@ -3618,6 +3620,7 @@ impl Runtime {
                 out.push('\n');
                 return out;
             }
+            Some("app-api") => return self.app_api_command(i, words),
             // Semantic UI Tree (`violet.ui_tree.v1`): aggregates live foreground/lock/compositor
             // state with `/tmp/.ui-tree-<app>.json` (or `/tmp/.home-tiles` fallback for Home).
             Some("ui-tree") => {
@@ -3628,6 +3631,7 @@ impl Runtime {
             }
             // Explicit screen-share control: revoke immediately or query active share.
             Some("agent-unpair") => {
+                self.app_api.cancel_current();
                 self.ephemeral_settings.insert(String::from("agent.cmd"), alloc::format!("settings{}:unpair", sys::now_ns()));
                 String::from("ok\n")
             }
@@ -3961,6 +3965,96 @@ impl Runtime {
                 None => String::from("error usage: haptic tick|press|commit|success|warning|error\n"),
             },
             _ => String::from("error unknown command\n"),
+        }
+    }
+
+    fn app_api_front(&mut self) -> Option<u32> {
+        if !self.focused || self.power.asleep || super::trusted_ui::locked() || super::trusted_ui::covers() { return None; }
+        let i = self.foreground?;
+        if self.quarantined(i) { return None; }
+        self.apps[i].as_ref().map(|a| a.pid)
+    }
+
+    /// Check Display at the actual request/reply boundary. A physical idle lock
+    /// or trusted question may have arrived since Runtime's last ordinary sync.
+    fn app_api_live_front(&mut self) -> Option<u32> {
+        let front = self.app_api_front().filter(|&pid| {
+            super::trusted_ui::call(Message::new(GET, SCREEN_APP_QUERY, 0).with_arg(pid)).op == OK
+        });
+        self.app_api.retain_preview_session(self.shm.live_session());
+        self.app_api.observe(front, sys::now_ns());
+        front
+    }
+
+    pub(super) fn app_api_refresh(&mut self) {
+        if !self.app_api.active() { return; }
+        self.app_api.retain_preview_session(self.shm.live_session());
+        let front = self.app_api_front();
+        self.app_api.observe(front, sys::now_ns());
+        if !self.agent_paired() { self.app_api.revoke_agent(); }
+    }
+
+    fn app_api_command(&mut self, i: usize, mut words: core::str::SplitWhitespace<'_>) -> String {
+        let Some(pid) = self.apps[i].as_ref().map(|a| a.pid) else { return "error unavailable\n".into() };
+        let verb = words.next().unwrap_or("");
+        self.app_api_refresh();
+        match verb {
+            "expose" if !self.quarantined(i) && self.profile(i).origin != super::policy::Origin::Other => {
+                // Cap the allocation even on a hostile syscall with many words.
+                let methods: Vec<_> = words.take(17).collect();
+                self.app_api.expose(pid, &methods)
+            }
+            "withdraw" if words.next().is_none() => { self.app_api.remove(pid); "ok\n".into() }
+            "take" if words.next().is_none() && self.app_api_live_front() == Some(pid) => self.app_api.take(pid),
+            "reply" if self.app_api_live_front() == Some(pid) => match (words.next().and_then(|n| n.parse().ok()), words.next(), words.next()) {
+                (Some(id), Some(payload), None) => self.app_api.reply(pid, id, payload),
+                _ => "error invalid_request\n".into(),
+            },
+            "disconnect" if self.is_image_installer(i) && words.next().is_none() => { self.app_api.revoke_agent(); "ok\n".into() }
+            "discover" | "call" | "result" | "cancel" if self.is_image_installer(i) && self.agent_paired() && !self.quarantined(i) => {
+                self.app_api_owner(super::app_api::Caller::Agent(pid), verb, words)
+            }
+            _ => "error not_allowed\n".into(),
+        }
+    }
+
+    /// The signed agent's paired owner channel and the developer Preview use
+    /// the same mailbox. A process can only receive its own advertised calls.
+    pub(super) fn app_api_owner(&mut self, caller: super::app_api::Caller, verb: &str,
+                               mut words: core::str::SplitWhitespace<'_>) -> String {
+        let front = self.app_api_live_front();
+        if matches!(caller, super::app_api::Caller::Preview(session) if self.shm.live_session() != Some(session)) {
+            return "error unavailable\n".into();
+        }
+        match verb {
+            "discover" if words.next().is_none() => {
+                let identity = front.and_then(|pid| {
+                    let app = self.apps[self.foreground?].as_ref()?;
+                    Some((pid, app.owner.as_str()))
+                });
+                self.app_api.discover(identity)
+            },
+            "call" => {
+                let (Some(pid), Some(method), Some(payload), None) = (words.next().and_then(|n| n.parse::<u32>().ok()), words.next(), words.next(), words.next()) else {
+                    return "error invalid_request\n".into();
+                };
+                let Some(i) = self.foreground.filter(|&i| self.apps[i].as_ref().is_some_and(|a| a.pid == pid && a.events.len() < 256)) else {
+                    return "error wrong_app_or_busy\n".into();
+                };
+                match self.app_api.call(caller, front, pid, method, payload, sys::now_ns()) {
+                    Ok(id) => {
+                        self.event(i, InputEvent { timestamp_us: sys::now_ns() / 1000, kind: EVENT_APP_API, code: 0, x: 0, y: 0, value: 0 });
+                        alloc::format!("ok {id}\n")
+                    }
+                    Err(reason) => alloc::format!("error {reason}\n"),
+                }
+            }
+            "result" | "cancel" => match (words.next().and_then(|n| n.parse().ok()), words.next()) {
+                (Some(id), None) if verb == "result" => self.app_api.result(caller, id),
+                (Some(id), None) => self.app_api.cancel(caller, id),
+                _ => "error invalid_request\n".into(),
+            },
+            _ => "error invalid_request\n".into(),
         }
     }
 

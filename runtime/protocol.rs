@@ -698,6 +698,8 @@ pub const LIP_CLOSE: u32 = 3;
 /// each: x (u16 LE), y (u16 LE), slot_id (u8), flags (bit 0: down, bit 1: primary,
 /// bits 2..4: controller event 0..=4). Only Open Runtime contacts are included.
 pub const SCREEN_TOUCH_SLOTS: u32 = 0x5c09;
+/// Fresh, non-consuming authorization check for app operations (arg: PID).
+pub const SCREEN_APP_QUERY: u32 = 0x5c12;
 /// Explicit app-scoped screen share control at the trusted Display boundary.
 /// value SHARE_REVOKE (0): clear any active grant.
 /// value SHARE_CONSUME (1) with arg == foreground pid: authorize one frame capture

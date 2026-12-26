@@ -107,6 +107,35 @@ pub const H2G_OFF_CMD_HEAD: usize = 0x10;
 pub const H2G_OFF_DOORBELL_SEQ: usize = 0x14;
 pub const H2G_OFF_BULK_HEAD: usize = 0x18;
 pub const H2G_OFF_LARGE_ACK: usize = 0x20;
+/// The host acknowledges a large reply only after copying its bytes.
+pub const H2G_FLAG_LARGE_ACK: u32 = 1;
+
+/// One shared large response buffer per session. Acknowledging hosts hold the
+/// command reader at its current tail while they copy a large reply.
+pub struct LargeResponse {
+    sequence: u32,
+    awaiting_ack: bool,
+}
+
+impl LargeResponse {
+    pub const fn new(sequence: u32) -> Self {
+        Self { sequence, awaiting_ack: false }
+    }
+
+    pub fn blocked(&self, ack: u32) -> bool {
+        self.awaiting_ack && ack != self.sequence
+    }
+
+    pub fn publish(&mut self, requires_ack: bool) -> u32 {
+        self.sequence = self.sequence.wrapping_add(1).max(1);
+        self.awaiting_ack = requires_ack;
+        self.sequence
+    }
+
+    pub fn reset_session(&mut self) {
+        self.awaiting_ack = false;
+    }
+}
 
 // Shared G2H_HEADER Offsets (4 KiB RW in OPEN_RT)
 pub const G2H_OFF_MAGIC: usize = 0x00;

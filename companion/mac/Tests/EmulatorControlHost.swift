@@ -1085,6 +1085,8 @@ enum EmulatorControlHost {
 
         try check(shm.isDisplayReady, "expected isDisplayReady")
         try check(shm.isGuestReady, "expected isGuestReady")
+        let flags = gLoad32(EmulatorShmRing.offH2GCmdHdr + EmulatorShmRing.h2gFlagsOffset)
+        try check(flags & EmulatorShmRing.h2gFlagLargeAck != 0, "host must opt in to acknowledged replies")
 
         // 1. Multi-touch SPSC ring wraparound (>64 frames) + Display doorbell 0x5A + ACK wait
         for idx in 1...80 {
@@ -1130,6 +1132,17 @@ enum EmulatorControlHost {
                     continue
                 }
                 while cmdTail != cmdHead {
+                    let ack = gLoad32(EmulatorShmRing.offH2GCmdHdr + EmulatorShmRing.h2gLargeAckOffset)
+                    if largeSeq != ack {
+                        usleep(50)
+                        break
+                    }
+                    // The ping is followed by two concurrent list requests.
+                    // Keep both in the command ring before publishing either.
+                    if cmdTail == 1 && cmdHead == 2 {
+                        usleep(50)
+                        break
+                    }
                     let cSlot = Int(cmdTail & UInt32(EmulatorShmRing.cmdRingCap - 1))
                     let cBase = EmulatorShmRing.offH2GCmdRing + cSlot * EmulatorShmRing.cmdBytes
                     let reqId = gLoad32(cBase + 0x00)
@@ -1146,9 +1159,10 @@ enum EmulatorControlHost {
                     var body = Data("{\"ok\":true}".utf8)
 
                     if op == EmulatorShmRing.cmdListApps {
-                        let bigJson = "{\"ok\":true,\"apps\":[" + (0..<25).map { "\"app\($0)\"" }.joined(separator: ",") + "]}"
-                        body = Data(bigJson.utf8)
                         largeSeq &+= 1
+                        let bigJson = "{\"ok\":true,\"generation\":\(largeSeq),\"apps\":[" +
+                            (0..<25).map { "\"app\($0)\"" }.joined(separator: ",") + "]}"
+                        body = Data(bigJson.utf8)
                         memcpy(ringPtr + EmulatorShmRing.offG2HLargeResp, [UInt8](body), body.count)
                         gStore32(EmulatorShmRing.offG2HHdr + 0x34, largeSeq)
                         evFlags = EmulatorShmRing.evFlagLargeResp
@@ -1204,10 +1218,20 @@ enum EmulatorControlHost {
         let pingRes = shm.ping()
         try check(pingRes.ok, "shm.ping failed: \(pingRes.text)")
 
-        let listRes = shm.listApps()
-        try check(listRes.ok, "shm.listApps failed")
-        let appsArr = listRes.json?["apps"] as? [String]
-        try check(appsArr?.count == 25, "expected 25 apps from G2H_LARGE_RESP, got \(appsArr?.count ?? -1)")
+        let listLock = NSLock()
+        var lists: [ShmCmdResult] = []
+        DispatchQueue.concurrentPerform(iterations: 2) { _ in
+            let result = shm.listApps()
+            listLock.lock()
+            lists.append(result)
+            listLock.unlock()
+        }
+        try check(lists.allSatisfy { $0.ok && ($0.json?["apps"] as? [String])?.count == 25 },
+                  "both queued requests must copy a complete large reply")
+        try check(Set(lists.compactMap { $0.json?["generation"] as? Int }) == [1, 2],
+                  "both large replies must survive with distinct contents")
+        try check(gLoad32(EmulatorShmRing.offH2GCmdHdr + EmulatorShmRing.h2gLargeAckOffset) == 2,
+                  "copying the second reply must release the response window")
 
         // Bulk stream 320 KiB (exceeds 256 KiB H2G_BULK_RING capacity to force ring wraparound!)
         let bigPayload = Data((0..<(320 * 1024)).map { UInt8($0 & 0xff) })
@@ -1255,6 +1279,17 @@ enum EmulatorControlHost {
         guestRunning = false
         shm.rotateSessionBeforeReset(ramURL: ramURL)
         try check(!shm.isGuestReady && !shm.isDisplayReady, "reset must invalidate previous guest acks until reboot")
+        let beforeReconnect = gLoad32(EmulatorShmRing.offH2GCmdHdr + 0x08)
+        shm.detach()
+        try check(gLoad32(EmulatorShmRing.offH2GCmdHdr) == 0, "detach must revoke the host session")
+        // Also cover reconnecting to a guest left by a crashed host.
+        gStore32(EmulatorShmRing.offH2GCmdHdr + 0x04, EmulatorShmRing.vshmVersion)
+        gStore32(EmulatorShmRing.offH2GCmdHdr + 0x08, beforeReconnect)
+        gStore32(EmulatorShmRing.offH2GCmdHdr, EmulatorShmRing.vshmMagic)
+        try check(shm.attach(ramURL: ramURL), "reconnect failed")
+        try check(gLoad32(EmulatorShmRing.offH2GCmdHdr + 0x08) != beforeReconnect,
+                  "reconnect must use a new owner session")
+        try check(!shm.isGuestReady, "the old guest acknowledgement must not authorize the new session")
     }
 
     // MARK: - 6. Live RAM Hot-Swap (VHSP) Protocol & initfs Override Persistence

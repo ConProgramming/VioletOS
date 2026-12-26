@@ -198,6 +198,8 @@ pub const POINTER: u16 = 9;
 pub const MT_DOWN: u16 = 10;
 pub const MT_MOVE: u16 = 11;
 pub const MT_UP: u16 = 12;
+/// An advertised app operation is ready to take on the app event loop.
+pub const APP_API: u16 = 13;
 /// KEY_DOWN codes of a Bluetooth keyboard: KEY_HID | its HID usage.
 pub const KEY_HID: u16 = 0x100;
 pub const KEY_ENTER: u16 = KEY_HID | 0x28;
