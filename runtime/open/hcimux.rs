@@ -179,6 +179,8 @@ struct Link {
     owner: u8,
     #[cfg(any(test, violet_classic_trial))]
     classic_peer: Option<[u8; 6]>,
+    #[cfg(any(test, violet_classic_trial))]
+    classic_closing: bool,
     /// ACL packets of this link in the controller's buffers.
     sent: u16,
 }
@@ -371,11 +373,30 @@ impl Mux {
             return Err(Refusal::Invalid);
         }
         let Some(system) = self.client(c).map(|cl| cl.system) else { return Err(Refusal::Invalid) };
+        #[cfg(any(test, violet_classic_trial))]
+        if p[0] == 1 && le16(p, 1) == DISCONNECT && p.len() == 7 {
+            let h = le16(p, 4);
+            if let Some(at) = self.links.iter().position(|l| l.handle == h && l.owner == c && l.classic_peer.is_some()) {
+                if self.commands.iter().filter(|q| q.0 == c).count() >= CMD_LIMIT {
+                    return Err(Refusal::Full);
+                }
+                self.disconnect_classic(at, p, now);
+                return Ok(());
+            }
+        }
         if !self.writable(c) {
             return Err(Refusal::Full);
         }
         if p[0] == 2 {
-            if self.owner(le16(p, 1)) != Some(c) {
+            let h = le16(p, 1) & 0xfff;
+            let Some(link) = self.links.iter().find(|l| l.handle == h) else {
+                return Err(Refusal::Denied);
+            };
+            if link.owner != c {
+                return Err(Refusal::Denied);
+            }
+            #[cfg(any(test, violet_classic_trial))]
+            if link.classic_closing {
                 return Err(Refusal::Denied);
             }
             self.acl.push((c, p.to_vec()));
@@ -519,6 +540,28 @@ impl Mux {
         self.switch(switch, now);
         self.queue(c, p.to_vec(), now);
         Ok(())
+    }
+
+    #[cfg(any(test, violet_classic_trial))]
+    fn disconnect_classic(&mut self, at: usize, p: &[u8], now: u64) {
+        let link = &mut self.links[at];
+        link.classic_closing = true;
+        let h = link.handle;
+        let owner = link.owner;
+        let on_link = |p: &[u8]| p[0] == 2 && le16(p, 1) & 0xfff == h;
+        self.acl.retain(|q| !on_link(&q.1));
+
+        // These packets reserved credit but haven't crossed the transport.
+        // Keep accounting for packets already sent until the controller replies.
+        let queued = self.out.len();
+        self.out.retain(|p| !on_link(p));
+        let returned = link.sent.min((queued - self.out.len()) as u16);
+        link.sent -= returned;
+        if self.shared_acl {
+            self.free = self.free.map(|free| free + returned);
+        }
+        self.queue(owner, p.to_vec(), now);
+        self.flush();
     }
 
     /// Resets the controller ahead of a command of the other set, when
@@ -899,7 +942,9 @@ impl Mux {
                             return;
                         }
                         if e[9] == 1 {
-                            self.links.push(Link { handle: h, owner: c, sent: 0, classic_peer: Some(peer) });
+                            self.links.push(Link {
+                                handle: h, owner: c, sent: 0, classic_peer: Some(peer), classic_closing: false,
+                            });
                         } else {
                             self.let_go(h, now);
                         }
@@ -987,6 +1032,8 @@ impl Mux {
                         handle: h, owner, sent: 0,
                         #[cfg(any(test, violet_classic_trial))]
                         classic_peer: None,
+                        #[cfg(any(test, violet_classic_trial))]
+                        classic_closing: false,
                     });
                     if owner == PENDING {
                         self.waiting.push((h, now + COMMAND_MS, p.to_vec()));

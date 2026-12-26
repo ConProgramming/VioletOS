@@ -12,7 +12,7 @@ use crate::classic::rfcomm::{self, Event as Rf};
 use crate::classic::sbc::{self, Config, Encoder, Mode};
 use crate::open::bluetooth::bt::host::Host;
 use crate::open::bluetooth::{PairPrompt, PromptAct};
-use crate::open::hcimux::Mux;
+use crate::open::hcimux::{Mux, Refusal};
 
 const CLASSIC_PEER: [u8; 6] = [1, 2, 3, 4, 5, 6];
 
@@ -26,6 +26,10 @@ struct ClassicController {
 
 impl ClassicController {
     fn new() -> Self {
+        Self::with_le_buffers(4)
+    }
+
+    fn with_le_buffers(le_buffers: u8) -> Self {
         let mut mux = Mux::new(0);
         let hci = mux.open(0, b"bluetooth", true).unwrap();
         let mut host = Host::new();
@@ -40,7 +44,8 @@ impl ClassicController {
             let data: &[u8] = match op {
                 0x1003 => &[0; 8],
                 0x1009 => &[7, 8, 9, 10, 11, 12],
-                0x2002 => &[251, 0, 4],
+                0x2002 => &[251, 0, le_buffers],
+                0x1005 => &[64, 0, 0, 1, 0, 0, 0],
                 _ => &[],
             };
             c.command(op, data);
@@ -133,6 +138,44 @@ fn classic_trial_denial_and_short_key_do_not_open_media() {
         c.command(0x0406, &[]);
         c.inject(0x05, &[0, 0x42, 0, 0x13]);
         assert!(c.mux.out.is_empty());
+    }
+}
+
+#[test]
+fn classic_trial_stop_discards_unsent_acl_under_backpressure() {
+    for (le_buffers, sent) in [(4, false), (4, true), (0, false), (0, true)] {
+        let mut c = ClassicController::with_le_buffers(le_buffers);
+        c.request_pairing();
+        c.confirm(true);
+        c.key_size(16);
+        // The first fragment is ready for the transport. Hold back its
+        // completion and fill the software queue with further fragments.
+        assert_eq!(c.mux.out.len(), 1);
+        assert_eq!(c.mux.out[0][0], 2);
+        if sent {
+            c.mux.out.remove(0);
+        }
+        let acl = [2, 0x42, 0x10, 1, 0, 0];
+        for _ in 0..32 {
+            if !c.mux.writable(c.hci) {
+                break;
+            }
+            c.mux.write(c.hci, &acl, c.now).unwrap();
+        }
+        assert!(!c.mux.writable(c.hci));
+        c.host.line_in(c.usb, "a2dp-stop", c.now);
+        c.command(0x0406, &[]);
+        if sent {
+            c.inject(0x13, &[1, 0x42, 0, 1, 0]);
+        }
+        assert!(matches!(c.mux.write(c.hci, &acl, c.now), Err(Refusal::Denied)));
+        assert!(c.mux.out.is_empty());
+        c.inject(0x05, &[0, 0x42, 0, 0x13]);
+        c.request_pairing(); // The next explicit attempt can reuse the handle.
+        c.confirm(true);
+        c.key_size(16);
+        assert_eq!(c.mux.out.len(), 1, "the new link can send with restored credits");
+        assert_eq!(c.mux.out[0][0], 2);
     }
 }
 
