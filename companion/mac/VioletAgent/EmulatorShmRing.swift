@@ -120,6 +120,9 @@ final class EmulatorShmRing {
     static let eventRingCap = 64
     static let eventBytes = 256
     static let eventPayloadMax = 220
+    static let h2gFlagLargeAck: UInt32 = 1
+    static let h2gFlagsOffset = 0x0c
+    static let h2gLargeAckOffset = 0x20
 
     static let logRingBytes = 32 * 1024
     static let largeRespBytes = 32 * 1024
@@ -281,6 +284,7 @@ final class EmulatorShmRing {
         // H2G_CMD_HEADER
         storeU32(base, offH2GCmdHdr + 0x04, vshmVersion)
         storeU32(base, offH2GCmdHdr + 0x08, sessionId)
+        storeU32(base, offH2GCmdHdr + h2gFlagsOffset, h2gFlagLargeAck)
         storeU32(base, offH2GCmdHdr + 0x10, 0)
         storeU64(base, offH2GCmdHdr + 0x18, 0)
         OSMemoryBarrier()
@@ -1226,6 +1230,14 @@ final class EmulatorShmRing {
                 let seqAfter = Self.loadU32(ptr, Self.offG2HHdr + 0x34)
                 if seqBefore != arg1 || seqAfter != arg1 {
                     payload = Data("{\"ok\":false,\"error\":\"large response superseded\"}".utf8)
+                } else {
+                    // Data owns a copy now. The guest can reuse its large
+                    // response window without changing either caller's bytes.
+                    Self.storeU32(ptr, Self.offH2GCmdHdr + Self.h2gLargeAckOffset, arg1)
+                    OSMemoryBarrier()
+                    if Self.loadU32(ptr, Self.offH2GCmdHdr + 0x10) != Self.loadU32(ptr, Self.offG2HHdr + 0x18) {
+                        ringDoorbell(tag: 0xa5)
+                    }
                 }
             } else {
                 payload = plen > 0 ? Data(bytes: ptr + base + 0x24, count: plen) : Data()

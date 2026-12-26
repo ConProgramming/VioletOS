@@ -47,5 +47,8 @@ the app has already completed. The developer QEMU SHM shell query supports
 the same `app-api discover/call/result/cancel` commands independently of the
 paired Agent. Preview accepts up to 208 request bytes in its bounded 484-byte
 command slot; replies use the existing large-response transport and support up
-to 1,024 bytes. Runtime neither interprets the payload nor synthesizes input
+to 1,024 bytes. The matching Mac Preview acknowledges large replies after
+copying them out of the shared buffer. Each subsequent command waits at the
+ring tail until the buffer is available, so a queued reply cannot overwrite
+the one Preview is still reading. Runtime neither interprets the payload nor synthesizes input
 or grants additional device permissions.
