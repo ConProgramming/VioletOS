@@ -143,6 +143,30 @@ enum AppModelHost {
         service.receive(["t": "llm", "id": 100, "app": "a", "prompt": "after"], phone: "q")
         precondition(model.asked.count == before + 1 && model.asked.last?.prompt == "after")
 
+        // Retiring the cached model on account change stops it and fails any in-flight request cleanly,
+        // even when the backend enum value (e.g. CLI binary path) has not changed.
+        let retireService = AppModelService()
+        var retiredModels: [FakeModel] = []
+        var retireSent: [[String: Any]] = []
+        retireService.send = { _, message in retireSent.append(message) }
+        retireService.make = { _ in
+            let m = FakeModel()
+            retiredModels.append(m)
+            return m
+        }
+        retireService.setBackend(.claude(binary: "/usr/local/bin/claude"))
+        retireService.receive(["t": "llm", "id": 201, "app": "notes", "prompt": "before switch"], phone: "p1")
+        precondition(retiredModels.count == 1 && retiredModels[0].asked.count == 1)
+        retireService.retireModel(where: { if case .claude = $0 { return true }; return false })
+        precondition(retiredModels[0].cancels == 1 && retireSent.last?["code"] as? String == "unavailable")
+        // Stale completion from the retired model must be ignored.
+        let countAfterRetire = retireSent.count
+        retiredModels[0].pending.removeFirst()(.success("late result from previous account"))
+        precondition(retireSent.count == countAfterRetire)
+        // Next request instantiates a fresh model for the new account generation.
+        retireService.receive(["t": "llm", "id": 202, "app": "notes", "prompt": "after switch"], phone: "p1")
+        precondition(retiredModels.count == 2 && retiredModels[1].asked.count == 1)
+
         // Off: refused.
         service.enabled = false
         service.receive(["t": "llm", "id": 101, "app": "a", "prompt": "q"], phone: "q")

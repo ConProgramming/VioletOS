@@ -599,7 +599,7 @@ fn bridge_stage_write(
     use crate::filebridge::{self as fb, bridge::proto};
     let path = "/data/settings.ota-staging";
     assert!(rt.fs.create_as(who_settings, path, true, true, 10));
-    assert_eq!(rt.fs.write_as(who_settings, path, 0, false, bytes, 10), Ok(bytes.len() as u64));
+    assert_eq!(rt.fs.write_as(who_settings, path, 0, false, bytes, 10).map(|w| w.end), Ok(bytes.len() as u64));
     fb::data::update(proto::UPDATE_WRITE, path, &[sector, exact])
 }
 
@@ -617,7 +617,7 @@ fn aarch64_file_bridge_stages_verifies_switches_and_marks_update() {
     let who_notes = rt.who(1, "/data/notes");
     // Save ordinary user data to verify it survives the full OTA lifecycle untouched.
     assert!(rt.fs.create_as(&who_notes, "/data/notes", true, true, 1));
-    assert_eq!(rt.fs.write_as(&who_notes, "/data/notes", 0, false, b"keep-across-ota", 1), Ok(15));
+    assert_eq!(rt.fs.write_as(&who_notes, "/data/notes", 0, false, b"keep-across-ota", 1).map(|w| w.end), Ok(15));
     assert!(fb::data::sync(&mut rt.fs));
 
     let mut disk = Disk::factory();
@@ -831,7 +831,7 @@ fn file_bridge_fault_mid_staging_fails_cleanly_and_recovers_on_retry() {
     let who_settings = rt.who(0, "/data/settings.ota-staging");
     let who_notes = rt.who(1, "/data/notes");
     assert!(rt.fs.create_as(&who_notes, "/data/notes", true, true, 1));
-    assert_eq!(rt.fs.write_as(&who_notes, "/data/notes", 0, false, b"important-user-file", 1), Ok(19));
+    assert_eq!(rt.fs.write_as(&who_notes, "/data/notes", 0, false, b"important-user-file", 1).map(|w| w.end), Ok(19));
     assert!(fb::data::sync(&mut rt.fs));
 
     let mut disk = Disk::factory();
@@ -848,7 +848,7 @@ fn file_bridge_fault_mid_staging_fails_cleanly_and_recovers_on_retry() {
     assert_eq!(bridge_stage_write(&mut rt, &who_settings, GEO.sectors - 1, 512, &manifest).unwrap().0.op, OK);
     assert_eq!(bridge_stage_write(&mut rt, &who_settings, 0, 0, &image[..4 * 512]).unwrap().0.op, OK);
     assert!(rt.fs.create_as(&who_settings, "/data/settings.ota-staging", true, true, 11));
-    assert_eq!(rt.fs.write_as(&who_settings, "/data/settings.ota-staging", 0, false, &image[4 * 512..8 * 512], 11), Ok(4 * 512));
+    assert_eq!(rt.fs.write_as(&who_settings, "/data/settings.ota-staging", 0, false, &image[4 * 512..8 * 512], 11).map(|w| w.end), Ok(4 * 512));
     bridge.borrow_mut().fault_next = true;
     assert_eq!(fb::data::update(proto::UPDATE_WRITE, "/data/settings.ota-staging", &[4, 0]).err(), Some(proto::EIO));
     assert_eq!(fb::data::restarts(), 1);
@@ -904,7 +904,7 @@ fn unhealthy_trial_boot_restarts_never_marks_and_rolls_back_preserving_data() {
     let who_settings = rt.who(0, "/data/settings.ota-staging");
     let who_notes = rt.who(1, "/data/notes");
     assert!(rt.fs.create_as(&who_notes, "/data/notes", true, true, 1));
-    assert_eq!(rt.fs.write_as(&who_notes, "/data/notes", 0, false, b"survives-rollback", 1), Ok(17));
+    assert_eq!(rt.fs.write_as(&who_notes, "/data/notes", 0, false, b"survives-rollback", 1).map(|w| w.end), Ok(17));
     assert!(fb::data::sync(&mut rt.fs));
 
     let mut disk = Disk::factory();
@@ -1143,7 +1143,7 @@ impl<S: Slots> Handset<S> {
         let path = format!("/data/{app}.ota-staging");
         let who = self.files.who(["settings", "agent", "home"].iter().position(|a| *a == app).unwrap(), &path);
         assert!(self.files.fs.create_as(&who, &path, true, true, 10));
-        assert_eq!(self.files.fs.write_as(&who, &path, 0, false, bytes, 10), Ok(bytes.len() as u64));
+        assert_eq!(self.files.fs.write_as(&who, &path, 0, false, bytes, 10).map(|w| w.end), Ok(bytes.len() as u64));
         self.sys(app, line)
     }
     fn image(&mut self, app: &str) -> String {

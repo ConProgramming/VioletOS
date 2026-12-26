@@ -479,7 +479,7 @@ enum HandsetModelPickerPolicy {
             return "Invalid model request. Try again."
         }
         guard !revision.isEmpty, revision == currentRevision else { return "Models changed. Pick again." }
-        guard ["local", "bro", "codex", "antigravity"].contains(id), let option = options.first(where: { $0.id == id }) else {
+        guard ["local", "bro", "codex", "claude", "antigravity"].contains(id), let option = options.first(where: { $0.id == id }) else {
             return "That model is unavailable in this Mac profile."
         }
         guard option.available else { return option.reason.isEmpty ? "Set up this model on your Mac first." : option.reason }

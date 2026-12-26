@@ -363,7 +363,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         env_kv[env_file_var + ":sha"] = cas.sha256_file(p) if p and Path(p).is_file() else ""
     obj_hashes = [cas.sha256_file(o) for o in objects]
     transport_hash = cas.sha256_file(transport)
-    from package_format import package_abi, package_window, radio_abi, touch_assets_abi
+    from package_format import package_abi, package_window, radio_abi, touch_assets_abi, code_word, trim_zeros
 
     def _build_component(item):
         name = item["name"]
@@ -451,6 +451,10 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             or (arch == "aarch32" and name in ("runtime", "display", "storage", "radio", "audio", "touch", "power", "camera", "launcher"))
             or (target == "fogona" and name in ("fingerprint", "power", "touch", "storage", "radio", "display", "camera", "audio")) else "-Copt-level=s",
             "-Clto=fat",
+            # A component is under 1 MiB (package_window), so one instruction reaches
+            # any of its addresses instead of two. Not the handsets' Radio, whose
+            # private RAM is linked at 0x02800000.
+            *(["-Ccode-model=tiny"] if arch == "aarch64" and name != "radio" else []),
             *(["--cfg", "preserve_plain_volume"] if name == "storage" and target == "fogona" else []),
             *(["--cfg", "files_bridge"] if name == "files" else []),
             *(["--cfg", "open_runtime"] if name == "open" else []),
@@ -536,7 +540,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         ) if moto_radio else ld_text
         pub_hex = package_signer.keys[package_signer.key_id].hex()
         comp_digest = hashlib.sha256(json.dumps({
-            "v": 1,
+            "v": 3,
             "name": name,
             "id": item["id"],
             "title": item.get("title", ""),
@@ -671,21 +675,24 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 elf,
             ], env=env_snapshot)
             code_size, image = package_image(elf.read_bytes(), 0x02800000 if moto_radio else None)
+            word = code_word(code_size)
             if "entry" in item:
                 image += b"APP1" + item["title"].encode("ascii").ljust(16, b"\0")
                 if len(image) > 65512:
                     raise ValueError("application exceeds 64 KiB package slot")
-            if target == "moto" and name == "touch":
+            elif target == "moto" and name == "touch":
                 image += hashlib.sha256((out / "touch-assets.bin").read_bytes()).digest()
             window = package_window(item["id"])
             if len(image) > window:
                 raise SystemExit(f"{name}: {len(image):#x} bytes, over its {window:#x}-byte package window")
+            if "entry" not in item and not (target == "moto" and name == "touch"):
+                image, word = trim_zeros(image, code_size)
             header = struct.pack(
                 "<4s5I",
                 b"VPK2",
                 abi,
                 item["id"],
-                code_size,
+                word,
                 len(image),
                 binascii.crc32(image),
             )

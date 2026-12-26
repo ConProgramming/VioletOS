@@ -653,6 +653,27 @@ fn an_apps_memfd_counts_in_its_family_and_under_its_cap() {
     memory::drop_slot(1);
 }
 
+#[test]
+fn open_file_preservation_is_complete_or_releases_every_page() {
+    let phone = manager(PAGES);
+    let free = phone.borrow().server.pool.available();
+    let size = 2 * proto::WINDOW as u64 + 1;
+    let short = memory::Shm::preserve(size, |at, n| Some(vec![3; if at == 0 { n } else { n - 1 }]));
+    assert_eq!(short.err(), Some(crate::open::syscall::EIO));
+    assert_eq!(phone.borrow().server.pool.available(), free);
+    let large = memory::Shm::preserve(17 << 20, |_, _| panic!("refuse before reading"));
+    assert_eq!(large.err(), Some(proto::EFBIG));
+    assert_eq!(phone.borrow().server.pool.available(), free);
+    let file = memory::Shm::preserve(size, |at, n| {
+        assert!(n <= proto::WINDOW);
+        Some(vec![(at / proto::WINDOW as u64) as u8; n])
+    }).unwrap();
+    assert_eq!(file.size(), size);
+    assert_eq!(file.read(size - 2, 3), vec![1, 2]);
+    drop(file);
+    assert_eq!(phone.borrow().server.pool.available(), free);
+}
+
 /// ftruncate shrinking a memfd zeroes what it cut off, an object never
 /// written takes no page, and all of them together have a bound.
 #[test]

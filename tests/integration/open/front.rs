@@ -704,6 +704,16 @@ impl Runtime {
                 let front = self.foreground.and_then(|f| self.apps[f].as_ref()).map_or("apps", |a| a.name.as_str());
                 alloc::format!("ok {}\n", front)
             }
+            // device.rs `system` ("ui-tree") + `sys_ui_tree`.
+            "ui-tree" => {
+                let image_agent = self.apps[i].as_ref().is_some_and(|a| {
+                    !a.new_hash && !self.fs.from_layer(&a.path) && a.path == super::INSTALLER
+                });
+                if !image_agent {
+                    return String::from("error only the agent may query ui-tree\n");
+                }
+                self.sys_ui_tree()
+            }
             "screen-access" => {
                 let app = self.apps[i].as_ref().unwrap();
                 let image = !app.new_hash && !self.fs.from_layer(&app.path);
@@ -808,10 +818,294 @@ impl Runtime {
             _ => String::from("ok\n"),
         }
     }
+    /// device.rs `sys_ui_tree`: aggregate live compositor/lock/foreground state with
+    /// `/tmp/.ui-tree-<app>.json` (or `/tmp/.home-tiles` fallback for Home), omitting
+    /// `"tree"` whenever locked, covered by trusted UI, asleep, or unfocused.
+    pub fn sys_ui_tree(&self) -> String {
+        use core::fmt::Write as _;
+        const WIDTH: usize = crate::kernel::WIDTH;
+        const HEIGHT: usize = crate::kernel::HEIGHT;
+        const HOME_TILES: &str = "/tmp/.home-tiles";
+        let fg_app = self
+            .foreground
+            .and_then(|f| self.apps[f].as_ref())
+            .map_or("home", |a| a.name.as_str());
+        let active_app = if fg_app.is_empty() || fg_app == "apps" { "home" } else { fg_app };
+        let locked = trusted_ui::locked();
+        let covers = trusted_ui::covers();
+        let asleep = trusted_ui::with(|s| s.asleep);
+        let focused = self.focused;
+        let frame_seq = 0u32;
+        let expose_tree = focused && !locked && !covers && !asleep;
+
+        let app_tree: Option<String> = if expose_tree {
+            let mut tree_path = String::with_capacity(24 + active_app.len());
+            tree_path.push_str("/tmp/.ui-tree-");
+            tree_path.push_str(active_app);
+            tree_path.push_str(".json");
+
+            self.fs.contents(&tree_path).and_then(|bytes| {
+                if bytes.len() <= 24 * 1024 {
+                    core::str::from_utf8(bytes)
+                        .ok()
+                        .map(|s| s.trim())
+                        .filter(|s| is_valid_json_object(s))
+                        .map(String::from)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+
+        let mut out = String::with_capacity(256 + app_tree.as_ref().map_or(256, |s| s.len()));
+        out.push_str("{\"ok\":true,\"schema\":\"violet.ui_tree.v1\",\"active_app\":\"");
+        for ch in active_app.chars() {
+            if ch == '"' || ch == '\\' { out.push('\\'); }
+            out.push(ch);
+        }
+        let _ = core::write!(
+            &mut out,
+            "\",\"focused\":{},\"locked\":{},\"covers\":{},\"asleep\":{},\"frame_seq\":{},\"screen\":[{},{}]",
+            focused, locked, covers, asleep, frame_seq, WIDTH, HEIGHT
+        );
+        if expose_tree {
+            if let Some(raw_tree) = app_tree {
+                out.push_str(",\"tree\":");
+                out.push_str(&raw_tree);
+            } else if active_app == "home" {
+                let synth: Option<String> = self.fs.contents(HOME_TILES).and_then(|bytes| {
+                    let text = core::str::from_utf8(bytes).ok()?;
+                    let mut s = String::from("{\"schema\":\"violet.ui_tree.v1\",\"app\":\"home\",\"screen\":[720,1600],\"elements\":[");
+                    let mut first = true;
+                    for line in text.lines() {
+                        let mut it = line.split_whitespace();
+                        let Some(path) = it.next() else { continue };
+                        let Some(pkg) = path.strip_prefix("/apps/") else { continue };
+                        let (Some(x), Some(y), Some(w), Some(h)) = (
+                            it.next().and_then(|v| v.parse::<i32>().ok()),
+                            it.next().and_then(|v| v.parse::<i32>().ok()),
+                            it.next().and_then(|v| v.parse::<i32>().ok()),
+                            it.next().and_then(|v| v.parse::<i32>().ok()),
+                        ) else { continue };
+                        if !first { s.push(','); }
+                        first = false;
+                        let visible = w > 0 && h > 0 && x + w > 0 && x < WIDTH as i32 && y + h > 0 && y < HEIGHT as i32;
+                        let _ = core::write!(
+                            &mut s,
+                            "{{\"id\":\"tile.{pkg}\",\"role\":\"app_tile\",\"package\":\"{pkg}\",\"label\":\"{pkg}\",\"rect\":[{x},{y},{w},{h}],\"visible\":{visible}}}"
+                        );
+                    }
+                    s.push_str("]}");
+                    Some(s)
+                });
+                if let Some(s) = synth {
+                    out.push_str(",\"tree\":");
+                    out.push_str(&s);
+                }
+            }
+        }
+        out.push_str("}\n");
+        out
+    }
+
     fn settings_text(&self) -> String {
         self.fs.contents(super::manifest::SETTINGS).map(|d| String::from_utf8_lossy(d).into_owned()).unwrap_or_default()
     }
     fn setting(&self, key: &str) -> Option<String> {
         self.settings_text().lines().find_map(|l| l.split_once('=').filter(|(k, _)| *k == key).map(|(_, v)| String::from(v)))
     }
+}
+
+/// Mirror of `runtime/open/device.rs::is_valid_json_object`.
+fn is_valid_json_object(s: &str) -> bool {
+    const MAX_DEPTH: usize = 32;
+    struct Parser<'a> {
+        b: &'a [u8],
+        i: usize,
+        depth: usize,
+    }
+    fn hex_val(b: u8) -> Option<u16> {
+        match b {
+            b'0'..=b'9' => Some(u16::from(b - b'0')),
+            b'a'..=b'f' => Some(u16::from(b - b'a' + 10)),
+            b'A'..=b'F' => Some(u16::from(b - b'A' + 10)),
+            _ => None,
+        }
+    }
+    impl<'a> Parser<'a> {
+        fn peek(&self) -> Option<u8> {
+            self.b.get(self.i).copied()
+        }
+        fn next(&mut self) -> Option<u8> {
+            let c = self.peek()?;
+            self.i += 1;
+            Some(c)
+        }
+        fn skip_ws(&mut self) {
+            while self.peek() == Some(b' ') {
+                self.i += 1;
+            }
+        }
+        fn hex4(&mut self) -> Option<u16> {
+            let mut v = 0u16;
+            for _ in 0..4 {
+                v = (v << 4) | hex_val(self.next()?)?;
+            }
+            Some(v)
+        }
+        fn eat(&mut self, lit: &[u8]) -> bool {
+            if self.b[self.i..].starts_with(lit) {
+                self.i += lit.len();
+                true
+            } else {
+                false
+            }
+        }
+        fn string(&mut self) -> bool {
+            if self.next() != Some(b'"') {
+                return false;
+            }
+            while let Some(c) = self.next() {
+                match c {
+                    b'"' => return true,
+                    b'\\' => match self.next() {
+                        Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {}
+                        Some(b'u') => {
+                            let Some(code) = self.hex4() else { return false };
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                if self.next() != Some(b'\\') || self.next() != Some(b'u') {
+                                    return false;
+                                }
+                                let Some(low) = self.hex4() else { return false };
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return false;
+                                }
+                            } else if (0xDC00..=0xDFFF).contains(&code) {
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    },
+                    c if c < 0x20 => return false,
+                    _ => {}
+                }
+            }
+            false
+        }
+        fn number(&mut self) -> bool {
+            if self.peek() == Some(b'-') {
+                self.i += 1;
+            }
+            match self.next() {
+                Some(b'0') => {}
+                Some(b'1'..=b'9') => {
+                    while matches!(self.peek(), Some(b'0'..=b'9')) {
+                        self.i += 1;
+                    }
+                }
+                _ => return false,
+            }
+            if self.peek() == Some(b'.') {
+                self.i += 1;
+                if !matches!(self.next(), Some(b'0'..=b'9')) {
+                    return false;
+                }
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.i += 1;
+                }
+            }
+            if matches!(self.peek(), Some(b'e' | b'E')) {
+                self.i += 1;
+                if matches!(self.peek(), Some(b'+' | b'-')) {
+                    self.i += 1;
+                }
+                if !matches!(self.next(), Some(b'0'..=b'9')) {
+                    return false;
+                }
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.i += 1;
+                }
+            }
+            true
+        }
+        fn array(&mut self) -> bool {
+            if self.next() != Some(b'[') || self.depth >= MAX_DEPTH {
+                return false;
+            }
+            self.depth += 1;
+            self.skip_ws();
+            if self.peek() == Some(b']') {
+                self.i += 1;
+                self.depth -= 1;
+                return true;
+            }
+            loop {
+                if !self.value() {
+                    return false;
+                }
+                self.skip_ws();
+                match self.next() {
+                    Some(b',') => self.skip_ws(),
+                    Some(b']') => {
+                        self.depth -= 1;
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        fn object(&mut self) -> bool {
+            if self.next() != Some(b'{') || self.depth >= MAX_DEPTH {
+                return false;
+            }
+            self.depth += 1;
+            self.skip_ws();
+            if self.peek() == Some(b'}') {
+                self.i += 1;
+                self.depth -= 1;
+                return true;
+            }
+            loop {
+                if !self.string() {
+                    return false;
+                }
+                self.skip_ws();
+                if self.next() != Some(b':') {
+                    return false;
+                }
+                self.skip_ws();
+                if !self.value() {
+                    return false;
+                }
+                self.skip_ws();
+                match self.next() {
+                    Some(b',') => self.skip_ws(),
+                    Some(b'}') => {
+                        self.depth -= 1;
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        fn value(&mut self) -> bool {
+            match self.peek() {
+                Some(b'{') => self.object(),
+                Some(b'[') => self.array(),
+                Some(b'"') => self.string(),
+                Some(b'-' | b'0'..=b'9') => self.number(),
+                Some(b't') => self.eat(b"true"),
+                Some(b'f') => self.eat(b"false"),
+                Some(b'n') => self.eat(b"null"),
+                _ => false,
+            }
+        }
+    }
+    if s.is_empty() || s.as_bytes().iter().any(|&b| b < 0x20) {
+        return false;
+    }
+    let mut p = Parser { b: s.as_bytes(), i: 0, depth: 0 };
+    p.object() && p.i == p.b.len()
 }

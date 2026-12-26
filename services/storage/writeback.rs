@@ -4,9 +4,9 @@
 //! against the real server (tests/writeback_tests.rs); runtime/open/data.rs
 //! supplies the window and the files.
 //!
-//! The runtime works on its files in memory. This loads /data from the
-//! volume at start (every folder and file, any size that fits in memory)
-//! and writes back what changed:
+//! The bridge may keep only metadata for a large committed file. Storage
+//! handles those reads, writes and resizes directly, on this same mount
+//! and commit path. For resident files the client writes back what changed:
 //!   - A file is sent whole as a replacement (`PUT`), a piece per pass of the
 //!     runtime's loop (`PASS`), so a save never holds the runtime for long.
 //!     The volume shows none of it before the last piece; then it is the new
@@ -105,6 +105,16 @@ pub trait Port {
     fn call(&mut self, r: &Req, path: &[u8], data: &[u8]) -> Reply;
     /// The data of the last answer.
     fn data(&self) -> &[u8];
+    /// A request with a second path (a rename) and the app it is made for
+    /// (`who`; empty: the client itself). A port that cannot carry them
+    /// answers `EIO` when one is given.
+    fn call_full(&mut self, r: &Req, path: &[u8], path2: &[u8], who: &[u8], data: &[u8]) -> Reply {
+        if path2.is_empty() && who.is_empty() {
+            self.call(r, path, data)
+        } else {
+            Reply { status: EIO, epoch: 0, value: 0, more: false }
+        }
+    }
     /// Send a request and return at once: its answer comes from `answer`
     /// on a later pass. False: this port answers only at once (`call`).
     fn send(&mut self, _r: &Req, _path: &[u8], _data: &[u8]) -> bool {
@@ -169,6 +179,23 @@ pub fn key_call(port: &mut dyn Port, op: u32, data: &[u8]) -> Result<(KeyInfo, V
 pub fn key(path: &str) -> Option<&str> {
     let name = path.strip_prefix("/data/")?;
     (!name.is_empty() && !name.ends_with(".ota-staging")).then_some(name)
+}
+
+/// Is the name at the top of /data the system's own (vfs.rs `owner_key`:
+/// the dot names, saved networks and the relay choice)? Those are few and
+/// small, and the runtime reads them at every start; every other name is
+/// an app's and stays on the volume.
+/// So are the pieces of a full-system update (`kept`: never stored).
+pub fn system_name(name: &str) -> bool {
+    name.starts_with('.') || name == "networks" || name == "relay" || name.ends_with(".ota-staging")
+}
+/// Is `path` (under /data) one a client that leaves the apps' files on the
+/// volume still holds itself?
+pub fn resident(path: &str) -> bool {
+    match path.strip_prefix("/data/") {
+        Some(rest) => system_name(rest.split('/').next().unwrap_or("")),
+        None => true,
+    }
 }
 
 /// The path as Storage wants it: without "/data/".
@@ -389,14 +416,20 @@ impl Saver {
     /// other means the volume is there and could not be read whole. Either
     /// way nothing is written this run.
     pub fn load(&mut self, v: &mut dyn View, port: &mut dyn Port) -> Result<usize, i32> {
-        self.load_inner(v, port, false)
+        self.load_inner(v, port, false, false)
     }
     /// Metadata-only load for large app files (> KEEP = 64 KiB): keeps boot
     /// fast and RAM lean so apps can store gigabytes on VioletFS eMMC.
     pub fn load_lazy(&mut self, v: &mut dyn View, port: &mut dyn Port) -> Result<usize, i32> {
-        self.load_inner(v, port, true)
+        self.load_inner(v, port, true, false)
     }
-    fn load_inner(&mut self, v: &mut dyn View, port: &mut dyn Port, lazy: bool) -> Result<usize, i32> {
+    /// The system's own names only (`system_name`), each whole: for a
+    /// client that leaves the apps' files on the volume and asks Storage
+    /// for them (`direct`). What apps store cannot make this fail or grow.
+    pub fn load_system(&mut self, v: &mut dyn View, port: &mut dyn Port) -> Result<usize, i32> {
+        self.load_inner(v, port, false, true)
+    }
+    fn load_inner(&mut self, v: &mut dyn View, port: &mut dyn Port, lazy: bool, system: bool) -> Result<usize, i32> {
         self.ready = false;
         self.epoch = 0;
         self.evict_on_commit.clear();
@@ -414,6 +447,9 @@ impl Saver {
                     at = to;
                     // A name that is not text was not made by this client.
                     let Ok(name) = core::str::from_utf8(e.name) else { continue };
+                    if system && dir == DIR && !system_name(name) {
+                        continue;
+                    }
                     let mut path = dir.clone();
                     path.push('/');
                     path.push_str(name);
@@ -422,7 +458,7 @@ impl Saver {
                         dirs.push(path);
                         continue;
                     }
-                    let is_sys = dir == DIR && name.starts_with('.');
+                    let is_sys = system || (dir == DIR && name.starts_with('.'));
                     if lazy && !is_sys && e.size > KEEP as u64 {
                         v.loaded_remote(&path, e.size, e.mtime);
                         files += 1;
@@ -454,8 +490,58 @@ impl Saver {
             }
         }
         self.ready = true;
-        self.dirty = false;
+        // With `system`, Storage may hold changes an earlier client made
+        // straight on the volume (`direct`) and did not commit before it
+        // faulted: only a commit makes the next fsync's answer true.
+        self.dirty = system;
+        self.age = 0;
         Ok(files)
+    }
+
+    /// One request about a file this client does not hold: it is on the
+    /// volume and Storage answers for it (`path` and `path2` as Storage
+    /// takes them, without "/data/"; `who` the app it is made for), on the
+    /// write-back's mount and after the request it has on its way. The
+    /// answer's data is the port's. What it changes is committed as the
+    /// write-back's own changes are: by the next sync, or by a pass soon.
+    #[allow(clippy::too_many_arguments)]
+    pub fn direct(&mut self, v: &mut dyn View, port: &mut dyn Port, op: u32, flags: u32, offset: u64, mode: u32, time: u32,
+                  path: &[u8], path2: &[u8], who: &[u8], data: &[u8]) -> Result<Reply, i32> {
+        self.settle(v, port);
+        if !self.ready {
+            return Err(EIO);
+        }
+        let r = Req { op, flags, offset, len: 0, mode, time, epoch: self.epoch };
+        let a = port.call_full(&r, path, path2, who, data);
+        let reads = matches!(op, LIST | READ | STAT | STATFS | HCLOSE) || (op == HOPEN && flags & (CREATE | TRUNC) == 0);
+        // (A request that failed may have changed something first.)
+        self.dirty |= !reads;
+        if a.status == ESTALE {
+            self.ready = false;
+        }
+        if a.status == 0 { Ok(a) } else { Err(a.status) }
+    }
+    /// The head of a request `direct` would make, for a client that sends
+    /// it itself and does not wait (the file bridge's HSEND): None while
+    /// the write-back's own request is on its way, or with no volume. What
+    /// it changes waits for a commit as `direct`'s changes do; its answer's
+    /// status goes to `direct_landed`.
+    pub fn direct_req(&mut self, op: u32, flags: u32, offset: u64, mode: u32, time: u32) -> Option<Req> {
+        if !self.ready || self.flight.is_some() {
+            return None;
+        }
+        self.dirty |= !matches!(op, LIST | READ | STAT | STATFS);
+        Some(Req { op, flags, offset, len: 0, mode, time, epoch: self.epoch })
+    }
+    pub fn direct_landed(&mut self, status: i32) {
+        if status == ESTALE {
+            self.ready = false;
+        }
+    }
+    /// A file is on its way to Storage in pieces (`pass`): nothing else
+    /// may send a file in pieces until it is there (Storage stages one).
+    pub fn staging(&self) -> bool {
+        self.stage.is_some()
     }
 
     /// Stream one chunk (up to `DATA_MAX` = 60 KiB) of a disk-backed file directly from Storage.
@@ -467,6 +553,31 @@ impl Saver {
         let want = max_len.min(DATA_MAX) as u32;
         self.ask(port, READ, 0, offset, want, path, &[], &mut 0)?;
         Ok(port.data().to_vec())
+    }
+
+    /// A file represented only by metadata in the bridge has no pending
+    /// PUT. Mutate it on the same mount and commit lane as the write-back.
+    /// Never fall back to writing the empty placeholder on failure.
+    pub fn write_remote(&mut self, v: &mut dyn View, port: &mut dyn Port, path: &str, at: u64,
+                        append: bool, data: &[u8], now: u32) -> Result<(usize, u64, u64), i32> {
+        self.settle(v, port);
+        if !self.ready || self.pending(v, Some(path)) {
+            return Err(EIO);
+        }
+        let flags = WRITE_RESULT | if append { APPEND } else { 0 };
+        let r = self.ask(port, WRITE, flags, at, now, path, data, &mut 0)?;
+        let reply = port.data();
+        if reply.len() != 16 || r.value > data.len() as u64 {
+            return Err(EIO);
+        }
+        Ok((r.value as usize, le64(reply, 0), le64(reply, 8)))
+    }
+    pub fn resize_remote(&mut self, v: &mut dyn View, port: &mut dyn Port, path: &str, len: u64, now: u32) -> Result<(), i32> {
+        self.settle(v, port);
+        if !self.ready || self.pending(v, Some(path)) {
+            return Err(EIO);
+        }
+        self.ask(port, TRUNCATE, 0, len, now, path, &[], &mut 0).map(|_| ())
     }
 
     /// One pass of the runtime's loop: at most `PASS` requests, and a commit
@@ -493,6 +604,7 @@ impl Saver {
             return used;
         }
         self.age = if self.dirty { self.age.saturating_add(1) } else { 0 };
+
         // Between files, not in the middle of one: when nothing is left to
         // send, or `LINGER` passes after the first change not committed.
         if self.dirty && self.ready && self.stage.is_none() && (self.age >= LINGER || v.changed().is_empty()) {
@@ -641,7 +753,7 @@ impl Saver {
         }
         match r.status {
             0 => {
-                self.dirty |= op >= PUT && op != COMMIT;
+                self.dirty |= op >= PUT && op != COMMIT && op != FSYNC;
                 Ok(r)
             }
             e => {

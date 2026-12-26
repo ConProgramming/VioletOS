@@ -1844,6 +1844,14 @@ fn every_question_is_a_sentence_as_the_design_asks_it() {
     }
 }
 
+#[test]
+fn credential_migration_words_fit_the_classic_prompt() {
+    let words = trusted::cap_words(trusted::CAP_CREDENTIAL_MIGRATION).unwrap();
+    assert_eq!(words, "keep protected data when updated");
+    // Classic prompt uses 6-pixel advance at scale 3, with a 628-pixel panel.
+    assert!(words.len() * 6 * 3 <= 628);
+}
+
 /// (9 Dec) In Studio a pairing prompt is the Allow card (Faceplate owner-pair): Pair is tapped
 /// where Allow is (40, 1300, 640 x 126) and Cancel where Don't allow is (1434); the keys of the
 /// old pairing card (24, 1312 and 1448, 672 wide) are no keys at their edges any more.

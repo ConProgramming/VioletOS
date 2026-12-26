@@ -149,6 +149,28 @@ fn may(who: &[u8], flags: u32, path: &[u8], write: bool) -> R<()> {
     }
 }
 
+/// An open file (`HOPEN`): the inode a handle names, and what Storage has
+/// to know about it to answer by handle.
+#[derive(Clone, Copy)]
+struct Open {
+    ino: u32,
+    generation: u32,
+    /// Told apart from an earlier use of the slot (0: the slot is free).
+    nonce: u32,
+    /// Who is charged for the file (0: the system).
+    owner: u32,
+    /// The transaction of its last change (`Vfs::txn` then).
+    last: u64,
+    read: bool,
+    write: bool,
+    /// Its name is gone: the inode is kept in /.vfs/open until the last
+    /// handle on it is closed.
+    parked: bool,
+}
+impl Open {
+    const FREE: Open = Open { ino: 0, generation: 0, nonce: 0, owner: 0, last: 0, read: false, write: false, parked: false };
+}
+
 pub struct Vfs<D: BlockDev> {
     fs: Fs<Stack<D>>,
     ready: bool,
@@ -182,6 +204,14 @@ pub struct Vfs<D: BlockDev> {
     def_inodes: u32,
     name: [u8; NAME_MAX],
     buf: [u8; 4096],
+    /// /.vfs/open: files with handles and no name.
+    open_dir: u32,
+    opens: [Open; HANDLES],
+    nonce: u32,
+    /// The number of the transaction that is open (the commits since the
+    /// mount, plus one), and whether anything changed in it.
+    txn: u64,
+    changed: bool,
 }
 
 macro_rules! fs {
@@ -194,7 +224,7 @@ macro_rules! fs {
 impl<D: BlockDev + Clone> Vfs<D> {
     pub const fn new() -> Self {
         Vfs {
-            fs: Fs::new(volume::Slot(None)),
+            fs: Fs::new(volume::Slot(volume::Later::Empty)),
             ready: false,
             broken: false,
             epoch: 0,
@@ -216,11 +246,17 @@ impl<D: BlockDev + Clone> Vfs<D> {
             def_inodes: 0,
             name: [0; NAME_MAX],
             buf: [0; 4096],
+            open_dir: 0,
+            opens: [Open::FREE; HANDLES],
+            nonce: 0,
+            txn: 0, // (1 from each mount: `setup`. The server starts as zeros.)
+            changed: false,
         }
     }
     pub fn ready(&self) -> bool {
         self.ready
     }
+    pub fn credential_ready(&self) -> bool { self.ready && !self.broken }
     /// Why /data is not available, for Storage's diagnostic. Empty: it is
     /// (or no volume was ever attached).
     pub fn diag(&self) -> &[u8] {
@@ -381,6 +417,16 @@ impl<D: BlockDev + Clone> Vfs<D> {
                 Ok(()) | Err(Error::NotFound) => {}
                 Err(e) => return Err(self.ck::<()>(Err(e)).unwrap_err()),
             }
+            // No handle outlives a mount, so no file without a name does.
+            self.opens = [Open::FREE; HANDLES];
+            (self.txn, self.changed) = (1, false);
+            self.open_dir = self.own(self.sys, b"open", S_DIR | 0o700)?;
+            while let Some(e) = fs!(self.readdir(self.open_dir, 0, &mut self.name)) {
+                let owner = fs!(self.stat(e.ino)).owner;
+                let name = self.name;
+                fs!(self.unlink(self.open_dir, &name[..e.len]));
+                self.release(owner)?;
+            }
             let s = fs!(self.statfs());
             self.reserve = (s.blocks / 16).max(4);
             self.def_blocks = if cfg!(any(moto_board, fogona_board)) {
@@ -523,11 +569,192 @@ impl<D: BlockDev + Clone> Vfs<D> {
             return Ok(());
         }
         // Blocks freed since the last commit count only after it.
-        fs!(self.commit());
+        self.sync()?;
         if fs!(self.statfs()).free_blocks >= need {
             Ok(())
         } else {
             Err(ENOSPC)
+        }
+    }
+
+    /// Commit: what was done so far survives a power cut, and a new
+    /// transaction is open.
+    fn sync(&mut self) -> R<()> {
+        fs!(self.commit());
+        self.txn += 1;
+        self.changed = false;
+        Ok(())
+    }
+
+    // ---- open files ----
+
+    fn held(&self, ino: u32) -> bool {
+        self.opens.iter().any(|h| h.nonce != 0 && h.ino == ino)
+    }
+    /// The name a file without one has in /.vfs/open: its inode number.
+    fn parked_name(ino: u32) -> Text {
+        let mut t = Text { b: [0; FAULT], n: 0 };
+        t.num(ino);
+        t
+    }
+    /// Take the file `ino` out of `dir`: removed, or kept without a name
+    /// while handles are open on it (in the same transaction either way).
+    fn drop_file(&mut self, dir: u32, name: &[u8], ino: u32) -> R<()> {
+        if !self.held(ino) {
+            fs!(self.unlink(dir, name));
+            return Ok(());
+        }
+        let t = Self::parked_name(ino);
+        fs!(self.rename(dir, name, self.open_dir, &t.b[..t.n]));
+        self.set_parked(ino, true);
+        Ok(())
+    }
+    /// Before a rename takes the name of the open file `ino`: a second name
+    /// for it in /.vfs/open, so that the rename, which is one step, leaves
+    /// the file to its handles. A cut between the two leaves the file under
+    /// its own name (the mount removes the other).
+    fn keep(&mut self, ino: u32) -> R<()> {
+        let t = Self::parked_name(ino);
+        fs!(self.link(self.open_dir, &t.b[..t.n], ino));
+        Ok(())
+    }
+    fn set_parked(&mut self, ino: u32, on: bool) {
+        for h in self.opens.iter_mut().filter(|h| h.nonce != 0 && h.ino == ino) {
+            h.parked = on;
+        }
+    }
+    /// The rename did not happen: `ino` has only its own name again.
+    fn unkeep(&mut self, ino: u32) {
+        let t = Self::parked_name(ino);
+        let _ = self.fs.unlink(self.open_dir, &t.b[..t.n]);
+    }
+    /// The slot of the handle in a request's path.
+    fn slot(&self, path: &[u8]) -> R<usize> {
+        let id: [u8; 8] = path.try_into().map_err(|_| EBADF)?;
+        let id = u64::from_le_bytes(id);
+        let at = id as u32 as usize;
+        match self.opens.get(at) {
+            Some(h) if h.nonce != 0 && h.nonce == (id >> 32) as u32 => Ok(at),
+            _ => Err(EBADF),
+        }
+    }
+    fn put_stat(win: &mut [u8], ino: u32, n: &Inode) {
+        let out = &mut win[REPLY..REPLY + 32];
+        put32(out, 0, n.mode as u32);
+        put32(out, 4, n.owner);
+        put64(out, 8, n.size);
+        put64(out, 16, n.mtime);
+        put32(out, 24, ino);
+        put32(out, 28, n.nlink as u32);
+    }
+    fn hopen(&mut self, r: &Req, path: &[u8], who: &[u8], win: &mut [u8]) -> R<(u64, usize, bool)> {
+        let (parent, mut ino, name) = self.walk(path)?;
+        if parent == 0 {
+            return Err(EISDIR);
+        }
+        let at = self.opens.iter().position(|h| h.nonce == 0).ok_or(ENFILE)?;
+        let owner = if ino == 0 {
+            if r.flags & CREATE == 0 {
+                return Err(ENOENT);
+            }
+            self.dir_writable(who, parent)?;
+            self.owner_id(owner_key(path), true)?.unwrap_or(0)
+        } else {
+            if r.flags & EXCL != 0 {
+                return Err(EEXIST);
+            }
+            let n = fs!(self.stat(ino));
+            if n.mode & S_IFMT == S_DIR {
+                return Err(EISDIR);
+            }
+            if !who.is_empty() && ((r.flags & WANT_READ != 0 && n.mode & 0o400 == 0) || (r.flags & (WANT_WRITE | TRUNC) != 0 && n.mode & 0o200 == 0)) {
+                return Err(EACCES);
+            }
+            n.owner
+        };
+        // One app's handles leave the others theirs.
+        if owner != 0 && self.opens.iter().filter(|h| h.nonce != 0 && h.owner == owner).count() >= HANDLES_EACH {
+            return Err(EMFILE);
+        }
+        let mut last = 0;
+        if ino == 0 {
+            self.limit(owner)?;
+            ino = fs!(self.create(parent, name, S_FILE | (r.mode as u16 & 0o7777), owner));
+            last = self.txn;
+        } else if r.flags & TRUNC != 0 {
+            fs!(self.truncate(ino, 0));
+            last = self.txn;
+        }
+        let n = fs!(self.stat(ino));
+        self.nonce = self.nonce.wrapping_add(1).max(1);
+        self.opens[at] = Open { ino, generation: n.generation, nonce: self.nonce, owner, last, read: r.flags & WANT_READ != 0, write: r.flags & WANT_WRITE != 0, parked: false };
+        Self::put_stat(win, ino, &n);
+        Ok(((self.nonce as u64) << 32 | at as u64, 32, false))
+    }
+    /// A request that names a handle. Who may use the file was decided when
+    /// it was opened.
+    fn by_handle(&mut self, r: &Req, path: &[u8], win: &mut [u8], data: (usize, usize)) -> R<(u64, usize, bool)> {
+        let at = self.slot(path)?;
+        let h = self.opens[at];
+        if r.op == HCLOSE {
+            self.opens[at] = Open::FREE;
+            if h.parked && !self.held(h.ino) {
+                let t = Self::parked_name(h.ino);
+                fs!(self.unlink(self.open_dir, &t.b[..t.n]));
+                self.release(h.owner)?;
+            }
+            return Ok((0, 0, false));
+        }
+        let n = fs!(self.stat(h.ino));
+        if n.generation != h.generation || n.mode & S_IFMT != S_FILE {
+            return Err(EBADF);
+        }
+        match r.op {
+            READ => {
+                if !h.read {
+                    return Err(EBADF);
+                }
+                let want = (r.mode as usize).min(DATA_MAX);
+                let got = fs!(self.read(h.ino, r.offset, &mut win[REPLY..REPLY + want]));
+                Ok((got as u64, got, false))
+            }
+            STAT => {
+                Self::put_stat(win, h.ino, &n);
+                Ok((n.size, 32, false))
+            }
+            WRITE => {
+                if !h.write {
+                    return Err(EBADF);
+                }
+                self.limit(n.owner)?;
+                let bytes = &win[data.0..data.1];
+                self.room(n.owner, bytes.len())?;
+                let start = if r.flags & APPEND != 0 { n.size } else { r.offset };
+                let count = self.write_all(h.ino, start, bytes, true)? as u64;
+                self.opens[at].last = self.txn;
+                let end = start + count;
+                put64(win, REPLY, end);
+                put64(win, REPLY + 8, if count == 0 { n.size } else { n.size.max(end) });
+                Ok((count, 16, false))
+            }
+            TRUNCATE => {
+                if !h.write {
+                    return Err(EBADF);
+                }
+                if r.offset > n.size {
+                    self.limit(n.owner)?;
+                }
+                fs!(self.truncate(h.ino, r.offset));
+                self.opens[at].last = self.txn;
+                Ok((0, 0, false))
+            }
+            FSYNC => {
+                if h.last == self.txn {
+                    self.sync()?;
+                }
+                Ok((self.txn.saturating_sub(1), 0, false))
+            }
+            _ => Err(EINVAL),
         }
     }
 
@@ -630,15 +857,21 @@ impl<D: BlockDev + Clone> Vfs<D> {
         if r.time != 0 {
             self.fs.now = r.time as u64;
         }
+        let by_handle = r.flags & HANDLE != 0;
         let out = self.run(&r, path, path2, who, win, parts[3]);
         if out.is_err() && r.op == PUT {
             self.drop_put();
         }
+        // Anything that may have changed the volume, done or not, is in the
+        // open transaction (a commit inside the request came before it).
+        let reads = matches!(r.op, HELLO | LIST | READ | STAT | STATFS | COMMIT | FSYNC) || (r.op == HOPEN && r.flags & (CREATE | TRUNC) == 0);
+        self.changed |= !reads;
+        let path: &[u8] = if by_handle { b"(handle)" } else { path };
         if let Some(e) = self.met.take() {
             self.note_fault(e, r.op, path);
             // Damaged metadata met by a request that only reads: met again
             // after a mount, the name is quarantined (`quarantine`).
-            if e == Error::Corrupt && matches!(r.op, READ | STAT | LIST) && self.remount() {
+            if e == Error::Corrupt && !by_handle && matches!(r.op, READ | STAT | LIST) && self.remount() {
                 let _ = self.run(&r, path, path2, who, win, parts[3]);
                 if self.met.take() != Some(Error::Corrupt) {
                     // Not met again: mounted afresh, which the client is told.
@@ -680,12 +913,43 @@ impl<D: BlockDev + Clone> Vfs<D> {
         // Only for the runtime itself: an app's request makes and removes
         // nothing it did not name.
         let force = r.flags & FORCE != 0 && who.is_empty();
-        let write = !matches!(r.op, HELLO | LIST | READ | STAT | STATFS | COMMIT);
+        if r.flags & HANDLE != 0 {
+            return self.by_handle(r, path, win, data);
+        }
+        let write = match r.op {
+            HELLO | LIST | READ | STAT | STATFS | COMMIT | FSYNC => false,
+            HOPEN => r.flags & (CREATE | TRUNC | WANT_WRITE) != 0,
+            _ => true,
+        };
         may(who, r.flags, path, write)?;
         match r.op {
             HELLO => done(self.fs.atomic_write() as u64),
             COMMIT => {
-                fs!(self.commit());
+                self.sync()?;
+                done(0)
+            }
+            FSYNC => {
+                if self.changed {
+                    self.sync()?;
+                }
+                done(self.txn.saturating_sub(1))
+            }
+            HOPEN => self.hopen(r, path, who, win),
+            // With no handle: every one of them, for a client that starts
+            // and holds none (the Open Runtime after a restart of its own).
+            HCLOSE => {
+                if !who.is_empty() || !path.is_empty() {
+                    return Err(EACCES);
+                }
+                for at in 0..HANDLES {
+                    let h = self.opens[at];
+                    self.opens[at] = Open::FREE;
+                    if h.nonce != 0 && h.parked && !self.held(h.ino) {
+                        let t = Self::parked_name(h.ino);
+                        fs!(self.unlink(self.open_dir, &t.b[..t.n]));
+                        self.release(h.owner)?;
+                    }
+                }
                 done(0)
             }
             LIST => self.list(r, path, who, win),
@@ -743,7 +1007,7 @@ impl<D: BlockDev + Clone> Vfs<D> {
                     if fs!(self.stat(ino)).mode & S_IFMT == S_DIR {
                         return done(0);
                     }
-                    fs!(self.unlink(parent, name));
+                    self.drop_file(parent, name, ino)?;
                 }
                 self.dir_writable(who, parent)?;
                 let owner = self.owner_id(owner_key(path), true)?.unwrap_or(0);
@@ -753,7 +1017,7 @@ impl<D: BlockDev + Clone> Vfs<D> {
                 done(0)
             }
             REMOVE => {
-                let (parent, _, n) = self.find(path)?;
+                let (parent, ino, n) = self.find(path)?;
                 if parent == 0 {
                     return Err(EACCES);
                 }
@@ -762,7 +1026,7 @@ impl<D: BlockDev + Clone> Vfs<D> {
                 if n.mode & S_IFMT == S_DIR {
                     fs!(self.rmdir(parent, name));
                 } else {
-                    fs!(self.unlink(parent, name));
+                    self.drop_file(parent, name, ino)?;
                 }
                 self.release(n.owner)?;
                 done(0)
@@ -772,6 +1036,7 @@ impl<D: BlockDev + Clone> Vfs<D> {
                 if parent == 0 {
                     return Err(EISDIR);
                 }
+                let mut size = 0;
                 let owner = if ino == 0 {
                     if r.flags & CREATE == 0 {
                         return Err(ENOENT);
@@ -794,13 +1059,23 @@ impl<D: BlockDev + Clone> Vfs<D> {
                     }
                     if r.flags & TRUNC != 0 {
                         fs!(self.truncate(ino, 0));
+                    } else {
+                        size = n.size;
                     }
                     self.limit(n.owner)?;
                     n.owner
                 };
                 let bytes = &win[data.0..data.1];
                 self.room(owner, bytes.len())?;
-                done(self.write_all(ino, r.offset, bytes, true)? as u64)
+                let at = if r.flags & APPEND != 0 { size } else { r.offset };
+                let count = self.write_all(ino, at, bytes, true)? as u64;
+                if r.flags & WRITE_RESULT == 0 {
+                    return done(count);
+                }
+                let end = at + count;
+                put64(win, REPLY, end);
+                put64(win, REPLY + 8, if count == 0 { size } else { size.max(end) });
+                Ok((count, 16, false))
             }
             TRUNCATE => {
                 let (_, ino, n) = self.find(path)?;
@@ -818,7 +1093,7 @@ impl<D: BlockDev + Clone> Vfs<D> {
                     return Err(EXDEV);
                 }
                 let (from, ino, name) = self.walk(path)?;
-                let (to, _, new) = self.walk(path2)?;
+                let (to, over, new) = self.walk(path2)?;
                 if ino == 0 {
                     return Err(ENOENT);
                 }
@@ -827,6 +1102,19 @@ impl<D: BlockDev + Clone> Vfs<D> {
                 }
                 self.dir_writable(who, from)?;
                 self.dir_writable(who, to)?;
+                // A file the rename replaces stays for those who have it open.
+                if over != 0 && over != ino && self.held(over) {
+                    if fs!(self.stat(ino)).mode & S_IFMT == S_DIR {
+                        return Err(ENOTDIR);
+                    }
+                    self.keep(over)?;
+                    if let Err(e) = self.fs.rename(from, name, to, new) {
+                        self.unkeep(over);
+                        return self.ck(Err(e));
+                    }
+                    self.set_parked(over, true);
+                    return done(0);
+                }
                 fs!(self.rename(from, name, to, new));
                 done(0)
             }
@@ -860,7 +1148,7 @@ impl<D: BlockDev + Clone> Vfs<D> {
                 Ok(_) | Err(Error::NoSpace) if !retried => {
                     // Blocks freed since the last commit are usable after it.
                     retried = true;
-                    fs!(self.commit());
+                    self.sync()?;
                 }
                 Err(Error::NoSpace | Error::Quota) | Ok(_) if partly && at > 0 => break,
                 Ok(_) => return Err(ENOSPC),
@@ -930,8 +1218,20 @@ impl<D: BlockDev + Clone> Vfs<D> {
         if r.flags & LAST != 0 {
             let (parent, name) = self.put_target(path, who, force)?;
             let old = self.fs.lookup(parent, name).unwrap_or(0);
-            fs!(self.chown_over(ino, self.put_owner, old));
-            fs!(self.rename(self.sys, b"put", parent, name));
+            if old != 0 && self.held(old) {
+                // The old file stays for those who have it open, so its
+                // blocks do not come back with this piece.
+                fs!(self.chown_over(ino, self.put_owner, 0));
+                self.keep(old)?;
+                if let Err(e) = self.fs.rename(self.sys, b"put", parent, name) {
+                    self.unkeep(old);
+                    return self.ck(Err(e));
+                }
+                self.set_parked(old, true);
+            } else {
+                fs!(self.chown_over(ino, self.put_owner, old));
+                fs!(self.rename(self.sys, b"put", parent, name));
+            }
             self.put_active = false;
         }
         Ok((self.put_size, 0, false))

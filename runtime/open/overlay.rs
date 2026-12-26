@@ -20,11 +20,11 @@
 //!   and relaunches stock `home` cleanly.
 #![allow(dead_code)]
 
-use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use super::small::Small;
 use super::{elf, vma};
 
 pub const OVERLAY_DIR: &str = "/data/.overlays";
@@ -464,8 +464,8 @@ pub fn prompt_name(name: &str, max: usize) -> &str {
 pub struct State {
     pub base_os_digest: [u8; 32],
     pub enrolled: Option<EnrolledKey>,
-    pub last_seq: BTreeMap<String, u64>,
-    pub active: BTreeMap<String, ActiveOverlay>,
+    pub last_seq: Small<u64>,
+    pub active: Small<ActiveOverlay>,
     /// Persisted to `/data/.overlays/state` BEFORE launching an overlaid app.
     /// Cleared only after the 10 s probation window passes or rollback completes.
     pub probation_active: bool,
@@ -783,7 +783,7 @@ impl State {
             self.probation_active = false;
         }
         let mut drop_paths = Vec::new();
-        for (path, ov) in &self.active {
+        for (path, ov) in self.active.iter() {
             if ov.meta.base_os_digest != self.base_os_digest
                 || ov.meta.arch != expected_arch
                 || self.enrolled.is_none()
@@ -849,7 +849,7 @@ impl State {
         if let Some(k) = &self.enrolled {
             out.push_str(&format!("key {} {}\n", encode_hex(&k.pubkey), k.mac_name));
         }
-        for (app, seq) in &self.last_seq {
+        for (app, seq) in self.last_seq.iter() {
             out.push_str(&format!("seq {} {}\n", app, seq));
         }
         if self.probation_active {

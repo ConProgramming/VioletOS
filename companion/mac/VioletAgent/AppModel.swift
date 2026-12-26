@@ -214,6 +214,7 @@ final class AppModelService {
     enum Backend: Equatable {
         case chat(port: Int)
         case codex(home: String, provider: String?)
+        case claude(binary: String)
         case antigravity(binary: String)
     }
 
@@ -250,6 +251,20 @@ final class AppModelService {
     var activeApp: String? { queue.first(where: { $0.started != nil })?.question.app }
     var queuedCount: Int { queue.count }
     var activeModelLabel: String? { model?.label }
+
+    /// Retires the cached `AppAnswerer` when the underlying account changes or signs out,
+    /// even if the `Backend` configuration (e.g. CLI binary path) stays the same.
+    func retireModel(where matches: (Backend) -> Bool, message: String = "The Mac changed accounts during this request.") {
+        guard let backend, matches(backend) else { return }
+        if let p = queue.first, p.started != nil {
+            stopAttempt()
+            finish(p, .failure(AppModelError(code: "unavailable", message: message)))
+        }
+        model?.stop()
+        model = nil
+        onStateChange?()
+        pump()
+    }
 
     func setBackend(_ b: Backend?) {
         guard b != backend else { return }
@@ -334,18 +349,24 @@ final class AppModelService {
         queue[0].started = Date()
         queue[0].tries += 1
         let token = UUID()
+        let requestPhone = head.phone
+        let requestID = head.id
         attempt = token
         onStateChange?()
         send(head.phone, ["t": "llm_status", "id": head.id, "message": "Asking \(model.label)…"])
         let cancel = model.answer(q) { [weak self] result in
-            guard let self, self.attempt == token, let current = self.queue.first else { return }
+            guard let self, self.attempt == token,
+                  let current = self.queue.first,
+                  current.phone == requestPhone, current.id == requestID else { return }
             self.answered(current, q, result)
         }
         // A backend may complete synchronously (including a schema retry).
         guard attempt == token else { return }
         cancelRunning = cancel
         timer = Timer.scheduledTimer(withTimeInterval: Self.timeout, repeats: false) { [weak self] _ in
-            guard let self, self.attempt == token, let current = self.queue.first else { return }
+            guard let self, self.attempt == token,
+                  let current = self.queue.first,
+                  current.phone == requestPhone, current.id == requestID else { return }
             self.stopAttempt()
             self.finish(current, .failure(AppModelError(code: "timeout", message: "The model took too long.")))
         }

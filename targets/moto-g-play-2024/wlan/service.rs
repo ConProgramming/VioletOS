@@ -42,6 +42,8 @@ extern "C" {
     fn fg_wifi_counts(rekeys: *mut u32, reason: *mut u32) -> u32;
     fn fg_wifi_event(code: u32, detail: u32);
     fn station_net_has_address() -> i32;
+    // The joined link's addresses (ip/client.c; runtime/protocol.rs PROFILE_LINK).
+    fn station_net_link(out: *mut u8) -> i32;
     fn station_net_poll();
     // Frames the last station_net_poll took (ip/client.c).
     fn station_net_frames() -> u32;
@@ -856,6 +858,11 @@ impl Radio {
                 r.data[12] = unsafe { fg_wifi_counts(&mut rekeys, &mut reason) } as u8;
                 r.data[4..8].copy_from_slice(&rekeys.to_le_bytes());
                 r.data[8..12].copy_from_slice(&reason.to_le_bytes());
+                // The link's addresses for Settings' page, once there is a lease.
+                let mut net = [0u8; 19];
+                if self.connected != 0 && unsafe { station_net_link(net.as_mut_ptr()) } == 1 {
+                    r = r.with_link(&net, &[0; 6], [0; 2]);
+                }
                 r
             }
             (GET, NETWORK) => {

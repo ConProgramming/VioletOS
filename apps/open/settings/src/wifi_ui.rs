@@ -186,6 +186,8 @@ pub struct View<'a> {
     /// A line for the status card: the last result or problem.
     pub message: Option<&'a str>,
     pub scroll: i32,
+    /// How far the details page is scrolled, in device px.
+    pub detail_scroll: i32,
     pub pressed: Option<Hit>,
     /// How far each key that was touched has gone down (the spring `press`).
     pub presses: &'a parts::Presses,
@@ -237,17 +239,120 @@ fn facts_top() -> f32 {
     window_top()
 }
 
-fn actions_top(f: &Typography) -> f32 {
-    let facts = [Row::new("Status"), Row::new("Security"), Row::new("Channel"), Row::new("Password")];
-    facts_top() + studio::list_height_any(f, &facts) + layout::STACK_LG
+/// The joined network's signal in dBm, when Radio or the scan measured one.
+fn signal(state: &violet::wifi::State, net: &Network) -> Option<i8> {
+    if state.is_joined(net) { state.rssi.or(net.rssi).filter(|v| *v < 0) } else { None }
 }
 
-/// Where Disconnect and Forget network stand, in the panel's pixels.
-pub fn detail_rects(here: bool, saved: bool) -> (Option<Rect>, Option<Rect>) {
-    let rows = detail_rows(here, saved);
-    let top = TYPE.with(|f| actions_top(f));
+/// What the Status row says: connected or not, with the signal after it when there is one.
+pub fn status_words(state: &violet::wifi::State, net: &Network) -> String {
+    match (state.is_joined(net), signal(state, net)) {
+        (true, Some(dbm)) => format!("Connected \u{b7} {dbm} dBm"),
+        (true, None) => "Connected".into(),
+        _ => "Not connected".into(),
+    }
+}
+
+/// How the joined network's keys were agreed (the key management of the join, `State::keys`),
+/// with what the access point asked for the future (Transition Disable bit 0); empty when the
+/// runtime does not say.
+fn key_exchange(state: &violet::wifi::State) -> String {
+    let name = match state.keys {
+        2 => "PSK",
+        6 => "PSK (SHA-256)",
+        8 => "SAE",
+        1 => "802.1X",
+        5 => "802.1X (SHA-256)",
+        _ => return String::new(),
+    };
+    if state.transition_disable & 1 != 0 { format!("{name} \u{b7} WPA3 only") } else { name.to_string() }
+}
+
+/// The link's mode as Radio reports it: "802.11n \u{b7} 1 stream \u{b7} 20 MHz"; empty when it does not.
+fn link_mode(state: &violet::wifi::State, channel: u32) -> String {
+    let name = match state.generation {
+        1 if channel > 14 => "802.11a",
+        1 => "802.11b/g",
+        4 => "802.11n",
+        5 => "802.11ac",
+        6 => "802.11ax",
+        _ => return String::new(),
+    };
+    let mut out = name.to_string();
+    if state.streams != 0 {
+        out += &format!(" \u{b7} {} stream{}", state.streams, if state.streams == 1 { "" } else { "s" });
+    }
+    if state.width != 0 {
+        out += &format!(" \u{b7} {} MHz", state.width);
+    }
+    out
+}
+
+/// The facts of the details page, top to bottom. Status' value is drawn beside its lamp
+/// (`details`, `status_words`). Channel is the channel, its band and its frequency: the one in
+/// use while the network is the joined one. For the joined network the link follows as far as
+/// the runtime and Radio report it, a row that is not known left out: the phone's address, its
+/// router and DNS server, the Wi-Fi (MAC) address it joined with and the access point's. Then
+/// Security, with how the keys were agreed and the link's mode for the joined network, over
+/// the password. They are more than stand over Disconnect and Forget network on one screen:
+/// the page scrolls (`detail_max_scroll`).
+pub fn fact_rows(state: &violet::wifi::State, net: &Network, saved: bool) -> Vec<Row> {
+    let here = state.is_joined(net);
+    let on = Network { channel: if here && state.channel != 0 { state.channel } else { net.channel }, ..net.clone() };
+    let channel = if on.channel == 0 { "\u{2014}".to_string() } else { format!("{} \u{b7} {} \u{b7} {} MHz", on.channel, on.band(), on.mhz()) };
+    let secret = if net.security == Security::Enterprise { "Sign-in" } else { "Password" };
+    let kept = if net.security == Security::Open { "none" } else if saved { "saved on this phone" } else { "not saved" };
+    let link = |label: &str, value: String, rows: &mut Vec<Row>| {
+        if here && !value.is_empty() {
+            rows.push(Row::new(label).value(value));
+        }
+    };
+    let mut rows = vec![Row::new("Status"), Row::new("Channel").value(channel)];
+    for (label, value) in [("IP address", &state.ip), ("Router", &state.router), ("DNS server", &state.dns), ("Wi-Fi MAC address", &state.mac), ("Access point MAC", &state.ap)] {
+        link(label, value.clone(), &mut rows);
+    }
+    // How the link is kept: its security, then the password, at the foot of the facts.
+    rows.push(Row::new("Security").value(net.security.name()));
+    link("Key exchange", key_exchange(state), &mut rows);
+    link("Link mode", link_mode(state, on.channel), &mut rows);
+    rows.push(Row::new(secret).value(kept));
+    rows
+}
+
+fn actions_top(f: &Typography, facts: &[Row]) -> f32 {
+    facts_top() + studio::list_height_any(f, facts) + layout::STACK_LG
+}
+
+/// Where the details page's rows can be seen: in Studio the whole page scrolls, on under the
+/// band to the window's foot, as the list page does; else the rows scroll under the page's head.
+fn detail_window() -> (i32, i32) {
+    let foot = px(fp::tokens::device::HANDSET.height - studio::PAGE_FOOT);
+    if studio::on() { (0, foot) } else { (px(facts_top()), foot) }
+}
+
+/// How far the details page scrolls, in device px: its last row (Forget network, Disconnect,
+/// or the last fact) ends 32 over the window's foot, as a Settings page ends; 0 when it all fits.
+pub fn detail_max_scroll(state: &violet::wifi::State, net: &Network, saved: bool) -> i32 {
+    let end = TYPE.with(|f| {
+        let facts = fact_rows(state, net, saved);
+        let actions: Vec<Row> = detail_rows(state.is_joined(net), saved).into_iter().map(|(r, _)| r).collect();
+        if actions.is_empty() { facts_top() + studio::list_height_any(f, &facts) } else { actions_top(f, &facts) + studio::list_height_any(f, &actions) }
+    });
+    (px(end + 32.0) - detail_window().1).max(0)
+}
+
+/// Where Disconnect and Forget network stand under the facts, in the panel's pixels, the page
+/// scrolled `scroll` device px. One scrolled out of the window is not there to be touched.
+pub fn detail_rects(state: &violet::wifi::State, net: &Network, saved: bool, scroll: i32) -> (Option<Rect>, Option<Rect>) {
+    let rows = detail_rows(state.is_joined(net), saved);
+    let top = TYPE.with(|f| actions_top(f, &fact_rows(state, net, saved)));
     let (h, step) = (fp::look().row, studio::pitch(fp::look().row));
-    let at = |hit: Hit| rows.iter().position(|(_, h2)| *h2 == hit).map(|i| Rect::new(px(layout::MARGIN), px(top + i as f32 * step), px(layout::MARGIN + FULL), px(top + i as f32 * step + h)));
+    let (window_top, window_foot) = detail_window();
+    let at = |hit: Hit| {
+        let i = rows.iter().position(|(_, h2)| *h2 == hit)?;
+        let r = Rect::new(px(layout::MARGIN), px(top + i as f32 * step) - scroll, px(layout::MARGIN + FULL), px(top + i as f32 * step + h) - scroll);
+        (r.y1 > window_top && r.y0 < window_foot).then_some(r)
+    };
     (at(Hit::Disconnect), at(Hit::Forget))
 }
 
@@ -733,29 +838,48 @@ fn password(c: &mut Canvas, f: &Typography, old: &Fonts, v: &View, net: &Network
 }
 
 fn details(c: &mut Canvas, f: &Typography, v: &View, net: &Network) {
-    head(c, f, v, &net.name());
     let x = layout::MARGIN;
     let here = v.state.is_joined(net);
-    let channel = if net.channel == 0 { "\u{2014}".to_string() } else { format!("{} \u{b7} {}", net.channel, net.band()) };
-    let secret = if net.security == Security::Enterprise { "Sign-in" } else { "Password" };
-    let kept = if net.security == Security::Open { "none" } else if v.is_saved(&net.ssid) { "saved on this phone" } else { "not saved" };
-    let rows = [Row::new("Status"), Row::new("Security").value(net.security.name()), Row::new("Channel").value(channel), Row::new(secret).value(kept)];
-    let tops = studio::list_any(c, f, x, facts_top(), &rows, None);
-    let h = studio::row_span(&tops, 0);
-    value_by_lamp(c, f, tops[0], h, if here { "Connected" } else { "Not connected" });
-    fpage::row_lamp(c, x, FULL, tops[0], h, if here { Lamp::On } else { Lamp::Off });
-    let actions = detail_rows(here, v.is_saved(&net.ssid));
-    if !actions.is_empty() {
-        let busy = v.busy.is_some();
-        let rows: Vec<Row> = actions
-            .iter()
-            .map(|(r, hit)| {
-                let r = if *hit == Hit::Disconnect && v.busy == Some("leaving") { Row::new("Disconnecting\u{2026}").icon("close") } else { r.clone() };
-                Row { disabled: busy, ..r }
-            })
-            .collect();
-        let pressed = actions.iter().position(|(_, hit)| v.pressed == Some(*hit));
-        studio::list_any(c, f, x, actions_top(f), &rows, pressed);
+    let saved = v.is_saved(&net.ssid);
+    let facts = fact_rows(v.state, net, saved);
+    let actions = detail_rows(here, saved);
+    // (as the list page: the boxes are drawn where the scroll puts them, the words moved with them)
+    let off = v.detail_scroll as f32 / fp::SCALE;
+    let max = detail_max_scroll(v.state, net, saved) as f32 / fp::SCALE;
+    let rows = |c: &mut Canvas| {
+        let tops = studio::list_any(c, f, x, facts_top() - off, &facts, None);
+        let h = studio::row_span(&tops, 0);
+        value_by_lamp(c, f, tops[0], h, &status_words(v.state, net));
+        fpage::row_lamp(c, x, FULL, tops[0], h, if here { Lamp::On } else { Lamp::Off });
+        if !actions.is_empty() {
+            let busy = v.busy.is_some();
+            let rows: Vec<Row> = actions
+                .iter()
+                .map(|(r, hit)| {
+                    let r = if *hit == Hit::Disconnect && v.busy == Some("leaving") { Row::new("Disconnecting\u{2026}").icon("close") } else { r.clone() };
+                    Row { disabled: busy, ..r }
+                })
+                .collect();
+            let pressed = actions.iter().position(|(_, hit)| v.pressed == Some(*hit));
+            studio::list_any(c, f, x, actions_top(f, &facts) - off, &rows, pressed);
+        }
+    };
+    let (top, foot) = detail_window();
+    let clip = c.clip();
+    c.set_clip(clip.intersect(Rect::new(0, top, px(fp::tokens::device::HANDSET.width), if studio::on() { px(fp::tokens::device::HANDSET.height) } else { foot })));
+    if studio::on() {
+        // The whole page scrolls under the band, its name with it; the back key floats over it.
+        c.shifted(-v.detail_scroll, |c| {
+            studio::name(c, f, &f.fit(fp::t().title, &net.name(), studio::W - 2.0 * 56.0), false);
+            rows(c);
+        });
+        c.set_clip(clip);
+        studio::edges(c, 0.0, None, off, max);
+        studio::back_over(c, v.pressed == Some(Hit::Home), v.travel(Hit::Home), fp::studio::edges(off, max).0);
+    } else {
+        c.shifted(-v.detail_scroll, |c| rows(c));
+        c.set_clip(clip);
+        head(c, f, v, &net.name());
     }
     fp::home_indicator(c);
 }

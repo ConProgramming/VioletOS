@@ -49,13 +49,18 @@ pub mod host_storage {
         WINDOW.with(|w| unsafe { core::slice::from_raw_parts_mut(w.borrow_mut().as_mut_ptr(), proto::WINDOW) })
     }
     pub fn settle() {}
-    pub fn forget_landed() {}
+    pub fn forget_landed() {
+        JOB.with(|j| *j.borrow_mut() = None);
+    }
 
     /// The shipped Storage's port (crate::storage, its own build of writeback.rs).
     fn storage(r: &proto::Req, path: &[u8], data: &[u8]) -> Reply {
+        storage_full(r, path, b"", b"", data)
+    }
+    fn storage_full(r: &proto::Req, path: &[u8], path2: &[u8], who: &[u8], data: &[u8]) -> Reply {
         use crate::storage::writeback::{proto::Req, Port};
         let r = Req { op: r.op, flags: r.flags, offset: r.offset, len: r.len, mode: r.mode, time: r.time, epoch: r.epoch };
-        let a = crate::storage::Port.call(&r, path, data);
+        let a = crate::storage::Port.call_full(&r, path, path2, who, data);
         Reply { status: a.status, epoch: a.epoch, value: a.value, more: a.more }
     }
     fn storage_data() -> &'static [u8] {
@@ -69,6 +74,9 @@ pub mod host_storage {
     impl writeback::Port for Storage {
         fn call(&mut self, r: &proto::Req, path: &[u8], data: &[u8]) -> Reply {
             storage(r, path, data)
+        }
+        fn call_full(&mut self, r: &proto::Req, path: &[u8], path2: &[u8], who: &[u8], data: &[u8]) -> Reply {
+            storage_full(r, path, path2, who, data)
         }
         fn data(&self) -> &[u8] {
             storage_data()
@@ -85,6 +93,34 @@ pub mod host_storage {
         *len = d.len();
         win[proto::REPLY..proto::REPLY + d.len()].copy_from_slice(d);
         a
+    }
+    // A read or write not waited for (HSEND): made at once here, its answer
+    // kept; the first `job_take` finds Storage still working, as a phone's
+    // would, so that what waits for it is seen to wait.
+    std::thread_local!(static JOB: RefCell<Option<(Reply, Vec<u8>, bool)>> = RefCell::new(None));
+    pub fn job_send(r: &proto::Req, path: &[u8], data: &[u8]) -> bool {
+        if JOB.with(|j| j.borrow().is_some()) {
+            return false;
+        }
+        let a = storage(r, path, data);
+        JOB.with(|j| *j.borrow_mut() = Some((a, storage_data().to_vec(), false)));
+        true
+    }
+    pub fn job_take() -> Option<(Reply, Vec<u8>)> {
+        JOB.with(|j| {
+            let mut j = j.borrow_mut();
+            match j.as_mut() {
+                None => Some((Reply { status: -5, epoch: 0, value: 0, more: false }, Vec::new())),
+                Some(job) if !job.2 => {
+                    job.2 = true;
+                    None
+                }
+                Some(_) => j.take().map(|(a, d, _)| (a, d)),
+            }
+        })
+    }
+    pub fn job_busy() -> bool {
+        JOB.with(|j| j.borrow().is_some())
     }
     std::thread_local!(static READ: RefCell<Option<Option<Vec<u8>>>> = RefCell::new(None));
     /// A read not waited for (SECTORS_SEND): here it is made at once and

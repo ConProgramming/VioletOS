@@ -75,6 +75,67 @@ unsafe fn sel4(call: isize, cptr: usize, info: usize) -> usize {
     badge
 }
 
+/// Exercise the real Linux dispatch, including the bridge's 56 KiB windows.
+fn file_progress() -> std::io::Result<()> {
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::unix::fs::FileExt;
+    use std::os::unix::io::AsRawFd;
+    extern "C" {
+        fn write(fd: i32, buf: *const u8, count: usize) -> isize;
+    }
+    let path = "/data/abi64.progress";
+    let next = "/data/abi64.next";
+    let mut f = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path)?;
+    f.seek(SeekFrom::Start(1234))?;
+    assert_eq!(unsafe { write(f.as_raw_fd(), b"x".as_ptr(), 0) }, 0);
+    assert_eq!(f.metadata()?.len(), 0);
+    assert_eq!(f.stream_position()?, 1234);
+
+    // A write that crosses 16 MiB, the bound of a file kept in memory, is
+    // taken whole: /data's files are Storage's. The offset is sparse, so
+    // no large disk is needed.
+    f.rewind()?;
+    f.write_all(&vec![3; 80 * 1024])?;
+    f.sync_all()?;
+    let limit = 16 << 20;
+    let window = 56 * 1024;
+    let start = limit - window as u64;
+    let payload = vec![7; window + 1];
+    f.seek(SeekFrom::Start(start))?;
+    assert_eq!(f.write(&payload)?, window + 1);
+    assert_eq!(f.stream_position()?, limit + 1);
+    assert_eq!(f.metadata()?.len(), limit + 1);
+    f.rewind()?;
+    assert_eq!(f.write_at(&payload, start)?, window + 1);
+    assert_eq!(f.stream_position()?, 0);
+    let mut last = [0];
+    assert_eq!(f.read_at(&mut last, limit)?, 1);
+    assert_eq!(last, [7]);
+    f.set_len(80 * 1024)?;
+    f.write_at(b"old", 0)?;
+    let mut reader = File::open(path)?;
+    fs::write(next, b"new")?;
+    let mut source = File::open(next)?;
+    fs::rename(next, path)?;
+    let mut first = [0; 2];
+    reader.read_exact(&mut first)?;
+    assert_eq!(&first, b"ol");
+    f.write_at(b"D", 2)?;
+    reader.read_exact(&mut last)?;
+    assert_eq!(&last, b"D");
+    assert_eq!(reader.metadata()?.len(), 80 * 1024);
+    assert_eq!(fs::read(path)?, b"new");
+    fs::remove_file(path)?;
+    fs::write(path, b"again")?;
+    let mut unlinked = [0; 3];
+    source.read_exact(&mut unlinked)?;
+    assert_eq!(&unlinked, b"new");
+    assert_eq!(fs::read(path)?, b"again");
+    fs::remove_file(path)?;
+    Ok(())
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("child") {
         println!("from the child");
@@ -156,6 +217,8 @@ fn main() {
     });
     let back = std::fs::read("/data/abi64").ok();
     println!("abi64: /data marker kept {} read back {}", kept.is_ok(), back.as_deref() == Some(&marker[..]));
+    file_progress().expect("file progress and open readers");
+    println!("abi64: short writes and open readers passed");
     spinner();
     fork_while_writing();
     sync_beside();

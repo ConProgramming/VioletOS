@@ -153,6 +153,9 @@ unsafe impl GlobalAlloc for Heap {
         }
         null_mut()
     }
+    // Called, not inlined: the Open Runtime frees at about a thousand places,
+    // and each ends in a call (insert) either way.
+    #[inline(never)]
     unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
         let header = (ptr as usize - HEADER) as *const usize;
         let start = *header;

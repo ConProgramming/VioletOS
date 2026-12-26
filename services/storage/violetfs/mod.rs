@@ -105,7 +105,8 @@ const SEALED_MARK: u32 = u32::from_le_bytes(*b"VSL1");
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     /// The device failed. The filesystem stops until it is mounted again.
-    Io,
+    /// From 1, so that Option's None is zero (volume.rs Later).
+    Io = 1,
     /// A metadata block failed its checksum or a structure is impossible.
     Corrupt,
     /// The journal filled inside one operation (a bug; fails like `Io`).

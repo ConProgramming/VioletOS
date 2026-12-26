@@ -766,6 +766,10 @@ pub struct Display {
     off: bool,
     /// The key block's state has been read.
     started: bool,
+    /// Storage credential gate acknowledged; only a real Display unlock opens it.
+    vault_ready: bool,
+    vault_lock_confirmed: bool,
+    vault_recovery_pending: bool,
     /// The overlay as last switched to (drawn and armed), and whether it
     /// must be drawn again.
     shown: Mode,
@@ -899,6 +903,9 @@ impl Display {
             focused: false,
             off: false,
             started: false,
+            vault_ready: false,
+            vault_lock_confirmed: false,
+            vault_recovery_pending: false,
             shown: Mode::App,
             dirty: true,
             clear: false,
@@ -1119,10 +1126,11 @@ impl Display {
     /// blank before the screen goes off.
     fn runtime(&mut self, hw: &mut impl Board, m: Message) -> Message {
         let now = hw.now_ns();
-        if self.idle(now) {
+        if self.idle(hw, now) {
             self.settle(hw, now);
         }
         if m.op == EXECUTE && m.key == POWER {
+            self.close_credential_vault(hw);
             self.comp.clear(hw);
             self.comp.scene.set_power(false);
             self.off = true;
@@ -1187,7 +1195,7 @@ impl Display {
         self.start(hw, now);
         // Whatever it calls (a client that only presents still meets it),
         // and the lock screen covers its rows before the request is served.
-        if self.idle(now) {
+        if self.idle(hw, now) {
             self.settle(hw, now);
         }
         self.finish_ask_retire(hw);
@@ -1223,7 +1231,7 @@ impl Display {
                     // uncollected answer or dismissal must go with it, before
                     // any later question can reuse the same PID.
                     if m.arg == 0 || self.answered == m.arg {
-                        self.events &= !(EV_ANSWER | EV_ALLOW);
+                        self.events &= !(EV_ANSWER | EV_ALLOW | EV_CREDENTIAL_MIGRATION);
                         self.answered = 0;
                     }
                     if m.arg == 0 || self.cancelled_prompt == m.arg {
@@ -1239,7 +1247,14 @@ impl Display {
                     // The Bluetooth service asks for its own pairings: a
                     // pairing prompt from the Open Runtime is a forgery.
                     false
-                } else if trusted::is_screen_share_cap(m.value) && !self.screen_share_prompt_allowed(m.arg) {
+                } else if (trusted::is_screen_share_cap(m.value) || m.value == trusted::CAP_CREDENTIAL_MIGRATION)
+                    && !self.screen_share_prompt_allowed(m.arg) {
+                    false
+                } else if m.value == trusted::CAP_CREDENTIAL_MIGRATION
+                    && (!self.vault_ready || !self.ui.pass.opened) {
+                    false
+                } else if m.value == trusted::CAP_CREDENTIAL_MIGRATION
+                    && (self.events & EV_ANSWER != 0 || self.ui.prompt.is_some()) {
                     false
                 } else {
                     let name = m.text();
@@ -1297,12 +1312,21 @@ impl Display {
                 _ => Message::error(INVALID),
             },
             SCREEN_LOCK => {
+                if self.ui.pass.is_set() { self.close_credential_vault(hw); }
                 self.clear_snapshot();
                 let mut r = Message::result(0);
                 r.arg = self.ui.pass.lock() as u32;
                 self.revoke_screen_share(true);
                 self.check_fp(hw, now);
                 r
+            }
+            SCREEN_VAULT_QUERY => {
+                let p=&self.ui.pass;
+                if self.vault_ready && p.opened && !p.locked && p.step.is_none()
+                    && self.focused && !self.off && self.ui.mode()==Mode::App
+                    && self.front_pid!=0 && self.front_pid==m.arg && m.value==0 {
+                    Message::result(0)
+                } else { Message::error(DENIED) }
             }
             SCREEN_FP => {
                 if self.ui.pass.locked || self.ui.pass.step.is_some() {
@@ -1405,9 +1429,10 @@ impl Display {
     /// The idle lock: no touch for trusted::AUTO_LOCK_NS. Run on every
     /// request and on Display's own timer, not only when the Open Runtime
     /// syncs.
-    fn idle(&mut self, now: u64) -> bool {
+    fn idle(&mut self, hw: &mut impl Board, now: u64) -> bool {
         let locked = self.started && self.ui.pass.idle(now, self.touched_ns);
         if locked {
+            self.close_credential_vault(hw);
             self.clear_snapshot();
             self.events |= EV_IDLE;
             self.revoke_screen_share(true);
@@ -1423,7 +1448,7 @@ impl Display {
         if !self.started {
             return;
         }
-        let _ = self.idle(now);
+        let _ = self.idle(hw, now);
         self.finish_ask_retire(hw);
         self.arm_painted_prompt(hw);
         if self.ui.mode() != Mode::App || self.question_closing() {
@@ -1557,6 +1582,10 @@ impl Display {
         if self.ui.pass.busy() {
             at(CHECKING_MS);
         }
+        if self.vault_recovery_pending && ((!self.vault_lock_confirmed && (self.ui.pass.locked || self.off))
+            || self.can_recover_credential_vault()) {
+            at(100);
+        }
         if self.snapshot.state != SnapshotState::Idle {
             at(self.snapshot.until.saturating_sub(now).div_ceil(1_000_000).max(1) as u32);
         }
@@ -1649,6 +1678,9 @@ impl Display {
         self.started = true;
         let info = key_call(hw, vfsproto::UNLOCK, &[0; vfsproto::ENTROPY]);
         self.disk = info.is_some();
+        self.vault_ready = info.as_ref().is_some_and(|i| i.state==State::Open && !i.pin_set);
+        self.vault_lock_confirmed = false;
+        self.vault_recovery_pending = false;
         self.ui.pass.boot(info, now);
     }
 
@@ -1666,7 +1698,7 @@ impl Display {
     fn bluetooth(&mut self, hw: &mut impl Board, m: Message) -> Message {
         let now = hw.now_ns();
         self.start(hw, now);
-        if self.idle(now) {
+        if self.idle(hw, now) {
             self.settle(hw, now);
         }
         let r = match m.key {
@@ -1711,6 +1743,7 @@ impl Display {
     fn sync(&mut self, hw: &mut impl Board, m: &Message, now: u64) -> Message {
         let asleep = m.value & SYNC_ASLEEP != 0;
         if asleep {
+            self.close_credential_vault(hw);
             self.clear_snapshot();
             self.ui.pass.lock();
             self.revoke_screen_share(true);
@@ -1745,7 +1778,7 @@ impl Display {
             self.ui.studio = m.tail[7] & 2 != 0 && cfg!(band_over_app);
         }
         self.work(hw, now);
-        let _ = self.idle(now);
+        let _ = self.idle(hw, now);
         Message::result(0)
     }
 
@@ -2152,10 +2185,15 @@ impl Display {
         }
         let start = hw.now_ns();
         let kek = self.kek;
-        let mut vault = KeyBlock { hw, kek };
+        let mut vault = KeyBlock { hw, kek, opened_credential:false };
         let mut acts = 0;
         while self.ui.pass.busy() && vault.hw.now_ns().saturating_sub(start) < SLICE_NS {
             acts |= self.ui.pass.work(500, now, &mut vault);
+        }
+        if vault.opened_credential && !self.ui.pass.locked {
+            self.vault_ready=true;
+            self.vault_lock_confirmed=false;
+            self.vault_recovery_pending=false;
         }
         if acts != 0 && self.ui.pass.note == "WRONG PASSCODE" {
             self.events |= EV_WRONG;
@@ -2367,7 +2405,7 @@ impl Display {
             m.data = s.manifest;
             hw.owner_os(m).op == OK
         };
-        self.events = self.events & !EV_ALLOW | EV_ANSWER | if allow { EV_ALLOW } else { 0 };
+        self.events = self.events & !(EV_ALLOW | EV_CREDENTIAL_MIGRATION) | EV_ANSWER | if allow { EV_ALLOW } else { 0 };
         self.answered = s.pid;
     }
 
@@ -2420,7 +2458,43 @@ impl Display {
 
     /// After every request: overlays coming and going (covering the client
     /// or giving its rows back), an answered prompt, and the drawing.
+    /// Lock acknowledgement travels on Display's independent Storage key window.
+    fn close_credential_vault(&mut self, hw: &mut impl Board) {
+        self.vault_ready = false;
+        if !self.disk { return; }
+        self.vault_recovery_pending = true;
+        if !self.vault_lock_confirmed {
+            self.vault_lock_confirmed = credential_lock(hw);
+        }
+    }
+
+    fn can_recover_credential_vault(&self) -> bool {
+        self.vault_recovery_pending && self.focused && !self.off
+            && self.ui.pass.opened && !self.ui.pass.locked && !self.ui.pass.is_set()
+    }
+
+    fn sync_credential_vault(&mut self, hw: &mut impl Board) {
+        if self.ui.pass.locked || self.off {
+            self.close_credential_vault(hw);
+        } else if self.can_recover_credential_vault() {
+            // In a no-passcode setup Display independently reauthenticates
+            // Storage on wake. Retry a failed lock first and retain pending
+            // recovery until Storage acknowledges the unlock. PIN unlocks
+            // still require the actual authenticated key-block operation.
+            if !self.vault_lock_confirmed {
+                self.vault_lock_confirmed = credential_lock(hw);
+            }
+            if self.vault_lock_confirmed && key_call(hw, vfsproto::UNLOCK, &[0; vfsproto::ENTROPY])
+                .is_some_and(|i| i.state == State::Open && !i.pin_set) {
+                self.vault_ready = true;
+                self.vault_lock_confirmed = false;
+                self.vault_recovery_pending = false;
+            }
+        }
+    }
+
     fn settle<B: Board>(&mut self, hw: &mut B, now: u64) {
+        self.sync_credential_vault(hw);
         self.check_fp(hw, now);
         if self.snapshot.state != SnapshotState::Idle && !self.snapshot_valid(now) {
             self.clear_snapshot();
@@ -2448,14 +2522,21 @@ impl Display {
                         self.revoke_screen_share(false);
                     }
                 }
-                self.events = self.events & !EV_ALLOW | EV_ANSWER | if allow { EV_ALLOW } else { 0 };
+                let migration = cap == trusted::CAP_CREDENTIAL_MIGRATION;
+                let allow = allow && (!migration
+                    || (self.screen_share_prompt_allowed(pid) && self.vault_ready && self.ui.pass.opened));
+                self.events = self.events & !(EV_ALLOW | EV_CREDENTIAL_MIGRATION) | EV_ANSWER
+                    | if allow { EV_ALLOW } else { 0 }
+                    | if migration { EV_CREDENTIAL_MIGRATION } else { 0 };
                 self.answered = pid;
             }
         }
         self.settle_system(hw);
         if let Some(p) = self.ui.prompt.filter(|p| p.by == 0 && !trusted::is_system_cap(p.cap)) {
             if !self.focused || self.off || self.ui.pass.locked || self.ui.pass.step.is_some()
-                || (trusted::is_screen_share_cap(p.cap) && !self.screen_share_prompt_allowed(p.pid))
+                || ((trusted::is_screen_share_cap(p.cap) || p.cap == trusted::CAP_CREDENTIAL_MIGRATION)
+                    && !self.screen_share_prompt_allowed(p.pid))
+                || (p.cap == trusted::CAP_CREDENTIAL_MIGRATION && (!self.vault_ready || !self.ui.pass.opened))
             {
                 self.ui.withdraw(p.pid);
                 self.cancelled_prompt = p.pid;
@@ -3747,6 +3828,7 @@ fn mix_px(a: u32, b: u32, t: f32) -> u32 {
 struct KeyBlock<'a, B: Board> {
     hw: &'a mut B,
     kek: [u8; 16],
+    opened_credential: bool,
 }
 impl<B: Board> Vault for KeyBlock<'_, B> {
     fn unlock(&mut self, secret: &[u8; 32]) -> Info {
@@ -3754,6 +3836,7 @@ impl<B: Board> Vault for KeyBlock<'_, B> {
         data[vfsproto::ENTROPY..].copy_from_slice(secret);
         let r = key_call(self.hw, vfsproto::UNLOCK, &data);
         trusted::wipe(&mut data);
+        self.opened_credential = r.as_ref().is_some_and(|i| i.state==State::Open);
         r.unwrap_or(closed())
     }
     fn set(&mut self, old: Option<&[u8; 32]>, new: Option<&trusted::NewSecret>) -> Info {
@@ -3785,6 +3868,17 @@ fn closed() -> Info {
 
 /// One request to the key block (vfsproto.rs UNLOCK or SETPIN). None:
 /// Storage has no disk at all, so nothing was ever kept.
+fn credential_lock(hw:&mut impl Board)->bool {
+    let r=vfsproto::Req{op:0x42,..vfsproto::Req::default()};
+    let Some(n)=vfsproto::encode(hw.key_window(),&r,b"",b"",b"",b"") else{return false};
+    let code=hw.key_send(n);
+    let win=hw.key_window();
+    let a=vfsproto::answer(win);
+    let valid=code==OK && a.status==0 && a.len==0 && !a.more;
+    trusted::wipe(&mut win[..n.max(vfsproto::REPLY)]);
+    valid
+}
+
 pub fn key_call(hw: &mut impl Board, op: u32, data: &[u8]) -> Option<Info> {
     let r = vfsproto::Req { op, ..vfsproto::Req::default() };
     let Some(n) = vfsproto::encode(hw.key_window(), &r, b"", b"", b"", data) else { return Some(closed()) };

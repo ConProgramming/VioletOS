@@ -41,6 +41,15 @@ pub fn ht(ap: &AccessPoint) -> bool {
     ap.ht && ap.wmm
 }
 
+/// The mode of this station's link to `ap` for Settings, as (Wi-Fi
+/// generation, spatial streams, channel width in MHz), the numbers of
+/// runtime/protocol.rs `Link::mode_of`: 802.11n with one stream at 20 MHz
+/// (HT_CAP below) when it joins as HT, else 802.11a/b/g (generation 1),
+/// where streams and width say nothing.
+pub fn link_mode(ap: &AccessPoint) -> (u8, u8, u32) {
+    if ht(ap) { (4, 1, 20) } else { (1, 0, 0) }
+}
+
 /// This station's HT Capabilities element body: 20 MHz only, short guard
 /// interval at 20 MHz, SM power save off, MCS 0-7 (one stream), A-MPDUs of
 /// up to 64 KiB with 4 us between them.

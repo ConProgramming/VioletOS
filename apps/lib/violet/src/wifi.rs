@@ -76,6 +76,16 @@ impl Network {
     pub fn band(&self) -> &'static str {
         if self.channel == 0 { "" } else if self.channel <= 14 { "2.4 GHz" } else { "5 GHz" }
     }
+    /// The channel's centre frequency in MHz (IEEE 802.11: 2407 + 5 n in the 2.4 GHz band, with
+    /// channel 14 at 2484, and 5000 + 5 n in the 5 GHz band); 0 for no channel.
+    pub fn mhz(&self) -> u32 {
+        match self.channel {
+            0 => 0,
+            14 => 2484,
+            n @ 1..=13 => 2407 + 5 * n,
+            n => 5000 + 5 * n,
+        }
+    }
 }
 
 pub fn signal_bars(rssi: Option<i8>) -> u32 {
@@ -113,6 +123,20 @@ pub struct State {
     /// SAE) and the Transition Disable bits it sent (bit 0: WPA3 only).
     pub keys: u32,
     pub transition_disable: u32,
+    /// The joined link's addresses, as far as Radio reports them (empty when
+    /// it does not, and for every app but Settings): this phone's address
+    /// with its prefix length ("192.168.1.23/24"), the router, the DNS
+    /// server, the Wi-Fi address the phone joined with and the access point's.
+    pub ip: String,
+    pub router: String,
+    pub dns: String,
+    pub mac: String,
+    pub ap: String,
+    /// The link's mode, 0 each when not known: the Wi-Fi generation (1 for 802.11a/b/g, 4 for
+    /// 802.11n, 5 for 802.11ac, 6 for 802.11ax), the spatial streams and the channel width in MHz.
+    pub generation: u32,
+    pub streams: u32,
+    pub width: u32,
 }
 
 fn unhex(s: &str) -> Option<Vec<u8>> {
@@ -148,6 +172,14 @@ pub fn state() -> State {
         },
         keys: get("keys").parse().unwrap_or(0),
         transition_disable: get("td").parse().unwrap_or(0),
+        ip: get("ip").into(),
+        router: get("router").into(),
+        dns: get("dns").into(),
+        mac: get("mac").into(),
+        ap: get("ap").into(),
+        generation: get("gen").parse().unwrap_or(0),
+        streams: get("streams").parse().unwrap_or(0),
+        width: get("width").parse().unwrap_or(0),
     }
 }
 

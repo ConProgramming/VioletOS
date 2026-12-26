@@ -17,6 +17,7 @@
 //!
 //! The names are data.rs's, so mod.rs, syscall.rs, device.rs, power.rs,
 //! guard.rs, appstore.rs and update.rs call them as they do on AArch32.
+use super::fileops::Written;
 use super::fs::{Stat, S_IFDIR, S_IFMT};
 use super::{Files, Who};
 use crate::protocol::Message;
@@ -88,8 +89,12 @@ struct State {
     restarts: u32,
     /// /data was loaded (`load`), so a restarted bridge loads it again.
     loaded: bool,
+    /// Apps' reads and writes of open files that Storage works on while
+    /// the loop serves other calls (`submit`), oldest first.
+    jobs: Vec<Entry>,
+    next_job: u32,
 }
-const FRESH: State = State { flags: 0, starts: 0, restarts: 0, loaded: false };
+const FRESH: State = State { flags: 0, starts: 0, restarts: 0, loaded: false, jobs: Vec::new(), next_job: 0 };
 #[cfg(target_os = "none")]
 struct Shared(core::cell::UnsafeCell<State>);
 #[cfg(target_os = "none")]
@@ -222,28 +227,221 @@ fn about_read(r: Message, want: usize, out: &mut Vec<u8>) -> Option<usize> {
 }
 /// The whole file.
 pub fn read(who: &Who, path: &str) -> Option<Vec<u8>> {
-    let size = stat(who, path).filter(|s| s.mode & S_IFMT != S_IFDIR)?.size;
+    // (Whole, in this process's memory: no more than a file in memory may be.)
+    let size = stat(who, path).filter(|s| s.mode & S_IFMT != S_IFDIR && s.size <= super::vma::FILE_MAX)?.size;
     read_at(who, path, 0, usize::try_from(size).ok()?)
 }
 pub fn create(who: &Who, path: &str, create: bool, truncate: bool, now: u32) -> bool {
     about(CREATE, who, path, "", &[], create as u32 | (truncate as u32) << 1, &[now]).op == 0
 }
-pub fn write_at(who: &Who, path: &str, at: u64, append: bool, data: &[u8], now: u32) -> Result<u64, i32> {
-    let mut end = at;
-    let mut first = true;
-    for piece in data.chunks(DATA_MAX) {
-        // After the first piece each goes where the last ended (an append included).
-        let (offset, appending) = if first { (at, append) } else { (end, false) };
-        first = false;
-        let r = about(WRITE, who, path, "", piece, 0, &[lo(offset), hi(offset), now, appending as u32]);
-        end = result(&r).map(|v| v as u64 | (word(&r, 0) as u64) << 32)?;
+pub fn write_at(who: &Who, path: &str, at: u64, append: bool, data: &[u8], now: u32) -> Result<Written, i32> {
+    let mut written = Written { count: 0, end: at };
+    // One request even for an empty write: the bridge still checks access.
+    loop {
+        let piece = &data[written.count..data.len().min(written.count + DATA_MAX)];
+        let appending = append && written.count == 0;
+        let r = about(WRITE, who, path, "", piece, 0, &[lo(written.end), hi(written.end), now, appending as u32]);
+        let count = word(&r, 1) as usize;
+        if r.op != 0 || count > piece.len() || (count == 0 && !piece.is_empty()) {
+            return if written.count > 0 { Ok(written) } else { Err(if r.op == 0 { EIO } else { r.op as i32 }) };
+        }
+        written.count += count;
+        written.end = r.value as u64 | (word(&r, 0) as u64) << 32;
+        if count < piece.len() || written.count == data.len() {
+            return Ok(written);
+        }
     }
-    if data.is_empty() {
-        let r = about(WRITE, who, path, "", &[], 0, &[lo(at), hi(at), now, append as u32]);
-        end = result(&r).map(|v| v as u64 | (word(&r, 0) as u64) << 32)?;
-    }
-    Ok(end)
 }
+
+// ---- an app's open files, which Storage holds (proto.rs OPEN) ----
+
+pub enum Opened {
+    /// The bridge holds the file itself: it is served by its path.
+    Here,
+    /// Storage has it open: the handle, and the file as it is.
+    Stored(u64, Stat),
+}
+fn stat_words(r: &Message, at: usize) -> Stat {
+    Stat { mode: word(r, at), size: wide(r, at + 1), mtime: word(r, at + 3), inode: wide(r, at + 4) }
+}
+/// open() of a path under /data for `who` (`bits`: proto.rs OPEN_*).
+pub fn open(who: &Who, path: &str, bits: u32, now: u32) -> Result<Opened, i32> {
+    let r = about(OPEN, who, path, "", &[], bits, &[now]);
+    match r.op {
+        0 if r.value == 0 => Ok(Opened::Here),
+        0 => Ok(Opened::Stored(wide(&r, 0), stat_words(&r, 2))),
+        e => Err(e as i32),
+    }
+}
+/// At most `len` bytes of the open file from `offset`.
+pub fn hread(h: u64, offset: u64, len: usize) -> Result<Vec<u8>, i32> {
+    let mut out = Vec::new();
+    loop {
+        let want = (len - out.len()).min(DATA_MAX);
+        let at = offset.saturating_add(out.len() as u64);
+        let r = call(request(HREAD, 0, 0, &[lo(h), hi(h), lo(at), hi(at), want as u32]));
+        match about_read(r, want, &mut out) {
+            None if out.is_empty() => return Err(r.op as i32),
+            Some(n) if n > 0 && out.len() < len => {}
+            _ => return Ok(out),
+        }
+    }
+}
+/// write() to the open file: a short count is progress (its owner's quota
+/// or the volume stopped it); nothing written at all is the error.
+pub fn hwrite(h: u64, at: u64, append: bool, data: &[u8], now: u32) -> Result<Written, i32> {
+    let mut written = Written { count: 0, end: at };
+    loop {
+        let piece = &data[written.count..data.len().min(written.count + DATA_MAX)];
+        // Appended pieces follow one another: only the first asks for the end.
+        let appending = append && written.count == 0;
+        window(|win| win[..piece.len()].copy_from_slice(piece));
+        let r = call(request(HWRITE, 0, piece.len() as u32, &[lo(h), hi(h), lo(written.end), hi(written.end), now, appending as u32]));
+        let count = r.value as usize;
+        if r.op != 0 || count > piece.len() || (count == 0 && !piece.is_empty()) {
+            return if written.count > 0 { Ok(written) } else { Err(if r.op == 0 { EIO } else { r.op as i32 }) };
+        }
+        written.count += count;
+        written.end = wide(&r, 0);
+        if count < piece.len() || written.count == data.len() {
+            return Ok(written);
+        }
+    }
+}
+pub fn hresize(h: u64, len: u64, now: u32) -> Result<(), i32> {
+    result(&call(request(HRESIZE, 0, 0, &[lo(h), hi(h), lo(len), hi(len), now]))).map(|_| ())
+}
+pub fn hstat(h: u64) -> Option<Stat> {
+    let r = call(request(HSTAT, 0, 0, &[lo(h), hi(h)]));
+    (r.op == 0).then(|| stat_words(&r, 0))
+}
+/// The description is gone: Storage frees the file if it has no name left.
+pub fn hclose(h: u64) {
+    call(request(HCLOSE, 0, 0, &[lo(h), hi(h)]));
+}
+
+// ---- reads and writes the caller's thread waits for (mod.rs Wait::File) ----
+
+/// A read or write of an open file, as far as it has got.
+pub enum Job {
+    /// At most `len` bytes from `at`: `out` so far.
+    Read { h: u64, at: u64, len: usize, out: Vec<u8> },
+    /// `data` at `at` (or at the end, `append`): `done` bytes accepted,
+    /// `end` the offset after them.
+    Write { h: u64, at: u64, append: bool, data: Vec<u8>, done: usize, end: u64, now: u32 },
+}
+struct Entry {
+    id: u32,
+    /// The process that waits for it: a job nobody waits for is dropped.
+    pid: u32,
+    job: Job,
+    /// Its request is with Storage (one at a time: HSEND).
+    sent: bool,
+    result: Option<Result<(), i32>>,
+}
+/// A read or write for a thread of process `pid` that waits for it: the
+/// loop carries it on a piece a pass (`files_tick`) and `finished` has it.
+pub fn submit(pid: u32, job: Job) -> u32 {
+    let s = state();
+    s.next_job = s.next_job % 0x7fff_ffff + 1;
+    s.jobs.push(Entry { id: s.next_job, pid, job, sent: false, result: None });
+    s.next_job
+}
+/// The job, when it is done: for a read its bytes, for a write its count
+/// and end; the error if nothing was read or written at all.
+pub fn finished(id: u32) -> Option<Result<Job, i32>> {
+    let s = state();
+    let Some(k) = s.jobs.iter().position(|e| e.id == id) else { return Some(Err(EIO)) };
+    let r = s.jobs[k].result?;
+    let e = s.jobs.remove(k);
+    Some(r.map(|()| e.job))
+}
+/// Is a job waiting for Storage or for its turn? The loop comes round soon.
+pub fn files_busy() -> bool {
+    state().jobs.iter().any(|e| e.result.is_none())
+}
+/// One pass of the loop: the answer to the piece Storage has, if it is
+/// there, and the next piece (of that job, or of the next in turn) handed
+/// over. `alive`: is the process still there to wait for its job?
+pub fn files_tick(alive: impl Fn(u32) -> bool) {
+    state().jobs.retain(|e| e.sent || alive(e.pid));
+    if let Some(k) = state().jobs.iter().position(|e| e.sent) {
+        let r = call(request(HTAKE, 0, 0, &[]));
+        if r.op == 0 && r.value == 0 {
+            return; // Storage works on it
+        }
+        let e = &mut state().jobs[k];
+        e.sent = false;
+        match &mut e.job {
+            Job::Read { len, out, .. } => {
+                let want = (*len - out.len()).min(DATA_MAX);
+                let n = if r.op == 0 { (word(&r, 0) as usize).min(want) } else { 0 };
+                window(|win| out.extend_from_slice(&win[..n]));
+                if r.op != 0 && out.is_empty() {
+                    e.result = Some(Err(r.op as i32));
+                } else if r.op != 0 || n < want || out.len() >= *len {
+                    e.result = Some(Ok(()));
+                }
+            }
+            Job::Write { data, done, end, .. } => {
+                let piece = (data.len() - *done).min(DATA_MAX);
+                let count = if r.op == 0 { (word(&r, 0) as usize).min(piece) } else { 0 };
+                if count > 0 {
+                    *done += count;
+                    *end = wide(&r, 1);
+                }
+                if count == 0 && *done == 0 {
+                    e.result = Some(Err(if r.op == 0 { EIO } else { r.op as i32 }));
+                } else if count < piece || *done == data.len() {
+                    e.result = Some(Ok(()));
+                }
+            }
+        }
+        // The one served goes to the back: each waiting job gets its turn.
+        let e = state().jobs.remove(k);
+        if e.result.is_none() || alive(e.pid) {
+            state().jobs.push(e);
+        }
+    }
+    let Some(k) = state().jobs.iter().position(|e| e.result.is_none()) else { return };
+    let r = match &state().jobs[k].job {
+        Job::Read { h, at, len, out } => {
+            let (at, want) = (at.saturating_add(out.len() as u64), (*len - out.len()).min(DATA_MAX));
+            call(request(HSEND, HREAD, 0, &[lo(*h), hi(*h), lo(at), hi(at), want as u32]))
+        }
+        Job::Write { h, at, append, data, done, end, now } => {
+            let piece = &data[*done..data.len().min(*done + DATA_MAX)];
+            window(|win| win[..piece.len()].copy_from_slice(piece));
+            let at = if *done == 0 { *at } else { *end };
+            call(request(HSEND, HWRITE, piece.len() as u32, &[lo(*h), hi(*h), lo(at), hi(at), *now, (*append && *done == 0) as u32]))
+        }
+    };
+    let e = &mut state().jobs[k];
+    match r.op {
+        0 => e.sent = r.value == 1,
+        // Refused outright: what it had got so far is its answer.
+        err => e.result = Some(match &e.job {
+            Job::Read { out, .. } if !out.is_empty() => Ok(()),
+            Job::Write { done, .. } if *done > 0 => Ok(()),
+            _ => Err(err as i32),
+        }),
+    }
+}
+
+/// Unlike write, a replacement must never publish a prefix.
+pub fn replace(who: &Who, path: &str, bytes: &[u8], now: u32) -> Result<(), i32> {
+    let total = u32::try_from(bytes.len()).map_err(|_| super::vma::EFBIG)?;
+    let mut offset = 0;
+    loop {
+        let end = (offset + DATA_MAX).min(bytes.len());
+        result(&about(REPLACE, who, path, "", &bytes[offset..end], total, &[offset as u32, now]))?;
+        if end == bytes.len() {
+            return Ok(());
+        }
+        offset = end;
+    }
+}
+
 pub fn resize(who: &Who, path: &str, len: u64, now: u32) -> Result<(), i32> {
     result(&about(RESIZE, who, path, "", &[], 0, &[lo(len), hi(len), now])).map(|_| ())
 }
@@ -273,6 +471,37 @@ pub fn list(who: &Who, path: &str) -> Vec<(String, bool)> {
         from = r.value;
     }
 }
+/// Unlike the ordinary UI listing, an installer erasure may not interpret
+/// a failed or truncated listing as an empty namespace.
+pub fn list_checked(who: &Who, path: &str) -> Option<Vec<(String, bool)>> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    loop {
+        let r = about(LIST, who, path, "", &[], from, &[]);
+        if r.op != 0 { return None; }
+        let n = word(&r, 0) as usize;
+        if n > DATA_MAX { return None; }
+        let page = window(|win| {
+            let mut at = 0;
+            let mut page = Vec::new();
+            while at < n {
+                let dir = *win.get(at)?;
+                let len = *win.get(at + 1)? as usize;
+                if dir > 1 || len == 0 || at + 2 + len > n { return None; }
+                let name = core::str::from_utf8(&win[at + 2..at + 2 + len]).ok()?;
+                if name == "." || name == ".." || name.contains('/') || name.contains('\0') { return None; }
+                page.push((String::from(name), dir != 0));
+                at += 2 + len;
+            }
+            Some(page)
+        })?;
+        out.extend(page);
+        if r.value == 0 { return Some(out); }
+        if r.value <= from || n == 0 { return None; }
+        from = r.value;
+    }
+}
+
 /// Does the volume hold exactly `data` for the runtime's own file `path`?
 pub fn stored(path: &str, data: &[u8]) -> bool {
     data.len() <= DATA_MAX && about(STORED, &Who::RUNTIME, path, "", data, 0, &[]).value == 1
@@ -284,7 +513,8 @@ pub fn stored(path: &str, data: &[u8]) -> bool {
 /// (or Storage has no data volume): only then does a missing file mean it
 /// is not stored, which the passcode depends on (trusted_ui.rs `boot`).
 pub fn load(_fs: &mut Files) -> bool {
-    let r = call(request(LOAD, 0, 0, &[]));
+    // (1: this process starts; no descriptor of an earlier run is left.)
+    let r = call(request(LOAD, 1, 0, &[]));
     let status = if r.op == 0 { word(&r, 0) as i32 } else { r.op as i32 };
     state().loaded = true;
     crate::log!("/data: {} saved files, status {}", r.value, status);
@@ -426,3 +656,8 @@ pub fn update(step: u32, path: &str, w: &[u32]) -> Result<(Message, u32), i32> {
 mod volume;
 #[cfg(target_os = "none")]
 pub use volume::{log_rate, unlock, AppWindow};
+
+#[cfg(target_os = "none")]
+pub fn wipe_credential_window() { window(|win| { for b in win { unsafe { core::ptr::write_volatile(b,0) } } }); }
+#[cfg(target_os = "none")]
+pub use volume::credential_call;

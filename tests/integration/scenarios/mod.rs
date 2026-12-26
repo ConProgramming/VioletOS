@@ -28,6 +28,7 @@ mod integrity;
 mod time;
 mod trusted_ui;
 mod try_first;
+mod ui_tree;
 mod usb_access;
 mod wifi;
 mod voice_header;

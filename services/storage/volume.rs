@@ -68,7 +68,30 @@ impl<D: BlockDev> BlockDev for Part<D> {
 
 /// A device that may not be there yet: the filesystem is a static built
 /// before the disk is known, and gets its device when the volume opens.
-pub struct Slot<D: BlockDev>(pub Option<D>);
+pub struct Slot<D: BlockDev>(pub Later<D>);
+
+/// An Option whose empty value is all zero bytes. Option may mark None with
+/// another value, and one nonzero byte in Storage's 55 KB static server puts
+/// all of it in the package (storage.rs MOUNT).
+#[repr(u8)]
+pub enum Later<T> {
+    Empty = 0,
+    Held(T),
+}
+impl<T> Later<T> {
+    pub fn as_ref(&self) -> Option<&T> {
+        match self {
+            Later::Empty => None,
+            Later::Held(t) => Some(t),
+        }
+    }
+    pub fn as_mut(&mut self) -> Option<&mut T> {
+        match self {
+            Later::Empty => None,
+            Later::Held(t) => Some(t),
+        }
+    }
+}
 impl<D: BlockDev> BlockDev for Slot<D> {
     fn sectors(&self) -> u64 {
         self.0.as_ref().map_or(0, |d| d.sectors())
@@ -240,7 +263,7 @@ pub fn open<D: BlockDev + Clone>(fs: &mut Fs<Stack<D>>, raw: D, key: &[u8; 32], 
         Some(_) => return Err(b"DATA HEADER BOUNDS"),
         None => room,
     };
-    *fs.device() = Slot(Some(crypt::open(Part { dev: raw, first: HEADER, count: KEYS + sectors }, key)));
+    *fs.device() = Slot(Later::Held(crypt::open(Part { dev: raw, first: HEADER, count: KEYS + sectors }, key)));
     let mounted = fs.mount();
     let formatted = match (mounted, known) {
         (Ok(()), _) => false,

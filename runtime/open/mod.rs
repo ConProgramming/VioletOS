@@ -5,6 +5,8 @@
 //! map memory on demand. Built-in apps keep using Runtime, which knows this
 //! process as client 9 (OPEN_APPS).
 pub mod abi;
+#[cfg(target_os = "none")]
+mod credential_runtime;
 #[cfg(target_arch = "aarch64")]
 pub mod abi64;
 /// What differs between AArch32 and AArch64 (runtime/arch), pure code.
@@ -62,6 +64,7 @@ pub mod net;
 pub mod loopback;
 pub mod sockaddr;
 pub mod slots;
+pub mod small;
 pub mod scanout;
 pub mod sender;
 pub mod sockets;
@@ -90,6 +93,8 @@ pub mod lifecycle;
 pub mod meter;
 pub mod waitset;
 pub mod vma;
+#[allow(dead_code)] // (32-bit: /data is in the runtime, nothing is mapped from Storage)
+mod mapsync;
 pub mod signal;
 pub mod entropy;
 pub mod resume;
@@ -224,6 +229,11 @@ pub enum Wait {
     /// volume and committed (data.rs `fsync`), which the loop carries on
     /// between other calls.
     Sync { id: u32 },
+    /// A read or write of an open /data file that Storage works on while
+    /// the loop serves other calls (AArch64: datalink.rs `submit`, job
+    /// `job`). `buf`: where a read's bytes go; `moves`: the descriptor's
+    /// offset follows (not pread or pwrite).
+    File { job: u32, fd: i32, buf: vma::Va, moves: bool },
     /// A present waiting for the panel to scan past its rows (scanout.rs);
     /// answers the write with `result`.
     Present { result: i32 },
@@ -297,6 +307,14 @@ pub struct Thread {
 }
 
 pub type FileRef = Rc<RefCell<device::OpenFile>>;
+/// A MAP_SHARED mapping of a /data file Storage holds open (AArch64;
+/// mapsync.rs has the rules). The description stays open with it, as a
+/// mapping outlives close().
+#[derive(Clone)]
+pub struct SharedFile {
+    pub map: mapsync::Map,
+    pub file: FileRef,
+}
 
 pub struct App {
     /// Started behind Home so that its first open is as quick as the next (`warm_tick`), and
@@ -309,6 +327,8 @@ pub struct App {
     pub cnode: u32,
     pub threads: Vec<Thread>,
     pub fds: Vec<Option<FileRef>>,
+    /// Its shared mappings of /data files (`SharedFile`).
+    pub shared_files: Vec<SharedFile>,
     pub cwd: String,
     pub events: alloc::collections::VecDeque<abi::InputEvent>,
     pub surface: Option<device::Surface>,
@@ -413,7 +433,7 @@ pub struct Runtime {
     /// Ephemeral RAM-only shared keys (e.g. `agent.*` live UI IPC) so high-frequency
     /// updates never thrash UFS flash storage.
     screen_access: snapshot::ScreenAccess,
-    pub ephemeral_settings: alloc::collections::BTreeMap<String, String>,
+    pub ephemeral_settings: small::Small<String>,
     pub hotswap: hotswap::State,
     pub overlay: overlay::State,
     pub twin: twin::TwinState,
@@ -677,7 +697,7 @@ impl Runtime {
             tx_stats: (0..net::SLOTS).map(|_| None).collect(),
             last_sentinel: 0,
             screen_access: snapshot::ScreenAccess::default(),
-            ephemeral_settings: alloc::collections::BTreeMap::new(),
+            ephemeral_settings: small::Small::new(),
             hotswap: hotswap::State::new(),
             overlay: overlay::State::new(base_os_digest),
             twin: twin::TwinState::new(),
@@ -1095,6 +1115,7 @@ impl Runtime {
             cnode,
             threads: Vec::new(),
             fds: Vec::new(),
+            shared_files: Vec::new(),
             cwd,
             events: Default::default(),
             surface: None,
@@ -1308,6 +1329,12 @@ impl Runtime {
 
     /// Tear an app down: its threads stop and its memory returns to the pool.
     pub fn reap(&mut self, index: usize) {
+        // What it wrote into its shared file mappings is the files' (as an
+        // exit unmaps them on Linux), while its memory is still there.
+        #[cfg(target_arch = "aarch64")]
+        if self.apps[index].as_ref().is_some_and(|a| !a.shared_files.is_empty()) {
+            self.sync_shared(index, 0, vma::Va::MAX, true);
+        }
         // The programs an installed bundle's program started from its own
         // bundle (a browser's network, GPU and render processes) end with
         // it, as an app's processes do: an orphan the lifecycle freezes in
@@ -1669,7 +1696,7 @@ impl Runtime {
                     Wait::Present { result } | Wait::Held { result } => result,
                     Wait::Vsync { .. } => 0,
                     Wait::Signal => syscall::EAGAIN,
-                    Wait::Sync { .. } => syscall::EIO,
+                    Wait::Sync { .. } | Wait::File { .. } => syscall::EIO,
                     Wait::Page => PAGE_RESUME,
                 };
                 self.wake(index, slot, result);
@@ -1954,7 +1981,7 @@ impl Runtime {
         let mut pos = 0usize;
         while pos < data.len() {
             let chunk = (data.len() - pos).min(56 * 1024);
-            if self.fs.write_as(&rt_who, &path, (offset + pos) as u64, append, &data[pos..pos + chunk], now).is_err() {
+            if !self.fs.write_as(&rt_who, &path, (offset + pos) as u64, append, &data[pos..pos + chunk], now).is_ok_and(|w| w.count == chunk) {
                 return false;
             }
             pos += chunk;
@@ -1974,8 +2001,7 @@ impl Runtime {
     }
 
     fn replace_twin_data_file(&mut self, path: &str, bytes: &[u8], now: u32) -> bool {
-        // Fs::replace truncates before allocating. Stage separately so allocation,
-        // file bridge, or rename failures cannot empty the existing settings/layout.
+        // Keep the Twin save staged until the destination has been checked.
         let pending = alloc::format!("{}.twin-pending", path);
         let _ = self.fs.mkdir("/data");
         if !self.fs.replace(&pending, bytes, now) {
@@ -2833,6 +2859,15 @@ impl Runtime {
                     sys::relieve();
                 }
             }
+            // Apps' reads and writes of their open files: Storage's answer to
+            // the piece it has, and the next piece handed over (Wait::File).
+            if data::files_busy() {
+                let apps = &self.apps;
+                data::files_tick(|pid| apps.iter().flatten().any(|a| a.pid == pid));
+                if handled > 0 && data::files_busy() {
+                    sys::relieve();
+                }
+            }
             self.page_ins();
             let t = sys::now_ns();
             self.meter.rest_ns += t.wrapping_sub(rest);
@@ -2973,7 +3008,7 @@ impl Runtime {
             let Some(app) = self.apps[index].as_ref().filter(|a| a.life.state != lifecycle::State::Frozen) else { continue };
             let Some(w) = app.threads.get(slot).and_then(|t| t.wait.as_ref()) else { continue };
             match w {
-                Wait::Futex { .. } | Wait::Sleep | Wait::Frozen | Wait::Present { .. } | Wait::Signal | Wait::Consent { .. } | Wait::Sync { .. } | Wait::Page => {}
+                Wait::Futex { .. } | Wait::Sleep | Wait::Frozen | Wait::Present { .. } | Wait::Signal | Wait::Consent { .. } | Wait::Sync { .. } | Wait::File { .. } | Wait::Page => {}
                 Wait::Vsync { .. } => wake = wake.min(next_frame.max(now + 500_000)),
                 Wait::Yield => wake = now,
                 w if !polled(app, w) => {}
@@ -2985,6 +3020,9 @@ impl Runtime {
         }
         if memory::pagein::busy() {
             wake = wake.min(now + 200_000); // a fill (or the bundle check) with Storage: its answer
+        }
+        if data::files_busy() {
+            wake = wake.min(now + 100_000); // a thread waits for Storage's answer to its read or write
         }
         if data::wanted() {
             wake = wake.min(now + 100_000); // a sync waits on the write-back's passes

@@ -11,7 +11,7 @@ use crate::open::shield;
 use crate::open::vma::Access::Write;
 use crate::world::*;
 
-pub use crate::open::{elf, vma};
+pub use crate::open::{elf, small, vma};
 #[path = "../../../runtime/open/hotswap.rs"]
 pub mod hotswap;
 

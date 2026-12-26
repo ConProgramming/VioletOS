@@ -24,6 +24,7 @@ struct KeyBlock {
     /// USB access as the block keeps it; a disk that keeps no change of it.
     usb: bool,
     usb_stuck: bool,
+    fail_unlocks: u32,
 }
 
 /// What Storage holds of a system of the owner's (storage.rs `ota::display`).
@@ -382,8 +383,16 @@ impl Board for Phone {
         let data = self.window[a..b].to_vec();
         self.keys.requests.push((r.op, b - a));
         let k = &mut self.keys;
+        if r.op == 0x42 {
+            vfsproto::reply(&mut self.window, 0, 0, 0, 0, false);
+            return OK;
+        }
         let mut state = vfsproto::OPEN;
         if r.op == vfsproto::UNLOCK {
+            if k.fail_unlocks != 0 {
+                k.fail_unlocks -= 1;
+                return BUSY;
+            }
             match (k.pin, data.get(vfsproto::ENTROPY..vfsproto::ENTROPY + 32)) {
                 (Some(_), None) => state = vfsproto::LOCKED,
                 (Some((want, ..)), Some(secret)) => {
@@ -608,6 +617,30 @@ fn the_rows_shown_are_cleaned_and_timed() {
     assert_eq!(d.comp.budget.frames, frames + 1);
     assert_eq!(p.screen[PIXELS], 0x5452_4944, "the viewer is told which rows changed");
     assert_eq!(p.screen[PIXELS + crate::display::STATS_AT], crate::scene::STATS_MAGIC);
+}
+
+#[test]
+fn no_passcode_vault_wake_retries_until_storage_acknowledges() {
+    let (mut d, mut p) = phone(None);
+    let pid = 42u32;
+    let mut front = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP);
+    front.tail[..4].copy_from_slice(&pid.to_le_bytes());
+    let query = Message::new(EXECUTE, SCREEN_VAULT_QUERY, 0).with_arg(pid);
+    call(&mut d, &mut p, front);
+    assert_eq!(call(&mut d, &mut p, query).op, OK);
+    sync(&mut d, &mut p, SYNC_ASLEEP, "");
+    p.keys.fail_unlocks = 2;
+    call(&mut d, &mut p, front);
+    assert_eq!(d.state(&mut p) & ST_LOCKED, 0);
+    assert_eq!(call(&mut d, &mut p, query).op, DENIED);
+    assert!(d.next_tick_ms(p.now, true).is_some_and(|ms| ms <= 100));
+    p.now += 100_000_000;
+    d.tick(&mut p);
+    assert_eq!(call(&mut d, &mut p, query).op, OK, "recovery without another screen cycle");
+    let requests = p.keys.requests.len();
+    p.now += 100_000_000;
+    d.tick(&mut p);
+    assert_eq!(p.keys.requests.len(), requests, "acknowledged recovery stops retrying");
 }
 
 #[test]
@@ -5211,4 +5244,34 @@ fn band_handoff_is_cancelled_when_a_trusted_prompt_covers_the_screen() {
     assert_eq!(reports, vec![(360, 100, false)]);
     assert!(finger(&mut d, &mut p, 580, 1000, false).is_empty());
     assert_eq!(sync(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "Notes").arg & EV_ANSWER, 0);
+}
+
+#[test]
+fn protected_migration_prompt_checks_foreground_and_distinguishes_its_answer() {
+    let (mut d, mut p) = phone(None);
+    let sync_pid = |d: &mut Display, p: &mut Phone, pid: u32| {
+        let mut m = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP);
+        m.put_text(b"Store");
+        m.tail[..4].copy_from_slice(&pid.to_le_bytes());
+        d.call(p, OPEN, m)
+    };
+    sync_pid(&mut d, &mut p, 42);
+    let mut ask = Message::new(EXECUTE, SCREEN_PROMPT, CAP_CREDENTIAL_MIGRATION).with_arg(42);
+    ask.put_text(b"Signal");
+    let mut bad = ask;
+    bad.arg = 43;
+    assert_eq!(d.call(&mut p, OPEN, bad).op, DENIED);
+    assert_eq!(d.call(&mut p, OPEN, ask).op, OK);
+    let [x, y, w, h] = trusted::prompt_rect(trusted::ALLOW);
+    p.now += 2_000_000_000;
+    tap(&mut d, &mut p, (x + w / 2) as i32, (y + h / 2) as i32);
+    assert_eq!(d.call(&mut p, OPEN, ask).op, DENIED, "an uncollected answer cannot approve another migration");
+    let r = sync_pid(&mut d, &mut p, 42);
+    assert_eq!(r.arg & (EV_ANSWER | EV_ALLOW | EV_CREDENTIAL_MIGRATION), EV_ANSWER | EV_ALLOW | EV_CREDENTIAL_MIGRATION);
+    assert_eq!(d.call(&mut p, OPEN, ask).op, OK);
+    sync_pid(&mut d, &mut p, 99);
+    p.now += 1_000_000_000;
+    tap(&mut d, &mut p, (x + w / 2) as i32, (y + h / 2) as i32);
+    let r = sync_pid(&mut d, &mut p, 99);
+    assert_eq!(r.arg & EV_ALLOW, 0, "focus loss withdraws credential migration");
 }

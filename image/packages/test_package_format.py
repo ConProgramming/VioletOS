@@ -307,6 +307,37 @@ class Format(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unsupported package or ABI"):
                 inspect(record(5, 32), arch=arch)
 
+    def test_zeros_a_package_leaves_out(self):
+        """Blank memory at the end, and the code's padding, are counted in the header."""
+        def memory(image, word):  # as supervisor.c prepare_process lays it out
+            code, blank, padding = package_format.split_code(word)
+            whole = image[:code - padding].ljust(code, b"\0") + image[code - padding:]
+            return whole.ljust((len(whole) + 4095) // 4096 * 4096 + blank * 4096, b"\0")
+
+        page = b"c" * 4096
+        for image, code, size, blank, padding in (
+            (page + b"d" + bytes(8191), 4096, 4097, 1, 0),
+            (page + b"d" + bytes(100), 4096, 4097, 0, 0),
+            (page + bytes(1), 4096, 4096, 1, 0),
+            (b"c" * 4001 + bytes(95) + b"data" + bytes(9000), 4096, 4012, 2, 88),  # 95, in steps of 8
+            (page + b"c" + bytes(4095), 8192, 4104, 0, 4088),
+            (b"c" * 9 + bytes(4087), 4096, 16, 0, 4080),
+        ):
+            kept, word = package_format.trim_zeros(image, code)
+            self.assertEqual((len(kept), package_format.split_code(word)), (size, (code, blank, padding)))
+            self.assertEqual(memory(kept, word), image.ljust((len(image) + 4095) // 4096 * 4096, b"\0"))
+        word, window = package_format.code_word, package_format.package_window(5) // 4096
+        sign = lambda identity, size, code: self.keys.dev.sign(unsigned(identity, size=size, code=code), 1)
+        for size, code in ((8192, word(4096, window - 2)), (8192, word(8192, window - 3, 4088)), (16, word(4096, 0, 4080))):
+            self.assertEqual(inspect(sign(5, size, code), self.keys.points, "qemu"), 5)
+        for size, code in ((8192, word(4096, window - 1)), (8193, word(4096, window - 2)), (8192, word(8192, window - 2, 8)),
+                           (16, word(4096, 0, 4072)), (4096, word(4096, 0, 4)), (4096, 0)):
+            with self.assertRaisesRegex(ValueError, "invalid segment sizes"):
+                inspect(sign(5, size, code))
+        for code in (word(4096, 1), word(4096, 0, 8)):
+            with self.assertRaisesRegex(ValueError, "footer"):
+                inspect(sign(11, 8192, code))
+
     def test_catalog_round_trip(self):
         blobs = [self.keys.dev.sign(unsigned(i, size=4096 + 4 * i + 1), i) for i in (1, 3, 4, 5, 7)]
         catalog = pack(blobs)

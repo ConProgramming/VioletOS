@@ -10,12 +10,12 @@
 //! `hotswap_authentic` trust.
 #![allow(dead_code)]
 
-use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{fence, Ordering};
 
+use super::small::Small;
 use super::{elf, vma};
 
 pub const MAGIC: u32 = 0x5053_4856; // "VHSP"
@@ -389,12 +389,12 @@ pub fn decide_cutover(
 #[derive(Default)]
 pub struct State {
     pub ready: bool,
-    pub authentic: BTreeMap<String, [u8; 32]>,
-    backups: BTreeMap<String, BackupEntry>,
+    pub authentic: Small<[u8; 32]>,
+    backups: Small<BackupEntry>,
     backup_bytes: usize,
     backup_seq: u64,
     pub pending: Option<PendingSwap>,
-    pub probation: BTreeMap<String, Probation>,
+    pub probation: Small<Probation>,
     pub rollback_seq: u32,
     pub last_activity_ns: u64,
     pub suppress_reap: bool,

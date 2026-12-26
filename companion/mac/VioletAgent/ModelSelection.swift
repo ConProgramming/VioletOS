@@ -54,7 +54,7 @@ struct CatalogModel: Codable, Equatable {
         if parts[0].lowercased() == "gpt" {
             return (["GPT-" + parts[1]] + parts.dropFirst(2).map { $0.prefix(1).uppercased() + $0.dropFirst() }).joined(separator: " ")
         }
-        if parts[0].lowercased() == "gemini" {
+        if parts[0].lowercased() == "gemini" || parts[0].lowercased() == "claude" {
             return parts.map { $0.prefix(1).uppercased() + $0.dropFirst() }.joined(separator: " ")
         }
         return raw
@@ -169,6 +169,7 @@ enum ModelFailure: String {
     case accountChanged = "account_changed"
     case loginRequired = "chatgpt_login_required"
     case antigravityLoginRequired = "antigravity_login_required"
+    case claudeLoginRequired = "claude_login_required"
     case usageLimit = "usage_limit"
     case rateLimit = "rate_limit"
     case overloaded
@@ -198,7 +199,13 @@ enum ModelFailure: String {
     /// The one sentence the Mac and the phone both show.
     func sentence(model: String?, effort: String? = nil, provider: ModelProvider = .codex) -> String {
         let name = model.map(CatalogModel.displayName) ?? "This model"
-        let service = provider == .antigravity ? "Google Antigravity" : "ChatGPT"
+        let service: String = {
+            switch provider {
+            case .antigravity: return "Google Antigravity"
+            case .claude: return "Claude Code"
+            default: return "ChatGPT"
+            }
+        }()
         switch self {
         case .modelUnavailable: return "\(name) isn’t available on your \(service) account right now. Choose another model."
         case .effortUnavailable:
@@ -209,6 +216,7 @@ enum ModelFailure: String {
         case .accountChanged: return "You’re signed in to a different \(service) account. Start a new chat to continue."
         case .loginRequired: return "Sign in to ChatGPT again on your Mac."
         case .antigravityLoginRequired: return "Sign in to Google Antigravity again on your Mac."
+        case .claudeLoginRequired: return "Sign in to Claude Code again on your Mac."
         case .usageLimit: return "You’ve reached your \(service) usage limit. Try again later or choose another model."
         case .rateLimit: return "\(service) is getting too many requests. Wait a minute, then send again."
         case .overloaded: return "\(name) is busy right now. Send again in a moment."
@@ -277,7 +285,7 @@ enum CodexSignIn {
     var asksOnPick: Bool { self == .required }
 }
 
-enum ModelProvider: String { case local, codex, antigravity, bro }
+enum ModelProvider: String { case local, codex, claude, antigravity, bro }
 /// Who runs a ChatGPT turn: the phone's voice worker, or the typed chat on this Mac.
 enum ChatPath { case voiceWorker, typedChat }
 enum ModelListStatus: Equatable { case idle, refreshing, failed }
@@ -367,6 +375,8 @@ struct ModelDecision: Equatable {
         switch provider {
         case .antigravity:
             return path == .voiceWorker ? ModelRoute(model: "gemini-4-hydrogen", effort: "low") : ModelRoute(model: "gemini-4-neon", effort: "high")
+        case .claude:
+            return path == .voiceWorker ? ModelRoute(model: "sonnet", effort: "low") : ModelRoute(model: "sonnet", effort: "high")
         default:
             return unpicked(path)
         }
@@ -376,13 +386,20 @@ struct ModelDecision: Equatable {
         switch i.backend {
         case .local: return ModelDecision()
         case .codex: return cloud(i, provider: .codex)
+        case .claude: return cloud(i, provider: .claude)
         case .antigravity: return cloud(i, provider: .antigravity)
         case .bro: return bro(i)
         }
     }
 
     private static func cloud(_ i: ModelDecisionInput, provider: ModelProvider) -> ModelDecision {
-        let providerName = provider == .antigravity ? "Google Antigravity" : "ChatGPT"
+        let providerName: String = {
+            switch provider {
+            case .antigravity: return "Google Antigravity"
+            case .claude: return "Claude Code"
+            default: return "ChatGPT"
+            }
+        }()
         var d = ModelDecision()
         guard i.signedIn != false else {
             d.refusal = "Sign in to \(providerName) to send messages here."
@@ -649,8 +666,9 @@ final class ModelChoices {
         /// when the account last changed under a chat: nothing said before it goes to ChatGPT again
         var accountSince: Date?
         var legacyAdopted = false
-        /// Optional so existing `violet.models.v2` records written before Antigravity decode intact.
+        /// Optional so existing `violet.models.v2` records written before Antigravity or Claude Code decode intact.
         var antigravity: CloudRecord?
+        var claude: CloudRecord?
     }
     private struct CloudFetch {
         let catalogKey: String
@@ -659,7 +677,9 @@ final class ModelChoices {
         var gate = ListGate()
         var stop: (() -> Void)?
     }
-    private static let recordKey = "violet.models.v2", catalogKey = "violet.models.catalog.v1", antigravityCatalogKey = "violet.models.antigravity.catalog.v1"
+    private static let recordKey = "violet.models.v2", catalogKey = "violet.models.catalog.v1",
+                       antigravityCatalogKey = "violet.models.antigravity.catalog.v1",
+                       claudeCatalogKey = "violet.models.claude.catalog.v1"
     /// picks made before the account is known
     private static let unknownAccount = "-"
 
@@ -669,6 +689,7 @@ final class ModelChoices {
     private var record: Record
     private var codexFetch = CloudFetch(catalogKey: ModelChoices.catalogKey)
     private var antigravityFetch = CloudFetch(catalogKey: ModelChoices.antigravityCatalogKey)
+    private var claudeFetch = CloudFetch(catalogKey: ModelChoices.claudeCatalogKey)
     private(set) var bro: BroTaskModels?
     private(set) var broCheckedAt: Date?
     private(set) var broProblem: BroListProblem?
@@ -681,6 +702,8 @@ final class ModelChoices {
     var list: ModelListStatus { codexFetch.status }
     var antigravityCatalog: ModelCatalog? { antigravityFetch.catalog }
     var antigravityList: ModelListStatus { antigravityFetch.status }
+    var claudeCatalog: ModelCatalog? { claudeFetch.catalog }
+    var claudeList: ModelListStatus { claudeFetch.status }
 
     /// something the menus show changed
     var onChange: () -> Void = {}
@@ -691,6 +714,7 @@ final class ModelChoices {
     /// Fetches the account and its whole list (nil: failed or partial); returns how to stop it.
     var fetchModels: ((_ done: @escaping (FetchedModels?) -> Void) -> () -> Void)?
     var fetchAntigravityModels: ((_ done: @escaping (FetchedModels?) -> Void) -> () -> Void)?
+    var fetchClaudeModels: ((_ done: @escaping (FetchedModels?) -> Void) -> () -> Void)?
     var fetchBro: ((_ refresh: Bool, _ done: @escaping (Result<BroTaskModels, BroListProblem>) -> Void) -> Void)?
 
     init(defaults: UserDefaults = AgentIsolation.defaults, now: @escaping () -> Date = Date.init,
@@ -701,6 +725,7 @@ final class ModelChoices {
         record = defaults.data(forKey: Self.recordKey).flatMap { try? JSONDecoder().decode(Record.self, from: $0) } ?? Record()
         codexFetch.catalog = Self.loadCatalog(defaults: defaults, key: Self.catalogKey, account: record.account)
         antigravityFetch.catalog = Self.loadCatalog(defaults: defaults, key: Self.antigravityCatalogKey, account: record.antigravity?.account)
+        claudeFetch.catalog = Self.loadCatalog(defaults: defaults, key: Self.claudeCatalogKey, account: record.claude?.account)
     }
 
     private static func loadCatalog(defaults: UserDefaults, key: String, account: ChatGPTAccount?) -> ModelCatalog? {
@@ -716,6 +741,7 @@ final class ModelChoices {
 
     private func cloudRecord(_ provider: ModelProvider) -> CloudRecord {
         if provider == .antigravity { return record.antigravity ?? CloudRecord() }
+        if provider == .claude { return record.claude ?? CloudRecord() }
         return CloudRecord(picks: record.picks, rejected: record.rejected, account: record.account,
                            chatAccount: record.chatAccount, boundary: record.boundary, accountSince: record.accountSince)
     }
@@ -725,6 +751,10 @@ final class ModelChoices {
             var ag = record.antigravity ?? CloudRecord()
             edit(&ag)
             record.antigravity = ag
+        } else if provider == .claude {
+            var cl = record.claude ?? CloudRecord()
+            edit(&cl)
+            record.claude = cl
         } else {
             var cx = cloudRecord(.codex)
             edit(&cx)
@@ -740,7 +770,7 @@ final class ModelChoices {
     private func pickKey(for provider: ModelProvider) -> String {
         let cr = cloudRecord(provider)
         guard let account = cr.account else { return Self.unknownAccount }
-        if provider == .antigravity { return account.key }
+        if provider == .antigravity || provider == .claude { return account.key }
         if cr.picks[account.key] != nil { return account.key }
         if account.workspace != nil { return cr.picks[account.person] != nil ? account.person : account.key }
         let known = cr.picks.keys.filter { $0.hasPrefix(account.person + ".") }
@@ -758,22 +788,25 @@ final class ModelChoices {
 
     var account: ChatGPTAccount? { record.account }
     var antigravityAccount: ChatGPTAccount? { record.antigravity?.account }
+    var claudeAccount: ChatGPTAccount? { record.claude?.account }
     var accountChanged: Bool { isAccountChanged(.codex) }
     var antigravityAccountChanged: Bool { isAccountChanged(.antigravity) }
-    var anyCloudAccountChanged: Bool { accountChanged || antigravityAccountChanged }
+    var claudeAccountChanged: Bool { isAccountChanged(.claude) }
+    var anyCloudAccountChanged: Bool { accountChanged || antigravityAccountChanged || claudeAccountChanged }
 
     /// Nil: nobody picked.
     var pick: ModelRoute? { record.picks[pickKey(for: .codex)] }
     var antigravityPick: ModelRoute? { record.antigravity?.picks[pickKey(for: .antigravity)] }
+    var claudePick: ModelRoute? { record.claude?.picks[pickKey(for: .claude)] }
     var broPick: ModelRoute? { record.bro }
 
     /// `fill` adds what only the caller knows: the path, the sign-in, the reply being written.
     func decision(_ backend: ModelProvider, _ fill: (inout ModelDecisionInput) -> Void = { _ in }) -> ModelDecision {
         var i = ModelDecisionInput(backend: backend)
-        let cloud: ModelProvider = backend == .antigravity ? .antigravity : .codex
+        let cloud: ModelProvider = (backend == .antigravity || backend == .claude) ? backend : .codex
         let cr = cloudRecord(cloud)
         let key = pickKey(for: cloud)
-        let fetch = cloud == .antigravity ? antigravityFetch : codexFetch
+        let fetch = withFetch(cloud) { $0 }
         i.accountChanged = isAccountChanged(cloud)
         i.accountKnown = cr.account != nil
         i.choice = cr.picks[key]
@@ -801,8 +834,8 @@ final class ModelChoices {
         notice = nil
         switch backend {
         case .local: return
-        case .codex, .antigravity:
-            let catalog = backend == .antigravity ? antigravityCatalog : self.catalog
+        case .codex, .claude, .antigravity:
+            let catalog = withFetch(backend) { $0.catalog }
             let key = pickKey(for: backend)
             let next = fitted(id, from: route(path, provider: backend).effort, catalog?.models.first { $0.id == id })
             updateCloudRecord(backend) {
@@ -824,7 +857,7 @@ final class ModelChoices {
         notice = nil
         switch backend {
         case .local: return
-        case .codex, .antigravity:
+        case .codex, .claude, .antigravity:
             let model = route(path, provider: backend).model
             let key = pickKey(for: backend)
             updateCloudRecord(backend) {
@@ -871,6 +904,12 @@ final class ModelChoices {
         changed()
     }
 
+    /// Claude Code sign-in check completed: record the account and adopt early picks.
+    func claudeSignedIn(_ account: ChatGPTAccount, client: String?) {
+        adopt(account, client: client, provider: .claude)
+        changed()
+    }
+
     private func adopt(_ account: ChatGPTAccount, client: String?, provider: ModelProvider) {
         if let old = cloudRecord(provider).account, !old.same(as: account) { stopListing(provider) }
         updateCloudRecord(provider) { cr in
@@ -882,9 +921,9 @@ final class ModelChoices {
                 }
             } else { cr.chatAccount = account }
         }
-        let cat = provider == .antigravity ? antigravityFetch.catalog : codexFetch.catalog
+        let cat = withFetch(provider) { $0.catalog }
         if let c = cat, !c.account.same(as: account) || (client != nil && c.client != client) {
-            if provider == .antigravity { antigravityFetch.catalog = nil } else { codexFetch.catalog = nil }
+            withFetch(provider) { $0.catalog = nil }
         }
         let key = pickKey(for: provider)
         if provider == .codex, !record.legacyAdopted {
@@ -902,8 +941,9 @@ final class ModelChoices {
 
     /// A new chat belongs to the account(s) signed in now.
     func newChat() {
-        for provider in [ModelProvider.codex, .antigravity] {
+        for provider in [ModelProvider.codex, .claude, .antigravity] {
             if provider == .antigravity && record.antigravity == nil { continue }
+            if provider == .claude && record.claude == nil { continue }
             let changedNow = isAccountChanged(provider)
             updateCloudRecord(provider) { cr in
                 if changedNow { cr.accountSince = now() }
@@ -972,6 +1012,19 @@ final class ModelChoices {
         refreshAntigravityModels(.refused)
     }
 
+    func claudeRefused(_ why: ModelFailure, route: ModelRoute) {
+        switch why {
+        case .modelUnavailable, .modelUnsupported: reject(route.model, nil, provider: .claude)
+        case .effortUnavailable: reject(route.model, route.effort, provider: .claude)
+        case .accountChanged:
+            updateCloudRecord(.claude) { $0.boundary = true }
+            changed()
+            return
+        default: return
+        }
+        refreshClaudeModels(.refused)
+    }
+
     private func reject(_ model: String, _ effort: String?, provider: ModelProvider) {
         let key = pickKey(for: provider)
         updateCloudRecord(provider) { cr in
@@ -997,14 +1050,22 @@ final class ModelChoices {
 
     func refreshModels(_ why: ListGate.Why) { refreshCloud(.codex, why: why) }
     func refreshAntigravityModels(_ why: ListGate.Why) { refreshCloud(.antigravity, why: why) }
+    func refreshClaudeModels(_ why: ListGate.Why) { refreshCloud(.claude, why: why) }
 
     private func withFetch<T>(_ provider: ModelProvider, _ body: (inout CloudFetch) -> T) -> T {
         if provider == .antigravity { return body(&antigravityFetch) }
+        if provider == .claude { return body(&claudeFetch) }
         return body(&codexFetch)
     }
 
     private func refreshCloud(_ provider: ModelProvider, why: ListGate.Why) {
-        let fetcher = provider == .antigravity ? fetchAntigravityModels : fetchModels
+        let fetcher: (((@escaping (FetchedModels?) -> Void) -> () -> Void))? = {
+            switch provider {
+            case .antigravity: return fetchAntigravityModels
+            case .claude: return fetchClaudeModels
+            default: return fetchModels
+            }
+        }()
         guard let fetcher, cloudRecord(provider).account != nil else { return }
         guard let id = withFetch(provider, { f in f.gate.start(why, checkedAt: f.catalog?.checkedAt, now: now()) }) else { return }
         withFetch(provider) { $0.status = .refreshing }
@@ -1023,7 +1084,7 @@ final class ModelChoices {
         stop?()
         if let got, ok {
             if provider == .codex { adopt(got.account, client: got.client, provider: .codex) }
-            else { updateCloudRecord(.antigravity) { $0.account = got.account } }
+            else { updateCloudRecord(provider) { $0.account = got.account } }
             let c = ModelCatalog(account: got.account, client: got.client, models: got.models, checkedAt: now())
             let catalogKey = withFetch(provider) { f -> String in f.catalog = c; return f.catalogKey }
             let key = pickKey(for: provider)

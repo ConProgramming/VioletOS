@@ -2,6 +2,7 @@
 // choice screen offers, what the sidebar says about the local models, and a newly paired phone's one new chat.
 // Run by `make test-unit` on a Mac.
 import Foundation
+import CoreGraphics
 
 var failures = 0
 func check(_ ok: @autoclosure () -> Bool, _ what: String, line: Int = #line) {
@@ -37,6 +38,19 @@ struct OnboardingHost {
         check(OnboardingLaunch.decide(record: nil, signals: ExistingSignals(macChat: true), arguments: [], fresh: false) == .migrate, "an earlier chat is an existing user")
         check(OnboardingLaunch.decide(record: nil, signals: ExistingSignals(chatGPTSignedIn: true), arguments: [], fresh: false) == .migrate, "a ChatGPT sign-in is an existing user")
         check(OnboardingLaunch.decide(record: nil, signals: nobody, arguments: ["app", "--preview", "home"], fresh: false) == .skip, "previews skip setup")
+        check(OnboardingLaunch.decide(record: nil, signals: nobody, arguments: ["app", "--preview-only"], fresh: false) == .skip, "live Preview-only launch skips setup")
+        check(OnboardingLaunch.previewOnly(["app", "--preview-only"]), "Preview-only requests the compact layout")
+        check(!OnboardingLaunch.previewOnly(["app", "--emulator"]), "ordinary emulator launches retain their layout")
+        let visible = CGRect(x: 0, y: 0, width: 1512, height: 900)
+        let compact = CGRect(x: 893, y: 100, width: 340, height: 760)
+        let restored = OnboardingLaunch.restoredPreviewFrame(compact: compact, previous: nil, visible: visible)
+        check(restored.width == 1100 && visible.contains(restored), "direct launch restores usable chat within display")
+        let normal = CGRect(x: 80, y: 40, width: 1200, height: 800)
+        check(OnboardingLaunch.restoredPreviewFrame(compact: compact, previous: normal, visible: visible) == normal,
+              "compact toggle remembers regular window")
+        let smallDisplay = CGRect(x: 0, y: 0, width: 800, height: 600)
+        check(smallDisplay.contains(OnboardingLaunch.restoredPreviewFrame(compact: compact, previous: normal, visible: smallDisplay)),
+              "restoration stays on the current display")
         check(OnboardingLaunch.decide(record: done, signals: ExistingSignals(savedPhones: 2), arguments: [], fresh: true) == .show, "the fixture shows it whatever is on disk")
         check(OnboardingRecord.existingUser.path == nil && OnboardingRecord.existingUser.done, "an existing user has nothing chosen and nothing gated")
 
@@ -122,6 +136,16 @@ struct OnboardingHost {
               "offers Install Antigravity CLI when agy is not yet installed")
         check(installScreen.message?.text.contains("agy") == true && installScreen.message?.text.contains("desktop app") == true,
               "install message makes clear the separate agy CLI is required")
+        var claudeScreen = OnboardingScreen(support: .supported, chatGPT: .unavailable, claude: .signedOut, antigravity: .unavailable, cloudProvider: .claude, pick: .both)
+        check(claudeScreen.available(.both) && claudeScreen.available(.chatGPT), "Cloud and Both work when only Claude Code is available")
+        check(claudeScreen.primary == .connect && claudeScreen.primaryTitle == "Connect Claude Code", "Both + Claude connects Claude Code")
+        claudeScreen.claude = .signedIn("you@anthropic.com")
+        check(claudeScreen.primary == .go && claudeScreen.line(for: .chatGPT).contains("you@anthropic.com"), "Claude signed in continues")
+        check(OnboardingScreen.resolveCloud(.codex, chatGPT: .unavailable, antigravity: .unavailable, claude: .signedOut) == .claude, "falls back to Claude when available")
+        let claudeInstall = OnboardingScreen(support: .supported, chatGPT: .signedOut, claude: .unavailable, antigravity: .unavailable, cloudProvider: .claude, pick: .both)
+        check(claudeInstall.primary == .install && claudeInstall.primaryTitle == "Install Claude Code CLI" && claudeInstall.offersLater,
+              "offers Install Claude Code CLI when claude is not yet installed")
+        check(claudeInstall.message?.text.contains("claude") == true, "Claude install message names the claude CLI")
 
         // passive cloud discovery must never override an explicit Local choice or silently switch providers
         var localOnlyRecord = OnboardingRecord(); localOnlyRecord.done = true; localOnlyRecord.path = .local

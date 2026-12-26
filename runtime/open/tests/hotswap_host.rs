@@ -3,6 +3,8 @@
 #![allow(dead_code)]
 extern crate alloc;
 
+#[path = "../small.rs"]
+mod small;
 #[path = "../vma.rs"]
 mod vma;
 #[path = "../elf.rs"]

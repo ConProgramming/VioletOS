@@ -65,3 +65,6 @@ pub fn header(c: &mut Canvas, fonts: &Fonts, title: &str) {
 
 #[cfg(feature = "python-https")]
 mod python_https;
+
+/// App-bound wrapping under the authenticated OS storage key.
+pub mod credential_vault;
