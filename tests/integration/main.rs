@@ -67,6 +67,8 @@ pub mod radio;
 pub mod world;
 
 mod scenarios;
+#[path = "../../runtime/open/app_api.rs"]
+mod app_api;
 
 /// What each test thread has allocated, counted as the phone's heap
 /// (runtime/open/heap.rs) costs it: the size rounded to 8 and a two-word

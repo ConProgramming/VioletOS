@@ -512,6 +512,7 @@ fn main() {
     let nothing = Rect::new(0, 0, 0, 0);
     face.draw(&mut canvas, &fonts, full);
     screen.show_all(&canvas);
+    let _ = violet::app_api::advertise(&["value", "clear"]);
     println!("calculator: ready");
     // which place of the grain the equals key was last drawn with (accentKey live)
     let mut grain = parts::grain_step();
@@ -568,6 +569,25 @@ fn main() {
                 face.let_go();
                 start = None;
                 nothing
+            } else if e.kind == device::APP_API {
+                let mut redraw = nothing;
+                if let Ok(Some(request)) = violet::app_api::take() {
+                    let response = if !request.payload.is_empty() || start.is_some() {
+                        "busy_or_invalid".to_string()
+                    } else {
+                        match request.method.as_str() {
+                            "value" => face.calc.shown(),
+                            "clear" => {
+                                face.calc.press("AC");
+                                redraw = full;
+                                face.calc.shown()
+                            }
+                            _ => "unsupported".into(),
+                        }
+                    };
+                    let _ = request.respond(response.as_bytes());
+                }
+                redraw
             } else if e.kind == device::TOUCH_DOWN {
                 let hit = key_at(e.x, e.y);
                 face.held = hit;

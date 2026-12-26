@@ -4620,6 +4620,7 @@ impl Runtime {
         self.sync_shared(i, 0, Va::MAX, true);
         let mut app = self.retire(i);
         let pid = app.pid;
+        self.app_api.remove(pid);
         match self.load_into(i, image, ld, &args, &envp, random, layout) {
             Ok((mut space, cnode, loaded)) => {
                 space.join(&app.space); // still its family's pages (procmgr.rs)

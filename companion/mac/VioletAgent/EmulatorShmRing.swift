@@ -120,6 +120,9 @@ final class EmulatorShmRing {
     static let eventRingCap = 64
     static let eventBytes = 256
     static let eventPayloadMax = 220
+    static let h2gFlagLargeAck: UInt32 = 1
+    static let h2gFlagsOffset = 0x0c
+    static let h2gLargeAckOffset = 0x20
 
     static let logRingBytes = 32 * 1024
     static let largeRespBytes = 32 * 1024
@@ -204,6 +207,10 @@ final class EmulatorShmRing {
     private let readerWakeCond = NSCondition()
     private var waiters: [UInt32: (waiter: CmdWaiter, sentAtNs: UInt64)] = [:]
 
+    private static let sessionLock = NSLock()
+    // Exactly one cold preparation can be adopted; a subsequent attach
+    // (including after a Mac restart) starts a new owner session.
+    private static var preparedSession: (path: String, id: UInt32)?
     private static var nextSessionSeed: UInt32 = UInt32(truncatingIfNeeded: DispatchTime.now().uptimeNanoseconds) | 1
 
     deinit {
@@ -236,13 +243,28 @@ final class EmulatorShmRing {
 
         let session = nextNonZeroSessionId()
         initShmMemory(base: ptr, sessionId: session)
+        sessionLock.lock()
+        preparedSession = (ramURL.standardizedFileURL.path, session)
+        sessionLock.unlock()
         return session
     }
 
     private static func nextNonZeroSessionId() -> UInt32 {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
         nextSessionSeed = nextSessionSeed &+ 0x9e37_79b9
         if nextSessionSeed == 0 { nextSessionSeed = 1 }
         return nextSessionSeed
+    }
+
+    private static func consumePreparedSession(ramURL: URL, id: UInt32) -> Bool {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        guard let prepared = preparedSession, prepared.path == ramURL.standardizedFileURL.path else {
+            return false
+        }
+        preparedSession = nil
+        return id == prepared.id
     }
 
     private static func initShmMemory(base: UnsafeMutableRawPointer, sessionId: UInt32) {
@@ -262,6 +284,7 @@ final class EmulatorShmRing {
         // H2G_CMD_HEADER
         storeU32(base, offH2GCmdHdr + 0x04, vshmVersion)
         storeU32(base, offH2GCmdHdr + 0x08, sessionId)
+        storeU32(base, offH2GCmdHdr + h2gFlagsOffset, h2gFlagLargeAck)
         storeU32(base, offH2GCmdHdr + 0x10, 0)
         storeU64(base, offH2GCmdHdr + 0x18, 0)
         OSMemoryBarrier()
@@ -286,12 +309,14 @@ final class EmulatorShmRing {
         }
 
         stateLock.lock()
-        // If `prepareGuestRAMBeforeLaunch` already seeded a valid session, adopt it so we don't drop early-boot events.
+        // Adopt a freshly prepared cold boot once so early-boot events survive.
+        // A reconnect or snapshot restore rotates the previous owner session.
         OSMemoryBarrier()
         let existingMagic = Self.loadU32(ptr, Self.offH2GCmdHdr + 0x00)
         let existingSess = Self.loadU32(ptr, Self.offH2GCmdHdr + 0x08)
         let sess: UInt32
-        if existingMagic == Self.vshmMagic && existingSess != 0 {
+        if Self.consumePreparedSession(ramURL: ramURL, id: existingSess),
+           existingMagic == Self.vshmMagic && existingSess != 0 {
             sess = existingSess
             self.touchSeq = Self.loadU32(ptr, Self.offH2GTouchHdr + 0x10)
             self.cmdHead = Self.loadU32(ptr, Self.offH2GCmdHdr + 0x10)
@@ -384,6 +409,13 @@ final class EmulatorShmRing {
         let oldFD = clearDoorbell ? doorbellFD : -1
         if clearDoorbell {
             doorbellFD = -1
+        }
+        // The guest must see the owner disconnect even if no subsequent
+        // connection arrives. Leave its own header untouched.
+        if let ptr {
+            Self.storeU32(ptr, Self.offH2GCmdHdr, 0)
+            Self.storeU32(ptr, Self.offH2GTouchHdr, 0)
+            OSMemoryBarrier()
         }
         basePtr = nil
         readerShouldStop = true
@@ -1198,6 +1230,14 @@ final class EmulatorShmRing {
                 let seqAfter = Self.loadU32(ptr, Self.offG2HHdr + 0x34)
                 if seqBefore != arg1 || seqAfter != arg1 {
                     payload = Data("{\"ok\":false,\"error\":\"large response superseded\"}".utf8)
+                } else {
+                    // Data owns a copy now. The guest can reuse its large
+                    // response window without changing either caller's bytes.
+                    Self.storeU32(ptr, Self.offH2GCmdHdr + Self.h2gLargeAckOffset, arg1)
+                    OSMemoryBarrier()
+                    if Self.loadU32(ptr, Self.offH2GCmdHdr + 0x10) != Self.loadU32(ptr, Self.offG2HHdr + 0x18) {
+                        ringDoorbell(tag: 0xa5)
+                    }
                 }
             } else {
                 payload = plen > 0 ? Data(bytes: ptr + base + 0x24, count: plen) : Data()

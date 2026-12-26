@@ -1218,6 +1218,14 @@ impl Display {
             }
             SCREEN_TOUCH => self.touches(hw, &m, now),
             SCREEN_TOUCH_SLOTS => self.touch_slots(),
+            SCREEN_APP_QUERY => {
+                if m.op == GET && m.value == 0 && self.screen_share_prompt_allowed(m.arg)
+                    && self.ui.mode() == Mode::App && !self.question_closing() && !self.comp.scene.covered() {
+                    Message::result(0)
+                } else {
+                    Message::error(DENIED)
+                }
+            },
             SCREEN_PASSCODE => self.passcode(hw, &m),
             SCREEN_PROMPT | SCREEN_PROMPT_WHY if m.op != EXECUTE => Message::error(INVALID),
             SCREEN_PROMPT if trusted::is_system_cap(m.value) => match self.ask_system(hw, m.arg, m.value) {

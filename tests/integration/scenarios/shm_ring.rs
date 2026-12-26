@@ -65,6 +65,44 @@ fn ring_write_wrapped_wraps_and_truncates_oversized_writes() {
 }
 
 #[test]
+fn large_reply_holds_next_result_until_the_host_copies_it() {
+    use crate::app_api::{Api, Caller};
+
+    let mut api = Api::default();
+    let caller = Caller::Preview(11);
+    let target = 7;
+    assert_eq!(api.expose(target, &["read"]), "ok\n");
+    let id = api.call(caller, Some(target), target, "read", "-", 0).unwrap();
+    assert!(api.take(target).starts_with("ok "));
+    let second = "cd".repeat(1024);
+    assert_eq!(api.reply(target, id, &second), "ok\n");
+
+    let mut window = LargeResponse::new(u32::MAX);
+    let mut ack = 0;
+    let first = vec![b'a'; 1024];
+    let mut shared = first.clone();
+    let first_seq = window.publish(true);
+    assert_eq!(first_seq, 1);
+    assert!(window.blocked(ack));
+    assert!(api.active(), "the unread command must not consume the result");
+    assert_eq!(shared, first);
+
+    ack = first_seq;
+    assert!(!window.blocked(ack));
+    shared = api.result(caller, id).into_bytes();
+    assert_eq!(shared, format!("ok {second}\n").as_bytes());
+    assert!(!api.active());
+    let second_seq = window.publish(true);
+    assert!(window.blocked(ack), "the old ack cannot release the second reply");
+    assert!(!window.blocked(second_seq));
+
+    window.reset_session();
+    assert!(!window.blocked(0));
+    window.publish(false);
+    assert!(!window.blocked(0), "older hosts do not send acks");
+}
+
+#[test]
 fn payload_and_json_helpers() {
     assert_eq!(split_nul_pair(b"calc\0Calculator\0extra"), (&b"calc"[..], &b"Calculator"[..]));
     assert_eq!(split_nul_pair(b"calc"), (&b"calc"[..], &[][..]));
