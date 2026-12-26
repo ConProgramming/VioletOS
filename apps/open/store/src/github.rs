@@ -1332,7 +1332,7 @@ fn read_chunk_exact_or_eof<R: Read>(reader: &mut R, buf: &mut Vec<u8>, cap: usiz
 #[derive(Clone, Copy)]
 enum ReceiptStage {
     BeforeCommit,
-    Denied,
+    RestorePrevious,
 }
 
 /// Stream a `.vbdl` release archive directly through `APPSTORE` chunk commands, keeping at most
@@ -1450,10 +1450,13 @@ fn stream_vbdl_with_ops<R: Read>(
     } else {
         let _ = sys_cmd(&format!("install-app .bundle-abort {pkg_id}"));
         let error = format_install_error(&reply);
-        // Runtime returns this verdict before committing. Anything else can
-        // be ambiguous after a lost reply, so the receipt stays pending.
-        if protected.is_some() && reply.trim() == "error credential migration denied" {
-            receipt(ReceiptStage::Denied).map_err(|restore| format!("{error}. {restore}"))?;
+        // Runtime can return these verdicts only before committing this attempt.
+        // Keep the receipt pending after an ambiguous failure or a lost reply.
+        if protected.is_some() && matches!(reply.trim(),
+            "error credential migration denied" | "error credential migration canceled"
+                | "error protected release did not advance")
+        {
+            receipt(ReceiptStage::RestorePrevious).map_err(|restore| format!("{error}. {restore}"))?;
         }
         Err(error)
     }
@@ -1586,7 +1589,7 @@ fn install_or_update_from_github(
                 &mut |cmd| violet::sys(cmd),
                 &mut |stage| match stage {
                     ReceiptStage::BeforeCommit => versions::begin_receipt(&pkg_id),
-                    ReceiptStage::Denied => versions::restore_denied_receipt(&pkg_id),
+                    ReceiptStage::RestorePrevious => versions::restore_previous_receipt(&pkg_id),
                 },
                 &progress,
             );
@@ -2234,7 +2237,7 @@ mod tests {
     }
 
     #[test]
-    fn protected_update_restores_receipt_only_after_definite_denial() {
+    fn protected_update_restores_receipt_only_after_definite_precommit_rejection() {
         let bundle = make_vbdl_header_blob(BUNDLE_CHUNK_BYTES + 123);
         let metadata = "1 2 3 2.0.0 0000000000000000000000000000000000000001 account";
         let old_receipt = format!(
@@ -2242,14 +2245,18 @@ mod tests {
             "a".repeat(64),
         );
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let root = std::env::temp_dir().join(format!("store-denial-{}-{nonce}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("store-rejection-{}-{nonce}", std::process::id()));
         fs::create_dir(&root).unwrap();
         let path = root.join("store.p-example");
         let scratch = root.join("store.q-example");
 
-        for (reply, installed_version) in [
-            ("error credential migration denied", "1.0.0"),
-            ("error transport interrupted", "2.0.0"),
+        for (reply, confirms, installed_version, restores_receipt) in [
+            ("error credential migration denied", true, "1.0.0", true),
+            ("error credential migration canceled", true, "1.0.0", true),
+            ("error protected release did not advance", false, "1.0.0", true),
+            ("error protected release did not advance", true, "1.0.0", true),
+            ("error transport interrupted", true, "2.0.0", false),
+            ("error transport interrupted", false, "1.0.0", false),
         ] {
             fs::write(&path, &old_receipt).unwrap();
             let previous = versions::read_receipt(&path).unwrap();
@@ -2264,7 +2271,12 @@ mod tests {
                     commands.push(command.to_string());
                     if command.starts_with("install-app .protected-end") {
                         assert!(versions::read_receipt(&path).is_none());
-                        "error credential migration pending".into()
+                        if confirms {
+                            "error credential migration pending".into()
+                        } else {
+                            installed = installed_version;
+                            reply.into()
+                        }
                     } else if command == "install-app .protected-confirm example" {
                         installed = installed_version;
                         reply.into()
@@ -2274,7 +2286,7 @@ mod tests {
                 },
                 &mut |stage| match stage {
                     ReceiptStage::BeforeCommit => versions::stage_receipt(&path, &scratch),
-                    ReceiptStage::Denied => versions::restore_receipt(&path, &scratch),
+                    ReceiptStage::RestorePrevious => versions::restore_receipt(&path, &scratch),
                 }.map_err(|e| e.to_string()),
                 &|_| {},
             ).unwrap_err();
@@ -2282,9 +2294,9 @@ mod tests {
             assert_eq!(error, reply.strip_prefix("error ").unwrap());
             assert_eq!(installed, installed_version);
             assert_eq!(commands.last().unwrap(), "install-app .bundle-abort example");
-            assert_eq!(commands.iter().filter(|c| *c == "install-app .protected-confirm example").count(), 1);
-            if installed == "1.0.0" {
-                assert_eq!(versions::read_receipt(&path), Some(previous));
+            assert_eq!(commands.iter().filter(|c| *c == "install-app .protected-confirm example").count(), usize::from(confirms));
+            if restores_receipt {
+                assert_eq!(versions::read_receipt(&path), Some(previous), "{reply}");
                 assert_eq!(fs::read(&path).unwrap(), old_receipt.as_bytes());
             } else {
                 assert!(versions::read_receipt(&path).is_none());

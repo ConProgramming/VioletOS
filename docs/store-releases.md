@@ -11,8 +11,9 @@ and Python source fallback.
 Last Store install records the repository, release tag (or source fallback), source
 commit when available, artifact length and digest. Before asking Runtime to commit,
 the Store saves the previous receipt inside a pending record. The Store writes and
-reopens the new receipt on success and restores the previous receipt on a definitive
-protected-update denial. If the outcome is uncertain or the new receipt cannot be
+reopens the new receipt on success. It restores the previous receipt when Runtime
+reports a denied or canceled migration, or rejects a release that does not advance
+the installed version. If the outcome is uncertain or the new receipt cannot be
 committed, source details remain unavailable. The receipt is local and belongs
 to the Store; if something else installs the same package, the record is still only
 the last installation performed by Store. The Store makes a GitHub release and

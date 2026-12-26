@@ -502,7 +502,7 @@ pub(super) fn begin_receipt(pkg: &str) -> Result<(), String> {
         .map_err(|e| format!("Could not record pending install: {e}"))
 }
 
-pub(super) fn restore_denied_receipt(pkg: &str) -> Result<(), String> {
+pub(super) fn restore_previous_receipt(pkg: &str) -> Result<(), String> {
     if cfg!(target_os = "macos") && std::env::var_os("VIOLET_FAKE_DATA").is_none() {
         return Ok(());
     }
