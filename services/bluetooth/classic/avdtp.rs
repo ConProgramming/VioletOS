@@ -31,6 +31,8 @@ const MEDIA_TRANSPORT: u8 = 0x01;
 const MEDIA_CODEC: u8 = 0x07;
 const AUDIO: u8 = 0x00;
 const SBC: u8 = 0x00;
+const MEDIA_HEADER_BYTES: usize = 13;
+const MAX_SBC_FRAMES: usize = 15;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum State {
@@ -123,10 +125,28 @@ enum Setup {
     Starting,
 }
 
+/// Initial RTP state for a new media channel. The transport chooses these
+/// values for each stream.
+pub struct MediaClock {
+    pub sequence: u16,
+    pub timestamp: u32,
+    pub ssrc: u32,
+}
+
+struct MediaSource {
+    seid: u8,
+    encoder: sbc::Encoder,
+    channels: usize,
+    frame_bytes: usize,
+    frame_limit: usize,
+    clock: MediaClock,
+}
+
 pub struct Session {
     pub endpoints: Vec<Endpoint>,
     label: u8,
     setup: Setup,
+    media: Option<MediaSource>,
     /// The peer's endpoints found by Discover: (seid, sink, in use).
     pub remote: Vec<(u8, bool, bool)>,
     /// Messages for the peer.
@@ -139,7 +159,7 @@ fn header(label: u8, kind: u8) -> u8 {
 
 impl Session {
     pub fn new(endpoints: Vec<Endpoint>) -> Session {
-        Session { endpoints, label: 0, setup: Setup::None, remote: Vec::new(), out: Vec::new() }
+        Session { endpoints, label: 0, setup: Setup::None, media: None, remote: Vec::new(), out: Vec::new() }
     }
     fn command(&mut self, signal: u8, params: &[u8]) {
         self.label = (self.label + 1) & 15;
@@ -270,6 +290,7 @@ impl Session {
                 e.state = to;
                 if to == State::Idle {
                     e.config = None;
+                    self.close_media(seid);
                 }
                 ev.push(match signal {
                     OPEN => Event::Opened { seid },
@@ -347,24 +368,76 @@ impl Session {
             self.command(START, &[peer << 2]);
         }
     }
+
+    /// Set up the source when its media L2CAP channel opens. `mtu` is the
+    /// peer's receive MTU for that channel, including the RTP and SBC headers.
+    pub fn open_media(&mut self, seid: u8, mtu: u16, clock: MediaClock) -> bool {
+        if self.media.is_some() {
+            return false;
+        }
+        let Some(config) = self.endpoints.iter()
+            .find(|e| e.seid == seid && !e.sink && e.state == State::Open)
+            .and_then(|e| e.config?.config())
+            .filter(sbc::Config::valid)
+        else { return false };
+        let frame_bytes = config.frame_len();
+        let frame_limit = (usize::from(mtu).saturating_sub(MEDIA_HEADER_BYTES) / frame_bytes)
+            .min(MAX_SBC_FRAMES);
+        if frame_limit == 0 {
+            return false;
+        }
+        self.media = Some(MediaSource {
+            seid,
+            encoder: sbc::Encoder::new(config),
+            channels: config.channels(),
+            frame_bytes,
+            frame_limit,
+            clock,
+        });
+        true
+    }
+
+    /// Stop accepting audio when the media channel closes, even if the
+    /// signaling channel is still open.
+    pub fn close_media(&mut self, seid: u8) {
+        if self.media.as_ref().is_some_and(|media| media.seid == seid) {
+            self.media = None;
+        }
+    }
+
+    /// Encode one packet from interleaved PCM at the negotiated sample rate.
+    /// Returns the packet and number of i16 samples consumed. The caller retains
+    /// any remainder and calls only when the media channel can take a packet.
+    pub fn media_packet(&mut self, pcm: &[i16]) -> Option<(Vec<u8>, usize)> {
+        let media = self.media.as_mut()?;
+        if !self.endpoints.iter().any(|e| e.seid == media.seid && e.state == State::Streaming) {
+            return None;
+        }
+        let samples_per_channel = media.encoder.samples();
+        let frame_samples = samples_per_channel * media.channels;
+        let n = (pcm.len() / frame_samples).min(media.frame_limit);
+        if n == 0 {
+            return None;
+        }
+        let consumed = n * frame_samples;
+        let mut packet = Vec::with_capacity(MEDIA_HEADER_BYTES + n * media.frame_bytes);
+        packet.extend_from_slice(&[0x80, 0x60]);
+        packet.extend_from_slice(&media.clock.sequence.to_be_bytes());
+        packet.extend_from_slice(&media.clock.timestamp.to_be_bytes());
+        packet.extend_from_slice(&media.clock.ssrc.to_be_bytes());
+        packet.push(n as u8);
+        for frame in pcm[..consumed].chunks_exact(frame_samples) {
+            packet.extend_from_slice(&media.encoder.frame(frame));
+        }
+        media.clock.sequence = media.clock.sequence.wrapping_add(1);
+        media.clock.timestamp = media.clock.timestamp.wrapping_add((n * samples_per_channel) as u32);
+        Some((packet, consumed))
+    }
 }
 
-/// An A2DP media packet: RTP header (version 2, payload type 96), the SBC
-/// payload header (the number of frames), the frames.
-pub fn media_packet(seq: u16, timestamp: u32, frames: &[Vec<u8>]) -> Vec<u8> {
-    let mut p = Vec::from([0x80, 0x60]);
-    p.extend_from_slice(&seq.to_be_bytes());
-    p.extend_from_slice(&timestamp.to_be_bytes());
-    p.extend_from_slice(&1u32.to_be_bytes());
-    p.push(frames.len().min(15) as u8);
-    for f in frames.iter().take(15) {
-        p.extend_from_slice(f);
-    }
-    p
-}
 /// The frames of a media packet (unfragmented): (sequence, timestamp, frames).
 pub fn media_frames(p: &[u8]) -> Option<(u16, u32, Vec<sbc::Frame>)> {
-    if p.len() < 13 || p[0] >> 6 != 2 || p[1] & 0x7f != 0x60 {
+    if p.len() < MEDIA_HEADER_BYTES || p[0] >> 6 != 2 || p[1] & 0x7f != 0x60 {
         return None;
     }
     let cc = (p[0] & 15) as usize;

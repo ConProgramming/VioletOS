@@ -5,7 +5,7 @@
 //! connection traced against HFP 1.8 section 4.2.1. Each exchange runs two
 //! independent instances against each other; where a specification gives
 //! bytes or text, the test checks them.
-use crate::classic::avdtp::{self, Endpoint, Event as Av, SbcCaps, Session, State};
+use crate::classic::avdtp::{self, Endpoint, Event as Av, MediaClock, SbcCaps, Session, State};
 use crate::classic::hfp::{Gateway, HandsFree};
 use crate::classic::l2cap::{Event as L2, Signalling, PSM_AVDTP, PSM_RFCOMM};
 use crate::classic::rfcomm::{self, Event as Rf};
@@ -87,20 +87,46 @@ fn a2dp_sets_up_a_stream_and_carries_sbc() {
     assert_eq!(ep, vec![Av::Configured { seid: 1, config: want }, Av::Opened { seid: 1 }]);
     assert_eq!(es, vec![Av::Configured { seid: 3, config: want }, Av::Opened { seid: 3 }]);
     assert_eq!(phone.remote, vec![(3, true, false)]);
-    // The media channel is up: start.
+    // The negotiated stream is 44.1 kHz joint stereo. Allow two frames
+    // per media packet, with one byte to spare.
+    let cfg = want.config().unwrap();
+    assert_eq!(cfg, Config { rate: 44100, blocks: 16, mode: Mode::Joint, snr: false, subbands: 8, bitpool: 35 });
+    let frame_samples = cfg.blocks * cfg.subbands * cfg.channels();
+    let pcm: Vec<i16> = (0..5 * frame_samples + 7)
+        .map(|i| ((i as f32 * 0.07).sin() * 9000.0) as i16)
+        .collect();
+    let clock = || MediaClock { sequence: u16::MAX, timestamp: u32::MAX - 127, ssrc: 0x1234abcd };
+    assert!(!phone.open_media(1, (12 + cfg.frame_len()) as u16, clock()));
+    let mtu = 14 + 2 * cfg.frame_len();
+    assert!(phone.open_media(1, mtu as u16, clock()));
+    assert!(phone.media_packet(&pcm).is_none());
     phone.start();
     let (ep, es) = av_exchange(&mut phone, &mut speaker);
     assert_eq!((ep, es), (vec![Av::Started { seid: 1 }], vec![Av::Started { seid: 3 }]));
-    // Media: SBC frames in RTP, as configured (44.1 kHz, joint stereo, 16 blocks, 8 subbands, bitpool 35).
-    let cfg = want.config().unwrap();
-    assert_eq!(cfg, Config { rate: 44100, blocks: 16, mode: Mode::Joint, snr: false, subbands: 8, bitpool: 35 });
-    let mut enc = Encoder::new(cfg);
-    let pcm: Vec<i16> = (0..enc.samples() * 2).map(|i| ((i as f32 * 0.07).sin() * 9000.0) as i16).collect();
-    let frames: Vec<Vec<u8>> = (0..5).map(|_| enc.frame(&pcm)).collect();
-    let packet = avdtp::media_packet(7, 640, &frames);
-    let (seq, ts, got) = avdtp::media_frames(&packet).unwrap();
-    assert_eq!((seq, ts, got.len()), (7, 640, 5));
-    assert!(got.iter().all(|f| f.cfg == cfg && f.len == cfg.frame_len()));
+    assert!(phone.media_packet(&pcm[..frame_samples - 1]).is_none());
+    let mut consumed = 0;
+    for (sequence, timestamp, count) in [(u16::MAX, u32::MAX - 127, 2), (0, 128, 2), (1, 384, 1)] {
+        let (packet, samples) = phone.media_packet(&pcm[consumed..]).unwrap();
+        consumed += samples;
+        assert_eq!(samples, count * frame_samples);
+        assert!(packet.len() <= mtu);
+        assert_eq!(&packet[8..12], &0x1234abcdu32.to_be_bytes());
+        let (seq, ts, got) = avdtp::media_frames(&packet).unwrap();
+        assert_eq!((seq, ts, got.len()), (sequence, timestamp, count));
+        assert!(got.iter().all(|f| f.cfg == cfg && f.len == cfg.frame_len()));
+    }
+    assert_eq!(pcm.len() - consumed, 7);
+    assert!(phone.media_packet(&pcm[consumed..]).is_none());
+    assert_eq!(phone.receive(&[0x70, avdtp::SUSPEND, 1 << 2]), [Av::Suspended { seid: 1 }]);
+    assert!(phone.media_packet(&pcm).is_none());
+    phone.out.clear();
+    assert_eq!(phone.receive(&[0x80, avdtp::START, 1 << 2]), [Av::Started { seid: 1 }]);
+    let (packet, _) = phone.media_packet(&pcm).unwrap();
+    let (seq, ts, _) = avdtp::media_frames(&packet).unwrap();
+    assert_eq!((seq, ts), (2, 512));
+    phone.close_media(1);
+    assert!(phone.media_packet(&pcm).is_none());
+    phone.out.clear();
     // A command in the wrong state is rejected; a second configuration of a busy endpoint too.
     let mut s = Session::new(vec![Endpoint { seid: 3, sink: true, caps: SbcCaps::ALL, state: State::Idle, config: None, peer: 0 }]);
     s.receive(&[0x50, avdtp::START, 3 << 2]);
