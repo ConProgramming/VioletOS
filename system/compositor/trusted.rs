@@ -99,6 +99,7 @@ pub const CAP_OS_KEEP: u32 = 1 << 19;
 pub const CAP_USB: u32 = 1 << 20;
 /// Separate from the system USB diagnostics switch and the one-shot screen prompt.
 pub const CAP_USB_SERIAL: u32 = 1 << 21;
+pub const CAP_CREDENTIAL_MIGRATION: u32 = 1 << 23;
 pub const PAIR_NUMERIC: u8 = 1;
 pub const PAIR_JUST_WORKS: u8 = 2;
 pub const PAIR_PASSKEY: u8 = 3;
@@ -108,6 +109,7 @@ pub const PAIR_PASSKEY: u8 = 3;
 pub fn cap_words(cap: u32) -> Option<&'static str> {
     Some(match cap {
         CAP_INSTALL_APPS => "install apps",
+        CAP_CREDENTIAL_MIGRATION => "keep protected data when updated",
         CAP_NET => "use the internet",
         CAP_MIC => "use the microphone",
         CAP_CAMERA => "use the camera",

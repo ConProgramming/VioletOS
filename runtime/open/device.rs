@@ -26,6 +26,9 @@ pub const RW_SLICE: u32 = 1 << 20;
 
 pub enum Kind {
     File { path: String },
+    /// An open regular file after its last name was removed. Descriptions
+    /// share the same contents but retain their access modes and positions.
+    Detached { shm: Rc<super::memory::Shm>, stat: super::fs::Stat },
     Dir { path: String, entries: Vec<(String, bool)>, pos: usize },
     Screen,
     /// 48 kHz s16 PCM to the Audio service; `pending` holds a partial frame,
@@ -96,10 +99,27 @@ pub struct OpenFile {
     pub recv_timeout: u64,
     /// `(tx, rx)` ancillary FD queues for AF_UNIX stream socketpairs.
     pub unix_fds: Option<(FdQueue, FdQueue)>,
+    /// A `Kind::File` under /data that Storage holds open for this
+    /// description (AArch64: the file bridge's OPEN): reads, writes and
+    /// sizes go by the handle, so the description is the file itself, not
+    /// whatever its path names now. The path is kept for the policy.
+    pub stored: Option<Stored>,
+}
+/// Storage's handle of an open file; closed when the description goes.
+pub struct Stored(pub u64);
+impl Drop for Stored {
+    fn drop(&mut self) {
+        #[cfg(target_arch = "aarch64")]
+        super::data::hclose(self.0);
+    }
 }
 impl OpenFile {
     pub fn new(kind: Kind, flags: u32) -> Self {
-        Self { kind, offset: 0, flags, recv_timeout: 0, unix_fds: None }
+        Self { kind, offset: 0, flags, recv_timeout: 0, unix_fds: None, stored: None }
+    }
+    /// Storage's handle, if the file is one it holds open.
+    pub fn handle(&self) -> Option<u64> {
+        self.stored.as_ref().map(|s| s.0)
     }
 }
 impl Drop for OpenFile {
@@ -2885,6 +2905,40 @@ impl Runtime {
             }
             Wait::Present { result } => (!self.present_pending(i)).then_some(*result),
             Wait::Sync { id } => super::data::answer(*id, i),
+            #[cfg(not(target_arch = "aarch64"))]
+            Wait::File { .. } => Some(super::syscall::EIO),
+            #[cfg(target_arch = "aarch64")]
+            Wait::File { job, fd, buf, moves } => {
+                let done = super::data::finished(*job)?;
+                let f = self.file(i, *fd);
+                Some(match done {
+                    Err(e) => e,
+                    Ok(super::data::Job::Read { at, out, .. }) => {
+                        let app = self.apps[i].as_mut().unwrap();
+                        if !app.space.write(&mut self.k, &mut self.pool, *buf, &out) {
+                            return Some(super::syscall::EFAULT);
+                        }
+                        if let Some(f) = f.filter(|_| *moves) {
+                            f.borrow_mut().offset = at + out.len() as u64;
+                        }
+                        out.len() as i32
+                    }
+                    Ok(super::data::Job::Write { h, data, done, end, .. }) => {
+                        if done > 0 {
+                            self.file_written(h, end - done as u64, &data[..done]);
+                        }
+                        if let Some(f) = f {
+                            if *moves {
+                                f.borrow_mut().offset = end;
+                            }
+                            if let Some(path) = f.borrow().kind.clone_path() {
+                                self.fs.note_mutation(&path);
+                            }
+                        }
+                        done as i32
+                    }
+                })
+            }
             Wait::Vsync { after, ptr } => {
                 if self.beam.frame <= *after {
                     return None;
@@ -3123,6 +3177,8 @@ impl Runtime {
         let offset = f.offset;
         // Violet Shield judged a write-only open as a write only: it cannot read.
         let write_only = !super::shield::fd_reads(f.flags);
+        let handle = f.handle();
+        let _ = handle;
         let data: Vec<u8> = match &mut f.kind {
             Kind::UsbSerial(port) => {
                 if write_only || !self.serial_in_front(i, port.pid) || self.quarantined(i) || !self.holds(i, Cap::UsbSerial) {
@@ -3130,13 +3186,18 @@ impl Runtime {
                 }
                 match port.read(len as usize) { Ok(bytes) => bytes, Err(e) => return e }
             }
-            Kind::File { .. } if write_only => return EBADF,
+            Kind::File { .. } | Kind::Detached { .. } if write_only => return EBADF,
+            #[cfg(target_arch = "aarch64")]
+            Kind::File { .. } if handle.is_some() => match super::data::hread(handle.unwrap_or(0), offset, len.min(RW_SLICE) as usize) {
+                Ok(c) => c,
+                Err(_) => return EIO,
+            },
             Kind::File { path } => {
                 let who = self.who(i, path);
                 let Some(c) = self.fs.read_at_as(&who, path, offset, len.min(RW_SLICE) as usize) else { return EIO };
                 c
             }
-            Kind::MemFd { shm, .. } => shm.read(offset, len.min(RW_SLICE) as usize),
+            Kind::MemFd { shm, .. } | Kind::Detached { shm, .. } => shm.read(offset, len.min(RW_SLICE) as usize),
             Kind::Dir { .. } => return EISDIR,
             Kind::Null | Kind::Log => Vec::new(),
             Kind::Random => {
@@ -3305,13 +3366,12 @@ impl Runtime {
             }
             _ => return EBADF,
         };
-        if matches!(f.kind, Kind::File { .. }) {
-            f.offset += data.len() as u64;
-        }
-        drop(f);
         let app = self.apps[i].as_mut().unwrap();
         if !app.space.write(&mut self.k, &mut self.pool, buf, &data) {
             return EFAULT;
+        }
+        if matches!(f.kind, Kind::File { .. } | Kind::Detached { .. }) {
+            f.offset += data.len() as u64;
         }
         data.len() as i32
     }
@@ -4000,6 +4060,8 @@ impl Runtime {
 
     /// Aggregate live compositor/lock/foreground state with `/tmp/.ui-tree-<app>.json`
     /// (falling back to `/tmp/.home-tiles` when Home is active and no JSON tree exists yet).
+    /// When locked, covered by trusted UI, asleep, or unfocused, omit `"tree"` (and skip the
+    /// `/tmp/.home-tiles` fallback) so foreground app semantics are never leaked.
     pub(super) fn sys_ui_tree(&self) -> String {
         use core::fmt::Write as _;
         let fg_app = self
@@ -4012,23 +4074,28 @@ impl Runtime {
         let asleep = self.power.asleep;
         let focused = self.focused;
         let frame_seq = self.frames.flips;
+        let expose_tree = focused && !locked && !covers && !asleep;
 
-        let mut tree_path = String::with_capacity(24 + active_app.len());
-        tree_path.push_str("/tmp/.ui-tree-");
-        tree_path.push_str(active_app);
-        tree_path.push_str(".json");
+        let app_tree: Option<String> = if expose_tree {
+            let mut tree_path = String::with_capacity(24 + active_app.len());
+            tree_path.push_str("/tmp/.ui-tree-");
+            tree_path.push_str(active_app);
+            tree_path.push_str(".json");
 
-        let app_tree: Option<String> = self.fs.with(&tree_path, |bytes| {
-            if bytes.len() <= 24 * 1024 {
-                core::str::from_utf8(bytes)
-                    .ok()
-                    .map(|s| s.trim())
-                    .filter(|s| s.starts_with('{') && s.ends_with('}'))
-                    .map(String::from)
-            } else {
-                None
-            }
-        }).flatten();
+            self.fs.with(&tree_path, |bytes| {
+                if bytes.len() <= 24 * 1024 {
+                    core::str::from_utf8(bytes)
+                        .ok()
+                        .map(|s| s.trim())
+                        .filter(|s| is_valid_json_object(s))
+                        .map(String::from)
+                } else {
+                    None
+                }
+            }).flatten()
+        } else {
+            None
+        };
 
         let mut out = String::with_capacity(256 + app_tree.as_ref().map_or(256, |s| s.len()));
         out.push_str("{\"ok\":true,\"schema\":\"violet.ui_tree.v1\",\"active_app\":\"");
@@ -4041,44 +4108,243 @@ impl Runtime {
             "\",\"focused\":{},\"locked\":{},\"covers\":{},\"asleep\":{},\"frame_seq\":{},\"screen\":[{},{}]",
             focused, locked, covers, asleep, frame_seq, WIDTH, HEIGHT
         );
-        if let Some(raw_tree) = app_tree {
-            out.push_str(",\"tree\":");
-            out.push_str(&raw_tree);
-        } else if active_app == "home" {
-            // Synthesize fallback Home tiles from `/tmp/.home-tiles` if Home hasn't written JSON yet.
-            let synth: Option<String> = self.fs.with(HOME_TILES, |bytes| {
-                let text = core::str::from_utf8(bytes).ok()?;
-                let mut s = String::from("{\"schema\":\"violet.ui_tree.v1\",\"app\":\"home\",\"screen\":[720,1600],\"elements\":[");
-                let mut first = true;
-                for line in text.lines() {
-                    let mut it = line.split_whitespace();
-                    let Some(path) = it.next() else { continue };
-                    let Some(pkg) = path.strip_prefix("/apps/") else { continue };
-                    let (Some(x), Some(y), Some(w), Some(h)) = (
-                        it.next().and_then(|v| v.parse::<i32>().ok()),
-                        it.next().and_then(|v| v.parse::<i32>().ok()),
-                        it.next().and_then(|v| v.parse::<i32>().ok()),
-                        it.next().and_then(|v| v.parse::<i32>().ok()),
-                    ) else { continue };
-                    if !first { s.push(','); }
-                    first = false;
-                    let visible = w > 0 && h > 0 && x + w > 0 && x < WIDTH as i32 && y + h > 0 && y < HEIGHT as i32;
-                    let _ = core::write!(
-                        &mut s,
-                        "{{\"id\":\"tile.{pkg}\",\"role\":\"app_tile\",\"package\":\"{pkg}\",\"label\":\"{pkg}\",\"rect\":[{x},{y},{w},{h}],\"visible\":{visible}}}"
-                    );
-                }
-                s.push_str("]}");
-                Some(s)
-            }).flatten();
-            if let Some(s) = synth {
+        if expose_tree {
+            if let Some(raw_tree) = app_tree {
                 out.push_str(",\"tree\":");
-                out.push_str(&s);
+                out.push_str(&raw_tree);
+            } else if active_app == "home" {
+                // Synthesize fallback Home tiles from `/tmp/.home-tiles` if Home hasn't written JSON yet.
+                let synth: Option<String> = self.fs.with(HOME_TILES, |bytes| {
+                    let text = core::str::from_utf8(bytes).ok()?;
+                    let mut s = String::from("{\"schema\":\"violet.ui_tree.v1\",\"app\":\"home\",\"screen\":[720,1600],\"elements\":[");
+                    let mut first = true;
+                    for line in text.lines() {
+                        let mut it = line.split_whitespace();
+                        let Some(path) = it.next() else { continue };
+                        let Some(pkg) = path.strip_prefix("/apps/") else { continue };
+                        let (Some(x), Some(y), Some(w), Some(h)) = (
+                            it.next().and_then(|v| v.parse::<i32>().ok()),
+                            it.next().and_then(|v| v.parse::<i32>().ok()),
+                            it.next().and_then(|v| v.parse::<i32>().ok()),
+                            it.next().and_then(|v| v.parse::<i32>().ok()),
+                        ) else { continue };
+                        if !first { s.push(','); }
+                        first = false;
+                        let visible = w > 0 && h > 0 && x + w > 0 && x < WIDTH as i32 && y + h > 0 && y < HEIGHT as i32;
+                        let _ = core::write!(
+                            &mut s,
+                            "{{\"id\":\"tile.{pkg}\",\"role\":\"app_tile\",\"package\":\"{pkg}\",\"label\":\"{pkg}\",\"rect\":[{x},{y},{w},{h}],\"visible\":{visible}}}"
+                        );
+                    }
+                    s.push_str("]}");
+                    Some(s)
+                }).flatten();
+                if let Some(s) = synth {
+                    out.push_str(",\"tree\":");
+                    out.push_str(&s);
+                }
             }
         }
         out.push_str("}\n");
         out
     }
+}
+
+/// Strict single-line RFC 8259 validator for untrusted app UI tree payloads:
+/// rejects raw control bytes `< 0x20` (preventing line-framing breaks and
+/// invalid strings), enforces valid JSON strings/escapes/numbers/literals and
+/// balanced nesting up to a fixed depth, and requires depth to return to 0
+/// strictly at the final `}` with no trailing tokens (preventing top-level
+/// metadata spoofing via `{},"active_app":"..."` breakouts).
+fn is_valid_json_object(s: &str) -> bool {
+    const MAX_DEPTH: usize = 32;
+    struct Parser<'a> {
+        b: &'a [u8],
+        i: usize,
+        depth: usize,
+    }
+    fn hex_val(b: u8) -> Option<u16> {
+        match b {
+            b'0'..=b'9' => Some(u16::from(b - b'0')),
+            b'a'..=b'f' => Some(u16::from(b - b'a' + 10)),
+            b'A'..=b'F' => Some(u16::from(b - b'A' + 10)),
+            _ => None,
+        }
+    }
+    impl<'a> Parser<'a> {
+        fn peek(&self) -> Option<u8> {
+            self.b.get(self.i).copied()
+        }
+        fn next(&mut self) -> Option<u8> {
+            let c = self.peek()?;
+            self.i += 1;
+            Some(c)
+        }
+        fn skip_ws(&mut self) {
+            while self.peek() == Some(b' ') {
+                self.i += 1;
+            }
+        }
+        fn hex4(&mut self) -> Option<u16> {
+            let mut v = 0u16;
+            for _ in 0..4 {
+                v = (v << 4) | hex_val(self.next()?)?;
+            }
+            Some(v)
+        }
+        fn eat(&mut self, lit: &[u8]) -> bool {
+            if self.b[self.i..].starts_with(lit) {
+                self.i += lit.len();
+                true
+            } else {
+                false
+            }
+        }
+        fn string(&mut self) -> bool {
+            if self.next() != Some(b'"') {
+                return false;
+            }
+            while let Some(c) = self.next() {
+                match c {
+                    b'"' => return true,
+                    b'\\' => match self.next() {
+                        Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {}
+                        Some(b'u') => {
+                            let Some(code) = self.hex4() else { return false };
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                if self.next() != Some(b'\\') || self.next() != Some(b'u') {
+                                    return false;
+                                }
+                                let Some(low) = self.hex4() else { return false };
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return false;
+                                }
+                            } else if (0xDC00..=0xDFFF).contains(&code) {
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    },
+                    c if c < 0x20 => return false,
+                    _ => {}
+                }
+            }
+            false
+        }
+        fn number(&mut self) -> bool {
+            if self.peek() == Some(b'-') {
+                self.i += 1;
+            }
+            match self.next() {
+                Some(b'0') => {}
+                Some(b'1'..=b'9') => {
+                    while matches!(self.peek(), Some(b'0'..=b'9')) {
+                        self.i += 1;
+                    }
+                }
+                _ => return false,
+            }
+            if self.peek() == Some(b'.') {
+                self.i += 1;
+                if !matches!(self.next(), Some(b'0'..=b'9')) {
+                    return false;
+                }
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.i += 1;
+                }
+            }
+            if matches!(self.peek(), Some(b'e' | b'E')) {
+                self.i += 1;
+                if matches!(self.peek(), Some(b'+' | b'-')) {
+                    self.i += 1;
+                }
+                if !matches!(self.next(), Some(b'0'..=b'9')) {
+                    return false;
+                }
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.i += 1;
+                }
+            }
+            true
+        }
+        fn array(&mut self) -> bool {
+            if self.next() != Some(b'[') || self.depth >= MAX_DEPTH {
+                return false;
+            }
+            self.depth += 1;
+            self.skip_ws();
+            if self.peek() == Some(b']') {
+                self.i += 1;
+                self.depth -= 1;
+                return true;
+            }
+            loop {
+                if !self.value() {
+                    return false;
+                }
+                self.skip_ws();
+                match self.next() {
+                    Some(b',') => self.skip_ws(),
+                    Some(b']') => {
+                        self.depth -= 1;
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        fn object(&mut self) -> bool {
+            if self.next() != Some(b'{') || self.depth >= MAX_DEPTH {
+                return false;
+            }
+            self.depth += 1;
+            self.skip_ws();
+            if self.peek() == Some(b'}') {
+                self.i += 1;
+                self.depth -= 1;
+                return true;
+            }
+            loop {
+                if !self.string() {
+                    return false;
+                }
+                self.skip_ws();
+                if self.next() != Some(b':') {
+                    return false;
+                }
+                self.skip_ws();
+                if !self.value() {
+                    return false;
+                }
+                self.skip_ws();
+                match self.next() {
+                    Some(b',') => self.skip_ws(),
+                    Some(b'}') => {
+                        self.depth -= 1;
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        fn value(&mut self) -> bool {
+            match self.peek() {
+                Some(b'{') => self.object(),
+                Some(b'[') => self.array(),
+                Some(b'"') => self.string(),
+                Some(b'-' | b'0'..=b'9') => self.number(),
+                Some(b't') => self.eat(b"true"),
+                Some(b'f') => self.eat(b"false"),
+                Some(b'n') => self.eat(b"null"),
+                _ => false,
+            }
+        }
+    }
+    if s.is_empty() || s.as_bytes().iter().any(|&b| b < 0x20) {
+        return false;
+    }
+    let mut p = Parser { b: s.as_bytes(), i: 0, depth: 0 };
+    p.object() && p.i == p.b.len()
 }
 
 #[allow(dead_code)]
@@ -4201,6 +4467,16 @@ impl Runtime {
         }
     }
 
+    /// Stop every process in the protected owner's namespace, including
+    /// detached helpers holding old executable pages or credential material.
+    fn reap_protected_owner(&mut self, name: &str) {
+        for i in 0..MAX_APPS {
+            if self.apps[i].as_ref().is_some_and(|app| app.owner == name) {
+                self.reap(i);
+            }
+        }
+    }
+
     #[inline(never)]
     pub(super) fn finish_app_change(&mut self, name: &str, wipe_data: bool) {
         if wipe_data {
@@ -4315,7 +4591,7 @@ impl Runtime {
                 }
             }
         }
-        for (k, v) in &self.ephemeral_settings {
+        for (k, v) in self.ephemeral_settings.iter() {
             if is_ephemeral_setting(k) && k.starts_with(prefix) {
                 out.push_str(k);
                 out.push('=');
@@ -4567,6 +4843,7 @@ impl Runtime {
 
     #[inline(never)]
     pub(super) fn remove_installed(&mut self, name: &str, protect_image: bool) -> Result<(), &'static str> {
+        if !self.store.writable() { return Err("app directory unavailable or incompatible; retry after restart"); }
         let installed = super::appstore::app_path(name);
         let has_image = self.fs.local().has_image_app(name);
         let has_store_entry = self.store.entries.iter().any(|e| e.name == name && !e.package);
@@ -4579,9 +4856,17 @@ impl Runtime {
         if blocked_name || (!has_store_entry && (has_image || image || self.book.reserved(name))) {
             return Err("a built-in app has that name");
         }
-        self.reap_named(name);
-        self.store.remove(self.fs.local_mut(), &mut super::data::AppWindow, name)?;
-        self.finish_app_change(name, !(has_image || self.book.reserved(name)));
+        if self.store.is_protected(name) {
+            if has_image || self.book.reserved(name) { return Err("protected name belongs to the system image"); }
+            self.reap_protected_owner(name);
+            if !self.erase_protected_data(name) { return Err("could not durably erase protected app data"); }
+            self.store.remove_erased_protected(self.fs.local_mut(), &mut super::data::AppWindow, name)?;
+            self.finish_app_change(name, false);
+        } else {
+            self.reap_named(name);
+            self.store.remove(self.fs.local_mut(), &mut super::data::AppWindow, name)?;
+            self.finish_app_change(name, !(has_image || self.book.reserved(name)));
+        }
         Ok(())
     }
 
@@ -4641,6 +4926,7 @@ impl Runtime {
         let owner = self.apps[i].as_ref().map_or(String::new(), |a| a.owner.clone());
         if first == Some(".bundle-abort") {
             if let Some(name) = words.next() {
+                self.cancel_protected_release(name);
                 self.store.abort_bundle_upload(name);
             }
             let _ = self.fs.unlink(&chunk_path(&owner), false);
@@ -4673,6 +4959,37 @@ impl Runtime {
                     return Err("bad chunk size");
                 }
                 self.store.push_bundle_chunk(self.fs.local_mut(), &mut super::data::AppWindow, name, &title, offset, &data, now)?;
+                Ok(())
+            }
+            Some(".protected-end") => {
+                // Only the boot-image Store may assert independently verified
+                // publisher/release provenance. Other installers may not make
+                // an unrelated executable a successor of a protected release.
+                if !self.apps[i].as_ref().is_some_and(|app| app.path == super::STORE_APP
+                    && !app.new_hash && !self.fs.from_layer(&app.path)) {
+                    return Err("protected release requires the image Store");
+                }
+                let (Some(name), Some(len), Some(digest), Some(publisher), Some(repository), Some(release),
+                     Some(version), Some(commit), Some(slots)) = (words.next(), words.next(), words.next(), words.next(), words.next(),
+                        words.next(), words.next(), words.next(), words.next()) else { return Err("bad arguments"); };
+                if words.next().is_some() || !self.can_install_name(name) { return Err("invalid app details"); }
+                let total_len = len.parse::<u32>().map_err(|_| "invalid length")?;
+                let digest = super::appstore::parse_hex32(digest).ok_or("bad download digest")?;
+                let provenance = super::appstore::Provenance::parse(publisher, repository, release, version, commit, digest, slots)
+                    .ok_or("invalid protected release details")?;
+                let candidate = self.store.prepare_release(&mut super::data::AppWindow, name, total_len, provenance)?;
+                self.protected_release_consent(i, &candidate)?;
+                self.reap_protected_owner(name);
+                self.store.commit_release(self.fs.local_mut(), &mut super::data::AppWindow, candidate, now)?;
+                self.finish_app_change(name, false);
+                Ok(())
+            }
+            Some(".protected-confirm") => {
+                let name = words.next().filter(|n| super::appstore::valid_name(n) && words.next().is_none()).ok_or("bad arguments")?;
+                let candidate = self.confirmed_protected_release(i, name)?;
+                self.reap_protected_owner(name);
+                self.store.commit_release(self.fs.local_mut(), &mut super::data::AppWindow, candidate, now)?;
+                self.finish_app_change(name, false);
                 Ok(())
             }
             Some(".bundle-end") => {

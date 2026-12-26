@@ -26,6 +26,29 @@ enum ShellRequest: Equatable {
 final class ShellRouter: ObservableObject {
     static let shared = ShellRouter()
     @Published var pending: ShellRequest?
+    @Published private(set) var previewOnly = OnboardingLaunch.previewOnly(CommandLine.arguments)
+    private var normalWindowFrame: CGRect?
+
+    @MainActor func hideChat() {
+        normalWindowFrame = NSApp.keyWindow?.frame
+        previewOnly = true
+    }
+
+    @MainActor func showChat() {
+        let window = NSApp.keyWindow
+        let frame = window.flatMap { window in
+            window.screen.map {
+                OnboardingLaunch.restoredPreviewFrame(compact: window.frame,
+                    previous: normalWindowFrame, visible: $0.visibleFrame)
+            }
+        }
+        previewOnly = false
+        // Let SwiftUI restore the normal content-size constraints before sizing
+        // the window. Its minimum width alone can leave the chat clipped.
+        if let window, let frame {
+            DispatchQueue.main.async { window.setFrame(frame, display: true) }
+        }
+    }
     /// Settings opens on Models (read as the page is made), and turns to it when already open
     var openModels = false
     @Published var modelsAsked = 0
@@ -162,6 +185,7 @@ struct OnboardingView: View {
     /// the user asked to connect a cloud provider: setup ends when it is signed in
     @State private var connecting = false
     @State private var antigravityDidFail = false
+    @State private var claudeDidFail = false
     @Namespace private var cloudSegmentNamespace
 
     private var chatGPT: ChatGPTState {
@@ -189,15 +213,39 @@ struct OnboardingView: View {
         }
     }
 
+    private var claude: ChatGPTState {
+        if !host.claudeInstalled { return .unavailable }
+        switch host.claudeSignIn {
+        case .inBrowser: return .waiting
+        case .signedIn: return .signedIn(host.claudeAccount)
+        case .checking: return connecting ? .waiting : .unknown
+        case .required: return (claudeDidFail || host.claudeSignInProblem != nil) ? .didNotFinish : .signedOut
+        }
+    }
+
     private var screen: OnboardingScreen {
         let state = chatGPT
+        let claudeState = claude
         let agyState = antigravity
-        let resolvedCloud = OnboardingScreen.resolveCloud(onboarding.cloudProvider, chatGPT: state, antigravity: agyState)
-        let resolved = OnboardingScreen.resolve(onboarding.pick, support: onboarding.support, chatGPT: state, antigravity: agyState)
-        return OnboardingScreen(support: onboarding.support, chatGPT: state, antigravity: agyState,
+        let resolvedCloud = OnboardingScreen.resolveCloud(onboarding.cloudProvider, chatGPT: state, antigravity: agyState, claude: claudeState)
+        let resolved = OnboardingScreen.resolve(onboarding.pick, support: onboarding.support, chatGPT: state, antigravity: agyState, claude: claudeState)
+        return OnboardingScreen(support: onboarding.support, chatGPT: state, claude: claudeState, antigravity: agyState,
                                 cloudProvider: resolvedCloud,
                                 pick: resolved,
                                 localInstalled: host.modelInstallSnapshot.localVoiceGroup.phase.isTerminalReady)
+    }
+
+    private func problemMessage(for screen: OnboardingScreen) -> OnboardingScreen.Message? {
+        switch screen.cloudProvider {
+        case .antigravity where screen.antigravity == .didNotFinish || screen.primary == .install:
+            return host.antigravitySignInProblem.map { .init(text: $0, problem: true) } ?? screen.message
+        case .claude where screen.claude == .didNotFinish || screen.primary == .install:
+            return host.claudeSignInProblem.map { .init(text: $0, problem: true) } ?? screen.message
+        case .codex where screen.chatGPT == .didNotFinish:
+            return chat.signInProblem.map { .init(text: $0, problem: true) } ?? screen.message
+        default:
+            return screen.message
+        }
     }
 
     var body: some View {
@@ -211,11 +259,13 @@ struct OnboardingView: View {
             }
             .padding(.top, 32)
             // a sign-in or CLI install open that ended for a reason this Mac can name says so
-            message(screen.cloudProvider == .antigravity && (screen.antigravity == .didNotFinish || screen.primary == .install)
-                    ? host.antigravitySignInProblem.map { .init(text: $0, problem: true) } ?? screen.message
-                    : (screen.cloudProvider == .codex && screen.chatGPT == .didNotFinish
-                       ? chat.signInProblem.map { .init(text: $0, problem: true) } ?? screen.message : screen.message))
+            message(problemMessage(for: screen))
                 .padding(.top, 18)
+            if screen.cloudProvider == .claude && screen.claude == .waiting && host.claudeSignInAcceptsCode {
+                ClaudeAuthCodeEntry { code in host.submitClaudeSignInCode(code) }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+            }
             HStack(spacing: 10) {
                 if screen.offersLater {
                     Button("Set up later") { onboarding.complete(screen.laterPath, cloudProvider: screen.cloudProvider) }
@@ -238,10 +288,11 @@ struct OnboardingView: View {
         .background(Violet.ground)
         .background(WindowChrome())
         .preferredColorScheme(appearance.scheme)
-        // no conversation is up yet to ask ChatGPT or Antigravity whether this Mac is signed in
-        .onAppear { chat.start(); host.checkAntigravityAccount(); onboarding.refreshSupport() }
+        // no conversation is up yet to ask ChatGPT, Claude Code, or Antigravity whether this Mac is signed in
+        .onAppear { chat.start(); host.checkClaudeAccount(); host.checkAntigravityAccount(); onboarding.refreshSupport() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             onboarding.refreshSupport()
+            host.recheckClaudeAccountIfNeeded(force: true)
             host.recheckAntigravityAccountIfNeeded(force: true)
         }
         .onReceive(NotificationCenter.default.publisher(for: Snapshot.show)) { note in
@@ -277,6 +328,17 @@ struct OnboardingView: View {
                 connecting = false
             }
         }
+        .onChange(of: claude) { _, now in
+            guard connecting, self.screen.cloudProvider == .claude else { return }
+            if now.signedIn {
+                connecting = false
+                claudeDidFail = false
+                ChatGPTBrowser.comeBack()
+                onboarding.complete(self.screen.pick, cloudProvider: .claude)
+            } else if now == .didNotFinish || now == .signedOut {
+                connecting = false
+            }
+        }
     }
 
     private func cloudProviderSegment(_ screen: OnboardingScreen) -> some View {
@@ -291,7 +353,13 @@ struct OnboardingView: View {
             ForEach(CloudProviderDefault.allCases, id: \.self) { provider in
                 let selected = screen.cloudProvider == provider
                 let enabled = screen.cloudEnabled(provider)
-                let signedIn = provider == .antigravity ? screen.antigravity.signedIn : screen.chatGPT.signedIn
+                let signedIn: Bool = {
+                    switch provider {
+                    case .codex: return screen.chatGPT.signedIn
+                    case .claude: return screen.claude.signedIn
+                    case .antigravity: return screen.antigravity.signedIn
+                    }
+                }()
                 Button {
                     withAnimation(Violet.spring) { onboarding.cloudProvider = provider }
                 } label: {
@@ -301,14 +369,14 @@ struct OnboardingView: View {
                                 .fill(LocalModelState.ready.dotColor)
                                 .frame(width: 6, height: 6)
                         }
-                        Text(provider.displayName)
+                        Text(provider.shortName)
                             .font(Violet.text(13).weight(selected ? .medium : .regular))
                             .foregroundStyle(selected ? activeText : Violet.onChosenTile.opacity(0.68))
                             .lineLimit(1)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 8)
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, 8)
                     .background {
                         if selected {
                             RoundedRectangle(cornerRadius: segmentRadius, style: .continuous)
@@ -333,22 +401,27 @@ struct OnboardingView: View {
     private func press(_ screen: OnboardingScreen) {
         switch screen.primary {
         case .go: onboarding.complete(screen.pick, cloudProvider: screen.cloudProvider)
-        case .install: host.installAntigravity()
+        case .install:
+            if screen.cloudProvider == .claude { host.installClaude() } else { host.installAntigravity() }
         case .connect:
             connecting = true
-            if screen.cloudProvider == .antigravity {
+            switch screen.cloudProvider {
+            case .antigravity:
                 antigravityDidFail = false
                 host.signInToAntigravity()
-            } else {
+            case .claude:
+                claudeDidFail = false
+                host.signInToClaude()
+            case .codex:
                 chat.setCloudProvider(.codex)
                 chat.signIn()
             }
         case .cancel:
             connecting = false
-            if screen.cloudProvider == .antigravity {
-                host.cancelAntigravitySignIn()
-            } else {
-                chat.cancelSignIn()
+            switch screen.cloudProvider {
+            case .antigravity: host.cancelAntigravitySignIn()
+            case .claude: host.cancelClaudeSignIn()
+            case .codex: chat.cancelSignIn()
             }
         }
     }

@@ -10,13 +10,21 @@ struct AgentWindow: View {
     @State private var pairing = false
     @AppStorage("appearance") private var appearance: Appearance = .system
     @ObservedObject private var onboarding = AppDelegate.shared.onboarding
+    @ObservedObject private var router = ShellRouter.shared
 
     /// The active conversation is scoped to this instance’s selected phone or emulator.
     private var phone: PairedPhone? { host.shownPhone }
 
     var body: some View {
         Group {
-            if onboarding.needed {
+            if router.previewOnly && !onboarding.needed {
+                PhonePanel(emulator: Emulator.shared, close: { router.showChat() },
+                           pair: { router.showChat(); router.pending = .violetTab },
+                           showChat: true)
+                    .padding(.top, 40)
+                    .background(Violet.side)
+                    .background(WindowChrome())
+            } else if onboarding.needed {
                 // first run: which models to use, before anything else (never a phone)
                 OnboardingView(onboarding: onboarding, chat: .shared, host: host)
             } else if let phone, let model = host.tenants[phone.key] {
@@ -30,7 +38,8 @@ struct AgentWindow: View {
                 MacConversation(chat: .shared, pair: { pairing = true })
             }
         }
-        .frame(minWidth: 760, minHeight: 560)
+        .frame(minWidth: router.previewOnly && !onboarding.needed ? 340 : 760,
+               maxWidth: router.previewOnly && !onboarding.needed ? 340 : .infinity, minHeight: 560)
         .ignoresSafeArea()
         .modifier(WhatsNewPresentation(controller: host.whatsNew, onboarding: onboarding.needed, pairing: pairing))
         .preferredColorScheme(appearance.scheme)
@@ -133,6 +142,7 @@ struct PhoneDetails: View {
             if let arch = model.phoneArch { row("System", arch) }
             row("On this Mac", model.localModelsSummary.shortLabel)
             row("ChatGPT", model.codexSignIn == .signedIn ? "Signed in" : model.codexSignIn == .inBrowser ? "Signing in…" : "Not signed in")
+            row("Claude Code", model.claudeSignIn == .signedIn ? "Signed in" : model.claudeSignIn == .inBrowser ? "Signing in…" : "Not signed in")
             row("Google Antigravity", model.antigravitySignIn == .signedIn ? "Signed in" : model.antigravitySignIn == .inBrowser ? "Signing in…" : "Not signed in")
             if model.codexSignIn != .signedIn, let message = model.codexConnectionMessage {
                 Text(message).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
@@ -143,6 +153,12 @@ struct PhoneDetails: View {
                 } else if model.codexSignIn != .signedIn {
                     Button("Sign in to ChatGPT", action: model.signInToCodex).buttonStyle(Pill())
                         .accessibilityIdentifier("phone_details.signin_chatgpt")
+                }
+                if model.claudeSignIn == .inBrowser {
+                    Button("Cancel Claude sign-in", action: model.cancelClaudeSignIn).buttonStyle(Pill())
+                } else if model.claudeSignIn != .signedIn {
+                    Button("Sign in to Claude", action: model.signInToClaude).buttonStyle(Pill())
+                        .accessibilityIdentifier("phone_details.signin_claude")
                 }
                 if model.antigravitySignIn == .inBrowser {
                     Button("Cancel Antigravity sign-in", action: model.cancelAntigravitySignIn).buttonStyle(Pill())

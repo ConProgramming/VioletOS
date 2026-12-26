@@ -141,7 +141,7 @@ mod tests {
             let mut encrypted = crypt::open(volume::keyed(raw.clone()), &key);
             old.copy_to_shorter_device(&mut encrypted).unwrap();
             assert_eq!(original.image(), src);
-            let mut restored = Fs::new(volume::Slot(None));
+            let mut restored = Fs::new(volume::Slot(volume::Later::Empty));
             volume::open(&mut restored, raw.clone(), &key, false).unwrap();
             restored.commit().unwrap();
             volume::open(&mut restored, raw.clone(), &key, false).unwrap();

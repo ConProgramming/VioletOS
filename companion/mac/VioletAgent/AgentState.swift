@@ -42,6 +42,8 @@ struct ConversationState {
     var chatGPT: Bool?
     /// signed in to Google Antigravity (nil: not known yet)
     var antigravity: Bool?
+    /// signed in to Claude Code (nil: not known yet)
+    var claude: Bool?
     /// the phone's screen as it is now (its mirror), when the Mac has it: a build shows it beside its steps
     var screen: NSImage?
     /// the paired phone's synced or cached app inventory, used to reconcile Your apps across relaunches and chat switches
@@ -72,6 +74,7 @@ extension ModelDecision {
         let refresh: (ListGate.Why) -> Void = {
             switch backend {
             case .bro: choices.refreshBro($0)
+            case .claude: choices.refreshClaudeModels($0)
             case .antigravity: choices.refreshAntigravityModels($0)
             default: choices.refreshModels($0)
             }
@@ -164,6 +167,9 @@ struct ConversationActions {
     /// signs in to Google Antigravity, or out of it
     var connectAntigravity: (() -> Void)? = nil
     var signOutAntigravity: (() -> Void)? = nil
+    /// signs in to Claude Code, or out of it
+    var connectClaude: (() -> Void)? = nil
+    var signOutClaude: (() -> Void)? = nil
     /// the ChatGPT account signed in
     var accountName: String? = nil
     /// Opens an app by its name on the phone with this key (nil: the phone shown now).
@@ -472,6 +478,7 @@ struct LiveConversation: View {
             backendKind: model.backendKind,
             signedIn: model.codexSignIn == .signedIn,
             antigravitySignedIn: model.antigravitySignIn == .signedIn,
+            claudeSignedIn: model.claudeSignIn == .signedIn,
             hasBroPairToken: BroAgent.hasPairToken()
         )
     }
@@ -499,6 +506,7 @@ struct LiveConversation: View {
         switch activeSpeakerTenant.backendKind {
         case .bro: s.agentName = "Bro"
         case .codex: s.agentName = "ChatGPT"
+        case .claude: s.agentName = "Claude"
         case .antigravity: s.agentName = "Antigravity"
         case .local: s.agentName = activeSpeakerTenant.agentName
         }
@@ -552,10 +560,13 @@ struct LiveConversation: View {
         s.notice = s.notice ?? host.modelChoices.notice ?? decision.refusal
         s.chatGPT = model.codexSignIn.signedIn
         s.antigravity = model.antigravitySignIn.signedIn
+        s.claude = model.claudeSignIn.signedIn
         // when a cloud provider on this Mac is the one talking, its own sign-in is the one that counts
         if useMac {
             if mac.cloudProvider == .antigravity {
                 s.antigravity = mac.status == .signIn ? false : (mac.account != nil || mac.status == .ready ? true : s.antigravity)
+            } else if mac.cloudProvider == .claude {
+                s.claude = mac.status == .signIn ? false : (mac.account != nil || mac.status == .ready ? true : s.claude)
             } else {
                 s.chatGPT = mac.status == .signIn ? false : (mac.account != nil || mac.status == .ready ? true : s.chatGPT)
             }
@@ -626,6 +637,8 @@ struct LiveConversation: View {
         a.connectCloud = { model.signInToCodex() }
         a.connectAntigravity = { model.signInToAntigravity() }
         a.signOutAntigravity = { host.signOutOfAntigravity() }
+        a.connectClaude = { model.signInToClaude() }
+        a.signOutClaude = { host.signOutOfClaude() }
         a.resume = { [weak model] savedLines in
             if useMac {
                 mac.resume(savedLines)
@@ -644,6 +657,8 @@ struct LiveConversation: View {
             a.fix = ("Sign in to ChatGPT", { model.signInToCodex() })
         } else if model.backendKind == .antigravity, model.antigravitySignIn == .required {
             a.fix = ("Sign in to Google Antigravity", { model.signInToAntigravity() })
+        } else if model.backendKind == .claude, model.claudeSignIn == .required {
+            a.fix = ("Sign in to Claude Code", { model.signInToClaude() })
         }
         a.stopBuild = { id in
             if mac.builds.contains(where: { $0.id == id }) { mac.stopBuild(id) }
@@ -654,6 +669,7 @@ struct LiveConversation: View {
             let kind = AgentModelChoices.pickActionBackend(for: id)
             model.setBackend(kind)
             if kind == .codex, model.codexSignIn.asksOnPick { model.signInToCodex() }
+            else if kind == .claude, model.claudeSignIn.asksOnPick { model.signInToClaude() }
             else if kind == .antigravity, model.antigravitySignIn.asksOnPick { model.signInToAntigravity() }
         }
         a.retryBuild = { id in
@@ -983,12 +999,16 @@ struct MacConversation: View {
         s.failures = chat.failures
         let activeCloud = chat.cloudProvider
         s.chatGPT = activeCloud == .codex ? (chat.status == .signIn ? false : (chat.status == .ready ? true : nil)) : nil
+        s.claude = activeCloud == .claude
+            ? (chat.status == .signIn ? false : (chat.status == .ready ? true : host.claudeSignIn.signedIn))
+            : host.claudeSignIn.signedIn
         s.antigravity = activeCloud == .antigravity
             ? (chat.status == .signIn ? false : (chat.status == .ready ? true : host.antigravitySignIn.signedIn))
             : host.antigravitySignIn.signedIn
-        // no phone: choose between ChatGPT and Google Antigravity on this Mac
+        // no phone: choose between ChatGPT, Claude Code, and Google Antigravity on this Mac
         s.models = [
             ModelChoice(id: "codex", name: "ChatGPT", line: "Answers on your ChatGPT plan.", selected: activeCloud == .codex),
+            ModelChoice(id: "claude", name: "Claude", line: "Answers on your Claude Code account.", selected: activeCloud == .claude),
             ModelChoice(id: "antigravity", name: "Antigravity", line: "Answers on your Google Antigravity account.", selected: activeCloud == .antigravity),
         ]
         let decision = chat.decision
@@ -1060,8 +1080,11 @@ struct MacConversation: View {
         a.signOut = { chat.signOut() }
         a.connectAntigravity = { host.signInToAntigravity() }
         a.signOutAntigravity = { host.signOutOfAntigravity() }
+        a.connectClaude = { host.signInToClaude() }
+        a.signOutClaude = { host.signOutOfClaude() }
         a.pickModel = { id in
             if id == "antigravity" { chat.setCloudProvider(.antigravity) }
+            else if id == "claude" || id == "claude-code" { chat.setCloudProvider(.claude) }
             else if id == "codex" || id == "chatgpt" { chat.setCloudProvider(.codex) }
         }
         a.accountName = chat.account
@@ -1101,6 +1124,11 @@ struct AddModelSheet: View {
                     Button("Cancel Antigravity sign-in", action: model.cancelAntigravitySignIn).buttonStyle(Pill())
                 } else if model.antigravitySignIn != .signedIn {
                     Button("Sign in to Antigravity", action: model.signInToAntigravity).buttonStyle(Pill())
+                }
+                if model.claudeSignIn == .inBrowser {
+                    Button("Cancel Claude sign-in", action: model.cancelClaudeSignIn).buttonStyle(Pill())
+                } else if model.claudeSignIn != .signedIn {
+                    Button("Sign in to Claude", action: model.signInToClaude).buttonStyle(Pill())
                 }
                 Spacer()
                 Button("Done", action: close).buttonStyle(Pill(kind: .dark)).keyboardShortcut(.cancelAction)

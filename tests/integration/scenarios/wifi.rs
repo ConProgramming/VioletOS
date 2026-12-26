@@ -830,6 +830,44 @@ fn failed_direct_switch_reports_the_error_while_the_old_link_is_active() {
 }
 
 #[test]
+fn the_joined_links_addresses_reach_settings_and_no_other_app() {
+    // Radio's answer as ip/client.c station_net_link and the access point's address fill it.
+    let lease: [u8; 19] = [24, 192, 168, 7, 23, 192, 168, 7, 1, 9, 9, 9, 9, 0x02, 0x1a, 0x2b, 0x3c, 0x4d, 0x5e];
+    let joined = Rc::new(std::cell::Cell::new(3u32));
+    let (radio, with_lease) = (joined.clone(), Rc::new(std::cell::Cell::new(true)));
+    let lease_now = with_lease.clone();
+    serve_through_runtime(move |m| match (m.op, m.key) {
+        (GET, PROFILE) if radio.get() != 0 && lease_now.get() => Message::result(radio.get()).with_arg(1).with_link(&lease, &[0xf0, 0x9f, 0xc2, 1, 2, 3], Link::mode_of(4, 1, 20)),
+        (GET, PROFILE) => Message::result(radio.get()).with_arg(1),
+        _ => Message::result(0),
+    });
+    let mut wifi = Wifi::default();
+    let settings = wifi.command(true, &mut "state".split_whitespace());
+    for field in ["connected=3", "ip=192.168.7.23/24", "router=192.168.7.1", "dns=9.9.9.9", "mac=02:1a:2b:3c:4d:5e", "ap=f0:9f:c2:01:02:03", "gen=4", "streams=1", "width=20"] {
+        assert!(settings.split_whitespace().any(|s| s == field), "{field} in {settings}");
+    }
+    // Any other app sees that the phone is connected, and none of the addresses.
+    let other = Wifi::default().command(false, &mut "state".split_whitespace());
+    assert!(other.contains("connected=3 "), "{other}");
+    for field in ["ip=", "router=", "dns=", "mac=", "ap=", "gen=", "streams=", "width="] {
+        assert!(!other.split_whitespace().any(|s| s.starts_with(field)), "{field} in {other}");
+    }
+    // A Radio that reports none (before the lease, or one that does not know them): no fields, not zeros.
+    with_lease.set(false);
+    let bare = Wifi::default().command(true, &mut "state".split_whitespace());
+    assert!(bare.contains("connected=3 ") && !bare.contains(" ip=") && !bare.contains(" mac="), "{bare}");
+    // A field Radio leaves at zero is left out on its own (the G Play's Radio does not give the access point's).
+    with_lease.set(true);
+    let partial = Message::result(3).with_link(&lease, &[0; 6], Link::mode_of(LINK_LEGACY, 0, 0)).link().unwrap();
+    assert_eq!((partial.ap, partial.mode[0], partial.streams_and_mhz()), ([0; 6], LINK_LEGACY, (0, 0)));
+    assert_eq!(Link { mode: Link::mode_of(5, 2, 80), ..partial }.streams_and_mhz(), (2, 80));
+    // Not connected: nothing is kept from the last link.
+    joined.set(0);
+    let left = Wifi::default().command(true, &mut "state".split_whitespace());
+    assert!(left.contains("connected=0 ") && !left.contains(" ip="), "{left}");
+}
+
+#[test]
 fn settings_hands_radio_the_credential_in_pieces_before_the_join() {
     let radio = fake_radio(vec![(7, b"Office", SCAN_EAP)]);
     let mut wifi = Wifi::default();

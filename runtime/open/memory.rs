@@ -897,6 +897,24 @@ impl Shm {
     pub fn new() -> Result<Shm, i32> {
         Shm::made_by(None)
     }
+    /// Keep a file whose name is about to disappear. Prepare the complete
+    /// object first, using one window of temporary memory. On any failure
+    /// Drop releases the pages and the caller keeps the original name.
+    pub fn preserve(size: u64, mut read: impl FnMut(u64, usize) -> Option<Vec<u8>>) -> Result<Shm, i32> {
+        let shm = Self::new()?;
+        shm.resize(size)?;
+        let mut at = 0;
+        while at < size {
+            let want = (size - at).min(proto::WINDOW as u64) as usize;
+            let bytes = read(at, want).filter(|b| b.len() == want).ok_or(super::syscall::EIO)?;
+            // Unallocated pages already read as zero.
+            if bytes.iter().any(|&b| b != 0) {
+                shm.write(at, &bytes)?;
+            }
+            at += want as u64;
+        }
+        Ok(shm)
+    }
     /// One app `slot` makes (memfd_create): its pages count in that app's
     /// family, under the same cap as the rest of its memory.
     pub fn made_by(slot: Option<usize>) -> Result<Shm, i32> {

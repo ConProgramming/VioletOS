@@ -74,10 +74,13 @@ pub fn diag() -> String {
 pub struct Port;
 impl writeback::Port for Port {
     fn call(&mut self, r: &writeback::proto::Req, path: &[u8], data: &[u8]) -> writeback::Reply {
+        self.call_full(r, path, b"", b"", data)
+    }
+    fn call_full(&mut self, r: &writeback::proto::Req, path: &[u8], path2: &[u8], who: &[u8], data: &[u8]) -> writeback::Reply {
         STORAGE.with(|s| {
             let mut s = s.borrow_mut();
             let Some(st) = s.as_mut() else { return writeback::Reply { status: writeback::ENXIO, epoch: 0, value: 0, more: false } };
-            let n = writeback::proto::encode(&mut st.win, r, path, b"", b"", data).unwrap();
+            let Some(n) = writeback::proto::encode(&mut st.win, r, path, path2, who, data) else { return writeback::Reply { status: -36, epoch: 0, value: 0, more: false } };
             let now = clock::now_ns() / 1_000_000_000;
             // storage.rs: the Open Runtime's requests come with Runtime's
             // badge, and mount.rs refuses it the passcode's (DENIED).

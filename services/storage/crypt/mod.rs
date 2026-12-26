@@ -45,9 +45,7 @@ pub const DATA_BATCH: usize = 32 * SECTOR;
 
 /// On target the scratch buffer is DATA_BATCH bytes of zeroed private RAM
 /// the supervisor maps at this address for Storage alone (supervisor.c
-/// STORAGE_SCRATCH). A static would still be in the package: a component's
-/// image runs to the end of its .bss, and all of them share one catalog of
-/// limited size (package_format.FACTORY_LIMIT).
+/// STORAGE_SCRATCH).
 #[cfg(target_os = "none")]
 const SCRATCH: *mut u8 = 0x0280_0000 as *mut u8;
 #[cfg(target_os = "none")]

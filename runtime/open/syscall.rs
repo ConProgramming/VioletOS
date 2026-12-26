@@ -310,7 +310,7 @@ impl Runtime {
         let vfork_child = app.threads.get(slot).is_some_and(|t| t.sig.vfork.is_some());
         let outcome = match outcome {
             // A vfork child's descriptors are only its own while it calls: it may not wait on one.
-            Block(w, _) if vfork_child && !matches!(w, Wait::Sleep | Wait::Yield | Wait::Futex { .. } | Wait::Signal | Wait::Frozen | Wait::Sync { .. }) => Done(EAGAIN),
+            Block(w, _) if vfork_child && !matches!(w, Wait::Sleep | Wait::Yield | Wait::Futex { .. } | Wait::Signal | Wait::Frozen | Wait::Sync { .. } | Wait::File { .. }) => Done(EAGAIN),
             o => o,
         };
         match outcome {
@@ -648,6 +648,9 @@ impl Runtime {
                 if !app.space.room(v[0], end, 0) {
                     return Done(ENOMEM);
                 }
+                #[cfg(target_arch = "aarch64")]
+                self.sync_shared(i, v[0], end, true);
+                let app = self.apps[i].as_mut().unwrap();
                 app.space.remove(&mut self.k, &mut self.pool, v[0], end);
                 Done(0)
             }
@@ -691,7 +694,16 @@ impl Runtime {
                 }
                 Done(0)
             }
-            144 | 150 | 151 | 152 | 153 | 390 => Done(0),
+            // msync: what the app wrote into a shared mapping of a /data file
+            // goes to the file (and fsync makes it durable, as for write()).
+            #[cfg(target_arch = "aarch64")]
+            144 => {
+                let Some(end) = round_up(v[1], 4096).and_then(|l| v[0].checked_add(l)) else { return Done(ENOMEM) };
+                Done(self.sync_shared(i, v[0], end, false))
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            144 => Done(0),
+            150 | 151 | 152 | 153 | 390 => Done(0),
             219 => Done(ENOSYS),
             0xf0002 => {
                 let app = self.apps[i].as_mut().unwrap();
@@ -810,8 +822,14 @@ impl Runtime {
                 }
                 Done(0)
             }
-            3 => self.read(i, a[0] as i32, v[1], a[2]),
+            3 => {
+                #[cfg(target_arch = "aarch64")]
+                if let Some(o) = self.stored_io(i, a[0] as i32, v[1], a[2], false, None) { return o; }
+                self.read(i, a[0] as i32, v[1], a[2])
+            }
             4 => {
+                #[cfg(target_arch = "aarch64")]
+                if let Some(o) = self.stored_io(i, a[0] as i32, v[1], a[2], true, None) { return o; }
                 let r = self.write(i, a[0] as i32, v[1], a[2], None);
                 let blocking_audio = r == EAGAIN && self.file(i, a[0] as i32).map_or(false, |f| {
                     let f = f.borrow();
@@ -896,6 +914,8 @@ impl Runtime {
             }
             180 | 181 => {
                 let offset = u64::from(a[4]) | u64::from(a[5]) << 32;
+                #[cfg(target_arch = "aarch64")]
+                if let Some(o) = self.stored_io(i, a[0] as i32, v[1], a[2], n == 181, Some(offset)) { return o; }
                 let Some(f) = self.file(i, a[0] as i32) else { return Done(EBADF) };
                 // A socket has no offset, as on Linux (and pwrite is not a way around send).
                 if matches!(f.borrow().kind, Kind::Tcp { .. } | Kind::Udp { .. }) { return Done(ESPIPE); }
@@ -919,8 +939,10 @@ impl Runtime {
                 let size = {
                     let f = f.borrow();
                     match &f.kind {
+                        #[cfg(target_arch = "aarch64")]
+                        Kind::File { .. } if f.handle().is_some() => super::data::hstat(f.handle().unwrap_or(0)).map_or(0, |s| s.size) as i64,
                         Kind::File { path } => self.fs.stat_as(&self.who(i, path), path).map_or(0, |s| s.size) as i64,
-                        Kind::MemFd { shm, .. } => shm.size() as i64,
+                        Kind::MemFd { shm, .. } | Kind::Detached { shm, .. } => shm.size() as i64,
                         Kind::Dir { .. } => 0,
                         _ => return Done(ESPIPE),
                     }
@@ -1063,10 +1085,13 @@ impl Runtime {
                 if let Some(o) = self.gate_change(i, &p) { return o; } // Violet Shield
                 if let Err(e) = self.path_allowed(i, &p, true) { return Done(e); } // policy (manifest.rs)
                 let who = self.who(i, &p);
-                let kept = if dir { None } else { self.keep_open(i, &p) };
+                let kept = match self.keep_open(i, &p, dir) {
+                    Ok(k) => k,
+                    Err(e) => return Done(e),
+                };
                 Done(match self.fs.unlink_as(&who, &p, dir) {
                     Ok(()) => {
-                        if let Some(k) = kept { self.detach(k); }
+                        if let Some(k) = kept { k.detach(); }
                         0
                     }
                     Err(e) => e,
@@ -1080,10 +1105,13 @@ impl Runtime {
                 if let Some(o) = self.gate_rename(i, &from, &to) { return o; }
                 if let Err(e) = self.path_allowed(i, &from, true).and(self.path_allowed(i, &to, true)) { return Done(e); } // policy
                 let who = self.who(i, if from.starts_with(super::data::DIR) { &from } else { &to });
-                let kept = if from == to { None } else { self.keep_open(i, &to) };
+                let kept = match self.keep_open(i, &to, from == to) {
+                    Ok(k) => k,
+                    Err(e) => return Done(e),
+                };
                 Done(match self.fs.rename_as(&who, &from, &to) {
                     Ok(()) => {
-                        if let Some(k) = kept { self.detach(k); }
+                        if let Some(k) = kept { k.detach(); }
                         self.retarget(&from, &to);
                         0
                     }
@@ -1112,6 +1140,10 @@ impl Runtime {
                     let f = f.borrow();
                     match &f.kind {
                         Kind::File { path } => path.clone(),
+                        Kind::Detached { shm, .. } => {
+                            if !super::shield::fd_writes(f.flags) { return Done(EBADF); }
+                            return Done(shm.resize(len).err().unwrap_or(0));
+                        }
                         Kind::MemFd { shm, seals } => {
                             let s = *seals.borrow();
                             let cur = shm.size();
@@ -1135,8 +1167,31 @@ impl Runtime {
                     if let Some(e) = self.fd_write_error(i, &path, flags) { return Done(e); }
                 }
                 let now = (self.clock(0) / 1_000_000_000) as u32;
+                // An open /data file is resized as the file it is (Storage's
+                // handle), not as whatever its path names now.
+                #[cfg(target_arch = "aarch64")]
+                if matches!(n, 93 | 194) {
+                    if let Some(h) = self.file(i, a[0] as i32).and_then(|f| f.borrow().handle()) {
+                        // (Its size is Storage's to bound: the volume and the owner's quota.)
+                        let r = super::data::hresize(h, len, now);
+                        if r.is_ok() {
+                            self.fs.note_mutation(&path);
+                            if let Some(s) = super::data::hstat(h) {
+                                self.file_cut(s.inode, len);
+                            }
+                        }
+                        return Done(r.err().unwrap_or(0));
+                    }
+                }
                 let who = self.who(i, &path);
-                Done(self.fs.resize_as(&who, &path, len, now).err().unwrap_or(0))
+                let r = self.fs.resize_as(&who, &path, len, now);
+                #[cfg(target_arch = "aarch64")]
+                if r.is_ok() {
+                    if let Some(s) = self.fs.stat_as(&who, &path) {
+                        self.file_cut(s.inode, len);
+                    }
+                }
+                Done(r.err().unwrap_or(0))
             }
             // fsync, fdatasync, sync: /data is written back before they return
             // 0, and they say so when it could not be (data::fsync). fsync
@@ -1655,6 +1710,29 @@ impl Runtime {
                         if existing.is_none() && flags & O_CREAT == 0 {
                             return Done(ENOENT);
                         }
+                        // A file under /data that is an app's: Storage opens
+                        // it, and the description holds its handle from here
+                        // on (an unlink or a rename over it leaves it whole).
+                        #[cfg(target_arch = "aarch64")]
+                        if super::vfs::bridged(&path) {
+                            use super::data::proto::{OPEN_EMPTY, OPEN_MAKE, OPEN_NEW, OPEN_READ, OPEN_WRITE};
+                            let bit = |on: bool, b: u32| if on { b } else { 0 };
+                            let bits = bit(flags & O_CREAT != 0, OPEN_MAKE) | bit(flags & O_TRUNC != 0, OPEN_EMPTY) | bit(flags & O_CREAT != 0 && flags & O_EXCL != 0, OPEN_NEW)
+                                | bit(super::shield::fd_reads(flags), OPEN_READ) | bit(super::shield::fd_writes(flags), OPEN_WRITE);
+                            match super::data::open(&self.who(i, &path), &path, bits, now) {
+                                Ok(super::data::Opened::Here) => {}
+                                Ok(super::data::Opened::Stored(h, stat)) => {
+                                    if flags & O_TRUNC != 0 {
+                                        self.fs.note_mutation(&path);
+                                        self.file_cut(stat.inode, 0);
+                                    }
+                                    let mut file = OpenFile::new(Kind::File { path }, flags);
+                                    file.stored = Some(super::device::Stored(h));
+                                    return Done(self.install(i, file, 0));
+                                }
+                                Err(e) => return Done(e),
+                            }
+                        }
                         if wants_write || existing.is_none() {
                             let who = self.who(i, &path);
                             if !self.fs.create_as(&who, &path, flags & O_CREAT != 0, flags & O_TRUNC != 0, now) {
@@ -1694,6 +1772,39 @@ impl Runtime {
             _ if path == "/proc/sys/vm/overcommit_memory" => Some(String::from("0\n")),
             _ => None,
         }
+    }
+
+    /// read, write, pread or pwrite of a /data file Storage holds open: the
+    /// thread waits (Wait::File) while Storage reads or writes, and the loop
+    /// serves every other call meanwhile. None: not such a file, or nothing
+    /// to wait for (the call goes its usual way).
+    #[cfg(target_arch = "aarch64")]
+    fn stored_io(&mut self, i: usize, fd: i32, buf: Va, len: u32, write: bool, at: Option<u64>) -> Option<Outcome> {
+        let f = self.file(i, fd)?;
+        let (h, flags, offset, path) = {
+            let f = f.borrow();
+            (f.handle()?, f.flags, f.offset, f.kind.clone_path()?)
+        };
+        if len == 0 {
+            return None;
+        }
+        let len = len.min(super::device::RW_SLICE);
+        let pid = self.apps[i].as_ref()?.pid;
+        let job = if write {
+            if let Some(e) = self.fd_write_error(i, &path, flags) { return Some(Done(e)); }
+            let Some(data) = self.rd(i, buf, len as usize) else {
+                let readable = self.apps[i].as_ref().map_or(false, |a| super::vma::permits(&a.space.vmas, buf, len as usize, 7));
+                return Some(Done(if readable { ENOMEM } else { EFAULT }));
+            };
+            let now = (self.clock(0) / 1_000_000_000) as u32;
+            let at = at.unwrap_or(offset);
+            super::data::Job::Write { h, at, append: flags & O_APPEND != 0, data, done: 0, end: at, now }
+        } else {
+            // Violet Shield judged a write-only open as a write only: it cannot read.
+            if !super::shield::fd_reads(flags) { return Some(Done(EBADF)); }
+            super::data::Job::Read { h, at: at.unwrap_or(offset), len: len as usize, out: Vec::new() }
+        };
+        Some(Block(Wait::File { job: super::data::submit(pid, job), fd, buf, moves: at.is_none() }, None))
     }
 
     fn read(&mut self, i: usize, fd: i32, buf: Va, len: u32) -> Outcome {
@@ -1813,16 +1924,32 @@ impl Runtime {
                 if let Some(e) = self.fd_write_error(i, &path, flags) { return e; }
                 let now = (self.clock(0) / 1_000_000_000) as u32;
                 let who = self.who(i, &path);
+                #[cfg(target_arch = "aarch64")]
+                let stored = f.handle().map(|h| {
+                    // (Its size is Storage's to bound: the volume and the owner's quota.)
+                    let w = super::data::hwrite(h, at.unwrap_or(f.offset), flags & O_APPEND != 0, &data, now);
+                    if w.as_ref().is_ok_and(|w| w.count > 0) {
+                        self.fs.note_mutation(&path);
+                    }
+                    w
+                });
+                #[cfg(not(target_arch = "aarch64"))]
+                let stored: Option<Result<super::fileops::Written, i32>> = None;
                 // The offset is the app's: bounded and fallible (vma.rs
                 // `resize_file`), never a wrap or an abort.
-                let end = match self.fs.write_as(&who, &path, at.unwrap_or(f.offset), flags & O_APPEND != 0, &data, now) {
-                    Ok(end) => end,
+                let written = match stored.unwrap_or_else(|| self.fs.write_as(&who, &path, at.unwrap_or(f.offset), flags & O_APPEND != 0, &data, now)) {
+                    Ok(w) => w,
                     Err(e) => return e,
                 };
-                if at.is_none() {
-                    f.offset = end;
+                if at.is_none() && written.count > 0 {
+                    f.offset = written.end;
                 }
-                len as i32
+                #[cfg(target_arch = "aarch64")]
+                if let Some(h) = f.handle().filter(|_| written.count > 0) {
+                    drop(f);
+                    self.file_written(h, written.end - written.count as u64, &data[..written.count]);
+                }
+                written.count as i32
             }
             Kind::Screen => {
                 if data.len() < 24 {
@@ -1862,10 +1989,17 @@ impl Runtime {
                 }
                 len as i32
             }
-            Kind::MemFd { shm, seals } => {
-                let (shm, s) = (shm.clone(), *seals.borrow());
+            Kind::MemFd { .. } | Kind::Detached { .. } => {
+                let (shm, s) = match &f.kind {
+                    Kind::MemFd { shm, seals } => (shm.clone(), *seals.borrow()),
+                    Kind::Detached { shm, .. } if super::shield::fd_writes(flags) => (shm.clone(), 0),
+                    _ => return EBADF,
+                };
                 if s & 8 != 0 {
                     return EPERM;
+                }
+                if data.is_empty() {
+                    return 0;
                 }
                 let start = if flags & O_APPEND != 0 { shm.size() } else { at.unwrap_or(f.offset) };
                 let end = start.saturating_add(data.len() as u64);
@@ -1963,6 +2097,11 @@ impl Runtime {
         };
         if let Some(client) = gpu_client {
             return Done(client.borrow_mut().ioctl(self, i, cmd, ptr));
+        }
+        #[cfg(target_os = "none")]
+        if matches!(cmd, 0x56b0..=0x56b3) {
+            if !matches!(f.borrow().kind, Kind::Sys { .. }) { return Done(ENOTTY); }
+            return Done(self.credential_ioctl(i, cmd, ptr));
         }
         let is_screen = matches!(f.borrow().kind, Kind::Screen);
         match cmd {
@@ -2074,6 +2213,12 @@ impl Runtime {
         if jit {
             let app = self.apps[i].as_ref().unwrap();
             crate::log!("jit: {} (pid {}) maps {} KiB of code memory", app.name, app.pid, len >> 10);
+        }
+        // A mapping placed over a shared file mapping ends that one: its
+        // bytes go to the file first.
+        #[cfg(target_arch = "aarch64")]
+        if fixed && flags & MAP_FIXED_NOREPLACE == 0 && addr & 0xfff == 0 {
+            self.sync_shared(i, addr, addr.saturating_add(len), true);
         }
         let app = self.apps[i].as_mut().unwrap();
         // A hint is taken above the low addresses (above 4 GiB for a 64-bit app,
@@ -2193,6 +2338,42 @@ impl Runtime {
                 self.apps[i].as_mut().unwrap().space.back(start, start + len, object, page);
                 return address_answer(start);
             }
+            // A /data file Storage holds open: read in a megabyte at a time
+            // (it may be larger than the runtime's heap). A writable shared
+            // mapping of it is written back (`sync_shared`).
+            #[cfg(target_arch = "aarch64")]
+            if let Some(h) = f.borrow().handle() {
+                if !super::shield::fd_reads(f.borrow().flags) { return Done(EACCES); }
+                let total = usize::try_from(len).unwrap_or(usize::MAX);
+                let mut done = 0;
+                while done < total {
+                    let want = (total - done).min(1 << 20);
+                    let Ok(piece) = super::data::hread(h, u64::from(offset) + done as u64, want) else { break };
+                    if piece.is_empty() {
+                        break; // past the file's end: zero pages
+                    }
+                    let at = start + done as Va;
+                    let mut ok = self.apps[i].as_mut().unwrap().space.poke(&mut self.k, &mut self.pool, at, &piece);
+                    while !ok && self.foreground == Some(i) && self.pool.available() == 0 && self.reclaim(None) {
+                        ok = self.apps[i].as_mut().unwrap().space.poke(&mut self.k, &mut self.pool, at, &piece);
+                    }
+                    if !ok {
+                        self.apps[i].as_mut().unwrap().space.remove(&mut self.k, &mut self.pool, start, start + len);
+                        return Done(ENOMEM);
+                    }
+                    done += piece.len();
+                    if piece.len() < want {
+                        break;
+                    }
+                }
+                if flags & MAP_SHARED != 0 {
+                    if let Some(s) = super::data::hstat(h) {
+                        let map = super::mapsync::Map { start, end: start + len, ino: s.inode, handle: h, offset: u64::from(offset), writes: super::shield::fd_writes(f.borrow().flags) };
+                        self.apps[i].as_mut().unwrap().shared_files.push(super::SharedFile { map, file: f.clone() });
+                    }
+                }
+                return address_answer(start);
+            }
             let data = match &f.borrow().kind {
                 Kind::File { path } => {
                     // A mapping reads the file: not through a write-only descriptor (as on Linux).
@@ -2201,7 +2382,8 @@ impl Runtime {
                     let who = self.who(i, &path);
                     self.fs.read_at_as(&who, &path, offset as u64, usize::try_from(len).unwrap_or(usize::MAX))
                 }
-                Kind::MemFd { shm, .. } => Some(shm.read(u64::from(offset), usize::try_from(len).unwrap_or(usize::MAX))),
+                Kind::Detached { .. } if !super::shield::fd_reads(f.borrow().flags) => return Done(EACCES),
+                Kind::Detached { shm, .. } | Kind::MemFd { shm, .. } => Some(shm.read(u64::from(offset), usize::try_from(len).unwrap_or(usize::MAX))),
                 _ => return Done(ENODEV),
             };
             // Shared mappings of other files are not written back.
@@ -2259,11 +2441,74 @@ impl Runtime {
     /// mimalloc copy instead. An old range that is not all mapped is EFAULT,
     /// which musl's pthread_getattr_np relies on to find the main thread's
     /// stack (AK::StackInfo): it probes downwards while the answer is ENOMEM.
+    /// msync, munmap, execve and the end of a process: what the app wrote
+    /// into its shared mappings of /data files in [from, to) goes to the
+    /// files and to their other mappings (mapsync.rs `sync`). `gone`: the
+    /// mappings in the range end with it. 0, or EIO if Storage refused a
+    /// write (the owner's quota, a full volume).
+    #[cfg(target_arch = "aarch64")]
+    pub(super) fn sync_shared(&mut self, i: usize, from: Va, to: Va, gone: bool) -> i32 {
+        if !self.apps[i].as_ref().is_some_and(|a| a.shared_files.iter().any(|m| m.map.start < to && from < m.map.end)) {
+            return 0;
+        }
+        let maps = self.shared_maps();
+        let now = (self.clock(0) / 1_000_000_000) as u32;
+        let mut store = StoredFiles { now, wrote: false };
+        let ok = super::mapsync::sync(&maps, i, from, to, super::data::proto::DATA_MAX, &mut AppMemory(self), &mut store);
+        if store.wrote {
+            let paths: Vec<String> = self.apps[i].as_ref().map_or(Vec::new(), |a| a.shared_files.iter().filter_map(|m| m.file.borrow().kind.clone_path()).collect());
+            for path in paths {
+                self.fs.note_mutation(&path);
+            }
+        }
+        if gone {
+            if let Some(a) = self.apps[i].as_mut() {
+                // (Each piece left of a mapping keeps its file open.)
+                let mut left: Vec<super::mapsync::Map> = a.shared_files.iter().map(|m| m.map).collect();
+                super::mapsync::unmap(&mut left, from, to);
+                let old = core::mem::take(&mut a.shared_files);
+                a.shared_files = left.into_iter().filter_map(|map| old.iter().find(|o| o.map.handle == map.handle).map(|o| super::SharedFile { map, file: o.file.clone() })).collect();
+            }
+        }
+        if ok { 0 } else { EIO }
+    }
+    /// Every process's shared mappings of /data files, by app slot.
+    #[cfg(target_arch = "aarch64")]
+    fn shared_maps(&self) -> Vec<(usize, super::mapsync::Map)> {
+        self.apps.iter().enumerate().filter_map(|(i, a)| a.as_ref().map(|a| (i, a))).flat_map(|(i, a)| a.shared_files.iter().map(move |m| (i, m.map))).collect()
+    }
+    /// `data` was written at `at` of the file open as `h`: its shared
+    /// mappings have it too (mapsync.rs rule 1).
+    #[cfg(target_arch = "aarch64")]
+    pub(super) fn file_written(&mut self, h: u64, at: u64, data: &[u8]) {
+        let maps = self.shared_maps();
+        if maps.is_empty() || data.is_empty() {
+            return;
+        }
+        if let Some(s) = super::data::hstat(h) {
+            super::mapsync::written(&maps, None, s.inode, at, data, &mut AppMemory(self));
+        }
+    }
+    /// File `ino` was cut to `size`: its shared mappings end there too.
+    #[cfg(target_arch = "aarch64")]
+    pub(super) fn file_cut(&mut self, ino: u64, size: u64) {
+        let maps = self.shared_maps();
+        if !maps.is_empty() {
+            super::mapsync::cut(&maps, ino, size, &mut AppMemory(self));
+        }
+    }
+
     fn mremap(&mut self, i: usize, old: Va, old_len: Va, new_len: Va, flags: u32) -> Outcome {
         if old & 0xfff != 0 || new_len == 0 || flags & !7 != 0 || (flags & 6 != 0 && flags & 1 == 0) {
             return Done(EINVAL);
         }
         let (Some(ol), Some(nl)) = (round_up(old_len, 4096), round_up(new_len, 4096)) else { return Done(EINVAL) };
+        // A shared file mapping that is resized is written back and followed
+        // no further: map the file again for the new range to be the file's.
+        #[cfg(target_arch = "aarch64")]
+        if self.apps[i].as_ref().is_some_and(|a| a.shared_files.iter().any(|m| m.map.start < old.saturating_add(ol) && old < m.map.end)) {
+            self.sync_shared(i, old, old.saturating_add(ol), true);
+        }
         let app = self.apps[i].as_mut().unwrap();
         let Some(old_end) = old.checked_add(ol) else { return Done(EFAULT) };
         if ol == 0 || !super::vma::permits(&app.space.vmas, old, ol as usize, super::vma::ANY) {
@@ -2335,7 +2580,10 @@ impl Runtime {
     fn fstat(&mut self, i: usize, fd: i32, buf: Va) -> i32 {
         let Some(f) = self.file(i, fd) else { return EBADF };
         let st = match &f.borrow().kind {
+            #[cfg(target_arch = "aarch64")]
+            Kind::File { .. } if f.borrow().handle().is_some() => super::data::hstat(f.borrow().handle().unwrap_or(0)),
             Kind::File { path } | Kind::Dir { path, .. } => self.fs.stat_as(&self.who(i, path), path),
+            Kind::Detached { shm, stat } => Some(fs::Stat { size: shm.size(), ..*stat }),
             Kind::MemFd { shm, .. } => Some(fs::Stat { mode: fs::S_IFREG | 0o600, size: shm.size(), mtime: 0, inode: fd as u64 + 1 }),
             // Sockets and pipes say what they are, as on Linux: a helper that
             // takes over a descriptor (Ladybird's take_over_socket_from_system_server)
@@ -2521,71 +2769,58 @@ fn ctx_of(r: &sys::Regs) -> signal::Context {
 
 /// Open files whose name an unlink or rename is about to take, with what
 /// they hold (`Runtime::keep_open`).
-pub(super) struct Kept {
+struct Kept {
     files: Vec<FileRef>,
-    data: Vec<u8>,
+    shm: Rc<super::memory::Shm>,
+    stat: fs::Stat,
+}
+impl Kept {
+    /// Nothing fallible remains after the namespace operation succeeds.
+    fn detach(self) {
+        for f in self.files {
+            f.borrow_mut().kind = Kind::Detached { shm: self.shm.clone(), stat: self.stat };
+        }
+    }
 }
 
 impl Runtime {
-    /// Every open file (each shared description once) named `path`.
-    fn open_as(&self, path: &str) -> Vec<FileRef> {
-        let mut out: Vec<FileRef> = Vec::new();
-        for app in self.apps.iter().flatten() {
-            for f in app.fds.iter().flatten() {
-                if matches!(&f.borrow().kind, Kind::File { path: p } if p == path) && !out.iter().any(|o| Rc::ptr_eq(o, f)) {
-                    out.push(f.clone());
-                }
-            }
-        }
-        out
+    /// Include the descriptor tables temporarily saved during vfork.
+    fn open_descriptions(&self) -> impl Iterator<Item = &FileRef> {
+        self.apps.iter().flatten().flat_map(|app| {
+            let saved = app.threads.iter().filter_map(|t| t.sig.vfork.as_ref()).flat_map(|v| v.fds.iter());
+            app.fds.iter().chain(saved).flatten()
+        })
     }
 
-    /// Before `path` loses its name (unlink, or a rename over it): if it is
-    /// open, its contents, so the open files keep them as Linux keeps an
-    /// unlinked inode (`detach`). A cache that renames a finished entry over
-    /// a name another writer still has open, or SQLite's journals, rely on it.
-    fn keep_open(&self, i: usize, path: &str) -> Option<Kept> {
-        let files = self.open_as(path);
+    /// Before unlink or replacement, prepare one object for all open
+    /// descriptions. A failed read or allocation must leave the name intact.
+    fn keep_open(&self, i: usize, path: &str, skip: bool) -> Result<Option<Kept>, i32> {
+        if skip {
+            return Ok(None);
+        }
+        let mut files = Vec::new();
+        for f in self.open_descriptions() {
+            // (A file Storage holds open stays whole there: nothing to keep.)
+            if f.borrow().stored.is_none() && matches!(&f.borrow().kind, Kind::File { path: p } if p == path) && !files.iter().any(|o| Rc::ptr_eq(o, f)) {
+                files.push(f.clone());
+            }
+        }
         if files.is_empty() {
-            return None;
+            return Ok(None);
         }
         let who = self.who(i, path);
-        let size = self.fs.stat_as(&who, path)?.size.min(super::vma::FILE_MAX);
-        let mut data = Vec::new();
-        while (data.len() as u64) < size {
-            let c = self.fs.read_at_as(&who, path, data.len() as u64, (size - data.len() as u64).min(u64::from(super::device::RW_SLICE)) as usize)?;
-            if c.is_empty() {
-                break;
-            }
-            data.extend_from_slice(&c);
-        }
-        Some(Kept { files, data })
+        let stat = self.fs.stat_as(&who, path).ok_or(EIO)?;
+        let shm = super::memory::Shm::preserve(stat.size, |at, len| self.fs.read_at_as(&who, path, at, len))?;
+        Ok(Some(Kept { files, shm: Rc::new(shm), stat }))
     }
 
-    /// The name is gone: the open files become anonymous ones (memfd) with
-    /// the contents they had, so reads, writes and fstat go on working. If
-    /// no memory is left for that, they stay as they were (EIO later).
-    fn detach(&mut self, k: Kept) {
-        let Ok(shm) = super::memory::Shm::new() else { return };
-        if !k.data.is_empty() && shm.write(0, &k.data).is_err() {
-            return;
-        }
-        let shm = Rc::new(shm);
-        for f in k.files {
-            f.borrow_mut().kind = Kind::MemFd { shm: shm.clone(), seals: Rc::new(RefCell::new(0)) };
-        }
-    }
-
-    /// After a rename the open files follow their file: `from`, or anything
-    /// under it when it was a directory, is now under `to`.
-    fn retarget(&mut self, from: &str, to: &str) {
-        for app in self.apps.iter().flatten() {
-            for f in app.fds.iter().flatten() {
-                let mut f = f.borrow_mut();
-                if let Kind::File { path } | Kind::Dir { path, .. } = &mut f.kind {
-                    if let Some(p) = fs::Fs::renamed_path(path, from, to) {
-                        *path = p;
-                    }
+    /// The source's open files follow their name after a successful rename.
+    fn retarget(&self, from: &str, to: &str) {
+        for f in self.open_descriptions() {
+            let mut f = f.borrow_mut();
+            if let Kind::File { path } | Kind::Dir { path, .. } = &mut f.kind {
+                if let Some(p) = fs::Fs::renamed_path(path, from, to) {
+                    *path = p;
                 }
             }
         }
@@ -3010,7 +3245,7 @@ impl Runtime {
     /// connect under way, a vfork parent).
     fn interruptible(&self, i: usize, slot: usize, w: &Wait) -> bool {
         let vfork_parent = self.apps[i].as_ref().is_some_and(|a| matches!(a.threads[slot].sig.waiting, signal::WaitFor::Vfork { .. }));
-        !vfork_parent && !matches!(w, Wait::Frozen | Wait::Held { .. } | Wait::Present { .. } | Wait::Connect { .. } | Wait::Sync { .. } | Wait::Page | Wait::Yield)
+        !vfork_parent && !matches!(w, Wait::Frozen | Wait::Held { .. } | Wait::Present { .. } | Wait::Connect { .. } | Wait::Sync { .. } | Wait::File { .. } | Wait::Page | Wait::Yield)
     }
 
     /// Resume a stopped thread at `ctx`, through the handler of the next
@@ -3761,7 +3996,10 @@ impl Runtime {
         let pid = self.next_pid_bump();
         let p = self.apps[i].as_ref().unwrap();
         let sig = p.sig.fork_copy(p.pid);
-        self.apps[j] = Some(self.child_app(i, pid, space, cnode, sig));
+        let mut child = self.child_app(i, pid, space, cnode, sig);
+        // (Its memory is a copy of the parent's, mappings of files included.)
+        child.shared_files = p.shared_files.clone();
+        self.apps[j] = Some(child);
         #[cfg(target_arch = "aarch64")]
         let started = self.spawn64(j, pid, start);
         #[cfg(not(target_arch = "aarch64"))]
@@ -3826,7 +4064,8 @@ impl Runtime {
         Done(0)
     }
 
-    /// A new app, as app `p` is (program, descriptors, owner), with no threads.
+    /// A new app, as app `p` is (program, descriptors, owner), with no threads
+    /// and none of its shared file mappings (fork copies them with the memory).
     fn child_app(&self, p: usize, pid: u32, space: super::procmgr::Space, cnode: u32, sig: signal::Proc<CloseOnExec>) -> super::App {
         let p = self.apps[p].as_ref().unwrap();
         super::App {
@@ -3837,6 +4076,7 @@ impl Runtime {
             cnode,
             threads: Vec::new(),
             fds: p.fds.clone(),
+            shared_files: Vec::new(),
             cwd: p.cwd.clone(),
             events: Default::default(),
             surface: None,
@@ -4375,6 +4615,9 @@ impl Runtime {
         let Some(app) = self.apps[i].as_mut() else { return Gone };
         let t = &mut app.threads[slot];
         let (blocked, pending) = (t.sig.blocked, core::mem::take(&mut t.sig.pending));
+        // Its memory goes: what it wrote into shared file mappings is the files'.
+        #[cfg(target_arch = "aarch64")]
+        self.sync_shared(i, 0, Va::MAX, true);
         let mut app = self.retire(i);
         let pid = app.pid;
         self.app_api.remove(pid);
@@ -4442,4 +4685,41 @@ fn app_digest(rt: &Runtime, j: usize) -> [u8; 32] {
 /// Bytes of the app ABI's struct rusage (AArch32 72, AArch64 144).
 pub fn rusage_bytes() -> usize {
     if super::vma::WIDE { super::arch::compat::RUSAGE64 } else { super::arch::compat::RUSAGE32 }
+}
+
+/// mapsync.rs's edges in the runtime: the apps' memory by app slot, and the
+/// files by Storage's handle.
+#[cfg(target_arch = "aarch64")]
+struct AppMemory<'a>(&'a mut Runtime);
+#[cfg(target_arch = "aarch64")]
+impl super::mapsync::Mem for AppMemory<'_> {
+    fn read(&mut self, who: usize, va: Va, len: usize) -> Option<Vec<u8>> {
+        self.0.rd(who, va, len)
+    }
+    fn write(&mut self, who: usize, va: Va, data: &[u8]) {
+        let rt = &mut *self.0;
+        // Only into what is still mapped there; the runtime writes it,
+        // whatever the mapping's protection.
+        if let Some(app) = rt.apps[who].as_mut().filter(|a| super::vma::permits(&a.space.vmas, va, data.len(), super::vma::ANY)) {
+            app.space.poke(&mut rt.k, &mut rt.pool, va, data);
+        }
+    }
+}
+#[cfg(target_arch = "aarch64")]
+struct StoredFiles {
+    now: u32,
+    wrote: bool,
+}
+#[cfg(target_arch = "aarch64")]
+impl super::mapsync::Store for StoredFiles {
+    fn size(&mut self, handle: u64) -> u64 {
+        super::data::hstat(handle).map_or(0, |s| s.size)
+    }
+    fn read(&mut self, handle: u64, at: u64, len: usize) -> Option<Vec<u8>> {
+        super::data::hread(handle, at, len).ok()
+    }
+    fn write(&mut self, handle: u64, at: u64, data: &[u8]) -> bool {
+        self.wrote = true;
+        super::data::hwrite(handle, at, false, data, self.now).is_ok_and(|w| w.count == data.len())
+    }
 }

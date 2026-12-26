@@ -58,6 +58,24 @@ pub const CHMOD: u32 = 11;
 pub const STATFS: u32 = 12;
 /// Limit the owner of `path` to `offset` blocks and `mode` files (runtime only).
 pub const QUOTA: u32 = 13;
+/// Open the file at `path` (`CREATE`, `EXCL`, `TRUNC`, `WANT_READ`,
+/// `WANT_WRITE`): the path is walked and `who` checked this once. The
+/// reply's value is a handle; its data is `STAT`'s. A handle names the
+/// inode, not the path: it goes on naming it after a rename, and after the
+/// name was removed or replaced (the file is kept until its last handle is
+/// closed). `READ`, `WRITE`, `TRUNCATE`, `STAT` and `FSYNC` take a handle
+/// in place of the path with the `HANDLE` flag. A handle is gone when
+/// Storage mounts the volume again (the epoch says so).
+pub const HOPEN: u32 = 14;
+/// Give a handle back (`HANDLE`).
+/// (Without `HANDLE` and with no path: every handle is closed.)
+pub const HCLOSE: u32 = 15;
+/// Make changes survive a power cut, if any are not yet committed: with
+/// `HANDLE`, that file's; without, anything's. Storage keeps the count of
+/// its commits and, for every handle, the transaction of its last change,
+/// so the answer does not depend on what a client remembers. The reply's
+/// value is the number of transactions committed since the mount.
+pub const FSYNC: u32 = 16;
 
 // ---- the volume key (mount.rs) ----
 //
@@ -202,9 +220,23 @@ pub const SHARED: u32 = 32;
 /// exists is fine, a file gives way to a folder and an empty folder to a
 /// file (ENOTEMPTY if it is not empty).
 pub const FORCE: u32 = 64;
+/// WRITE at the inode's current size.
+pub const APPEND: u32 = 128;
+/// WRITE replies with end offset and file size (two u64s) alongside the
+/// accepted count in value. Plain WRITE retains its empty reply body.
+pub const WRITE_RESULT: u32 = 256;
+/// The request's path is a handle from `HOPEN`: its 8 bytes, little-endian.
+pub const HANDLE: u32 = 512;
+/// `HOPEN`: the handle is for reading (the owner's 0400), for writing (0200).
+pub const WANT_READ: u32 = 1024;
+pub const WANT_WRITE: u32 = 2048;
+/// Handles open at one time, and those one app owner may hold of them.
+pub const HANDLES: usize = 256;
+pub const HANDLES_EACH: usize = 64;
 
 pub const ENOENT: i32 = -2;
 pub const EIO: i32 = -5;
+pub const EBADF: i32 = -9;
 pub const EACCES: i32 = -13;
 pub const EEXIST: i32 = -17;
 pub const EXDEV: i32 = -18;
@@ -212,6 +244,8 @@ pub const ENODEV: i32 = -19;
 pub const ENOTDIR: i32 = -20;
 pub const EISDIR: i32 = -21;
 pub const EINVAL: i32 = -22;
+pub const ENFILE: i32 = -23;
+pub const EMFILE: i32 = -24;
 pub const EFBIG: i32 = -27;
 pub const ENOSPC: i32 = -28;
 pub const ENAMETOOLONG: i32 = -36;

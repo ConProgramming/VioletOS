@@ -18,6 +18,14 @@
 //!   wifi forget             drop the credential Radio holds (Settings'
 //!                           Forget; a leave and every join do it too)
 //!
+//! To Settings alone (wifi-admin) the state also gives the joined link's
+//! addresses, as far as Radio reports them (runtime/protocol.rs PROFILE_LINK):
+//! ip=A.B.C.D/N router=A.B.C.D dns=A.B.C.D mac=XX:.. (the Wi-Fi address the
+//! phone joined with) ap=XX:.. (the access point's), and the link's mode:
+//! gen=N (1 for 802.11a/b/g, 4 for 802.11n, 5 for ac, 6 for ax) streams=N
+//! width=MHZ. The addresses name the phone and the place it is in, so no
+//! other app gets any of this.
+//!
 //! The state also says how the joined network was joined: keys=N (the key
 //! management: 0 open, 2 or 6 PSK, 8 SAE, 1 or 5 802.1X) and td=N (the
 //! Transition Disable bits the access point sent), so Settings can remember
@@ -110,6 +118,8 @@ pub struct Wifi {
     scan_rows: Vec<Message>,
     has_scan: bool,
     diagnostic: Option<[u8; 13]>,
+    /// The joined link's addresses, when Radio reports them (PROFILE_LINK).
+    link: Option<Link>,
     radio_enabled: bool,
     auto: Auto,
     /// Phone Internet: Radio's last answer (op, state, failure code), and
@@ -384,6 +394,37 @@ fn submit(m: Message) -> Result<u32, u32> {
     }
 }
 
+/// The joined link's addresses as fields of the "wifi" state line, each led by
+/// a space: ip=A.B.C.D/N router= dns= mac= ap= gen= streams= width=. One Radio does not know is left out.
+fn link_words(l: &Link) -> String {
+    let dotted = |a: [u8; 4]| format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]);
+    let colons = |a: [u8; 6]| a.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":");
+    let mut out = String::new();
+    if l.address != [0; 4] {
+        out += &format!(" ip={}", dotted(l.address));
+        if l.prefix != 0 {
+            out += &format!("/{}", l.prefix);
+        }
+    }
+    for (name, a) in [("router", l.router), ("dns", l.dns)] {
+        if a != [0; 4] {
+            out += &format!(" {name}={}", dotted(a));
+        }
+    }
+    for (name, a) in [("mac", l.station), ("ap", l.ap)] {
+        if a != [0; 6] {
+            out += &format!(" {name}={}", colons(a));
+        }
+    }
+    let (streams, mhz) = l.streams_and_mhz();
+    for (name, n) in [("gen", l.mode[0] as u32), ("streams", streams as u32), ("width", mhz)] {
+        if n != 0 {
+            out += &format!(" {name}={n}");
+        }
+    }
+    out
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
@@ -466,6 +507,7 @@ impl Wifi {
         self.connected = p.value;
         self.radio_enabled = p.arg & 1 != 0;
         self.diagnostic = (p.arg & PROFILE_SWITCH != 0).then(|| p.data[..13].try_into().unwrap());
+        self.link = p.link();
         self.observed_at = Some(sys::now_ns());
     }
 
@@ -773,10 +815,15 @@ impl Wifi {
                     Some(_) => " gtk_install_seen=0",
                     None => "",
                 };
+                // The link's addresses name the phone and the place it is in: for Settings alone.
+                let addresses = match self.link {
+                    Some(l) if admin && self.connected != 0 && self.connected != HOSTING => link_words(&l),
+                    _ => String::new(),
+                };
                 format!(
-                    "state={} connected={} ssid={} hosting={} last={} result={} reason={} keys={} td={} auto={} link={} channel={} rssi={} rekeys={} deauth={} target={}{}\n",
+                    "state={} connected={} ssid={} hosting={} last={} result={} reason={} keys={} td={} auto={} link={} channel={} rssi={} rekeys={} deauth={} target={}{}{}\n",
                     state, self.connected, ssid, (self.connected == HOSTING) as u32, last, result, reason, keys, td, self.auto_job as u8, link,
-                    d[0], d[1] as i8, u32::from_le_bytes(d[4..8].try_into().unwrap()), u32::from_le_bytes(d[8..12].try_into().unwrap()), target, install
+                    d[0], d[1] as i8, u32::from_le_bytes(d[4..8].try_into().unwrap()), u32::from_le_bytes(d[8..12].try_into().unwrap()), target, install, addresses
                 )
             }
             Some("scan") => self.start(admin, &[(Step::Scan, Message::new(EXECUTE, RADIO, 1))]),

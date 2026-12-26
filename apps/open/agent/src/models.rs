@@ -3,13 +3,14 @@ use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 use violet::faceplate as fp;
 
-pub const IDS: [&str; 4] = ["local", "bro", "codex", "antigravity"];
+pub const IDS: [&str; 5] = ["local", "bro", "codex", "claude", "antigravity"];
 pub const REQUIRED_IDS: [&str; 3] = ["local", "bro", "codex"];
 pub fn label(id: &str) -> &'static str {
     match id {
         "local" => "Violet",
         "bro" => "Bro",
         "codex" => "ChatGPT",
+        "claude" => "Claude",
         "antigravity" => "Antigravity",
         _ => "Model",
     }
@@ -183,6 +184,26 @@ impl ModelPicker {
         }
         false
     }
+    fn visible_ids(&self) -> Vec<&'static str> {
+        if self.options.is_empty() {
+            return IDS.to_vec();
+        }
+        IDS.iter()
+            .copied()
+            .filter(|id| self.options.iter().any(|o| o.id == *id))
+            .collect()
+    }
+    fn popup_layout(&self, tools_y: f32) -> (f32, f32, f32, Vec<&'static str>) {
+        let visible = self.visible_ids();
+        let row_h = 42.;
+        let height = if visible.len() <= 4 {
+            236.
+        } else {
+            44. + visible.len() as f32 * row_h + 24.
+        };
+        let top = tools_y - height - 10.;
+        (top, height, row_h, visible)
+    }
     pub fn draw(&self, cv: &mut violet::Canvas, f: &fp::Typography, tools_y: f32, studio: bool) {
         let (ink, dim, key) = if studio {
             (0xffececec, 0xff999999, 0xff2c2c2c)
@@ -211,8 +232,8 @@ impl ModelPicker {
         if !self.open {
             return;
         }
-        let top = tools_y - 246.;
-        fp::plate(cv, fp::bounds(20., top, 320., 236.), key);
+        let (top, height, row_h, visible) = self.popup_layout(tools_y);
+        fp::plate(cv, fp::bounds(20., top, 320., height), key);
         f.label(cv, fp::t().label, "Choose model", 32., top + 12., ink);
         if let Some(id) = &self.confirming {
             let title = format!("Use {}?", label(id));
@@ -220,6 +241,7 @@ impl ModelPicker {
             let explanation = match id.as_str() {
                 "local" => "Answers come from Violet on your Mac.",
                 "bro" => "Bro uses its own separate chat history.",
+                "claude" => "This chat’s context is shared with Claude Code through your Mac.",
                 "antigravity" => "This chat’s context is shared with Google Antigravity through your Mac.",
                 _ => "This chat’s context is shared with ChatGPT through your Mac.",
             };
@@ -234,19 +256,20 @@ impl ModelPicker {
                     dim,
                 );
             }
-            f.label(cv, fp::t().label, "Cancel", 44., top + 188., ink);
+            let btn_y = top + height - 48.;
+            f.label(cv, fp::t().label, "Cancel", 44., btn_y, ink);
             f.label(
                 cv,
                 fp::t().label,
                 &format!("Use {}", label(id)),
                 192.,
-                top + 188.,
+                btn_y,
                 ink,
             );
             return;
         }
-        for (i, id) in IDS.iter().enumerate() {
-            let y = top + 44. + i as f32 * 42.;
+        for (i, id) in visible.iter().enumerate() {
+            let y = top + 44. + i as f32 * row_h;
             let option = self.options.iter().find(|option| option.id == *id);
             let available = self.ready && option.is_some_and(|option| option.available);
             let title = label(id);
@@ -305,7 +328,7 @@ impl ModelPicker {
                 fp::t().caption,
                 &f.fit(fp::t().caption, status, 292.),
                 32.,
-                top + 212.,
+                top + height - 24.,
                 dim,
             );
         }
@@ -367,15 +390,15 @@ impl super::Agent {
     }
     pub(crate) fn model_tap(&mut self, x: f32, y: f32, tools_y: f32, studio: bool) -> bool {
         if self.models.open {
-            let top = tools_y - 246.;
+            let (top, height, row_h, visible) = self.models.popup_layout(tools_y);
             if let Some(id) = self.models.confirming.clone() {
-                if (top + 168. ..top + 228.).contains(&y) && (20. ..340.).contains(&x) {
+                if (top + height - 68. ..top + height - 8.).contains(&y) && (20. ..340.).contains(&x) {
                     self.models.confirming = None;
                     self.models.open = false;
                     if x >= 180. {
                         self.submit_model_choice(&id);
                     }
-                } else if !(20. ..340.).contains(&x) || !(top..top + 236.).contains(&y) {
+                } else if !(20. ..340.).contains(&x) || !(top..top + height).contains(&y) {
                     self.models.confirming = None;
                     self.models.open = false;
                 }
@@ -384,9 +407,10 @@ impl super::Agent {
             }
             self.models.open = false;
             self.models.error.clear();
-            if (20. ..340.).contains(&x) && (top + 44. ..top + 212.).contains(&y) {
-                let index = ((y - top - 44.) / 42.) as usize;
-                if let Some(id) = IDS.get(index) {
+            let rows_end = top + 44. + visible.len() as f32 * row_h;
+            if (20. ..340.).contains(&x) && (top + 44. ..rows_end).contains(&y) {
+                let index = ((y - top - 44.) / row_h) as usize;
+                if let Some(id) = visible.get(index) {
                     if !self.chat.pending.is_empty() {
                         self.show_picker_error("Wait for your messages to send.");
                     } else if self.session.is_none() || !self.models.ready {
@@ -424,7 +448,21 @@ impl super::Agent {
 mod tests {
     use super::*;
     fn state() -> Value {
-        json!({"t":"chat_models","selected":"local","revision":"r1","options":[{"id":"local","available":true},{"id":"bro","available":false,"reason":"Sign in on Mac"},{"id":"codex","available":true},{"id":"antigravity","available":true}]})
+        json!({"t":"chat_models","selected":"local","revision":"r1","options":[{"id":"local","available":true},{"id":"bro","available":false,"reason":"Sign in on Mac"},{"id":"codex","available":true},{"id":"claude","available":true},{"id":"antigravity","available":true}]})
+    }
+    #[test]
+    fn claude_can_be_chosen_and_acknowledged() {
+        let mut picker = ModelPicker::new();
+        assert!(picker.receive(&state()));
+        let request = picker.choose("claude", Instant::now()).unwrap();
+        assert_eq!(request["id"], "claude");
+        let mut ack = state();
+        ack["selected"] = json!("claude");
+        ack["request_id"] = request["request_id"].clone();
+        ack["revision"] = json!("r2");
+        assert!(picker.receive(&ack));
+        assert_eq!(picker.selected.as_deref(), Some("claude"));
+        assert!(!picker.pending());
     }
     #[test]
     fn antigravity_can_be_chosen_and_acknowledged() {

@@ -143,6 +143,21 @@ void radio_lwip_init(void) {
 }
 struct netif *station_wifi_netif(void) { return &iface; }
 int station_net_has_address(void) { return attached && !hosting && dhcp_supplied_address(&iface); }
+// The joined link for Settings (runtime/protocol.rs PROFILE_LINK): the prefix
+// length, then the address, the router and the DNS server as on the wire, then
+// the address the interface joined with. 0, and all zeros, without a lease.
+int station_net_link(unsigned char out[19]) {
+  memset(out, 0, 19);
+  if (!station_net_has_address()) return 0;
+  u32_t mask = lwip_ntohl(ip4_addr_get_u32(netif_ip4_netmask(&iface)));
+  for (; mask & 0x80000000u; mask <<= 1) out[0]++;
+  memcpy(out + 1, netif_ip4_addr(&iface), 4);
+  memcpy(out + 5, netif_ip4_gw(&iface), 4);
+  const ip_addr_t *dns = dns_getserver(0);
+  if (IP_IS_V4(dns)) memcpy(out + 9, ip_2_ip4(dns), 4);
+  memcpy(out + 13, iface.hwaddr, 6);
+  return 1;
+}
 unsigned station_net_frames(void) { return frames_taken; }
 void station_net_poll(void) {
   frames_taken = 0;

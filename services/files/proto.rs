@@ -41,7 +41,9 @@ const _: () = assert!(HEAD + OWNER_MAX + MANIFEST_MAX + 2 * PATH_MAX + 8 + DATA_
 pub const STATE: u32 = 1;
 /// Read /data from Storage (data.rs `load`): `value` files read, words [the
 /// status: 0, ENXIO for no data volume, another errno for a volume not read
-/// whole].
+/// whole]. `value` 1: the Open Runtime itself starts and holds no open file
+/// (Storage closes every handle; 0: the bridge alone started again, and the
+/// runtime's open files stay open).
 pub const LOAD: u32 = 2;
 /// One pass of the background write-back (data.rs `flush`).
 pub const PASS: u32 = 3;
@@ -68,7 +70,7 @@ pub const READ: u32 = 11;
 /// open()'s part: `value` bit 0 make it, bit 1 empty it; words [now].
 pub const CREATE: u32 = 12;
 /// The data at words [offset low, high, now, append]: `value` and words
-/// [0] the offset after it (low, high).
+/// [0] the offset after it (low, high), word [1] the count accepted.
 pub const WRITE: u32 = 13;
 /// words [length low, high, now].
 pub const RESIZE: u32 = 14;
@@ -84,6 +86,49 @@ pub const LIST: u32 = 18;
 /// Whether the volume holds exactly the data for the path (fileops.rs
 /// `saved`): `value` 1 or 0. The runtime's own files only.
 pub const STORED: u32 = 19;
+/// Whole-file replacement: value total length, words [offset, mtime].
+/// Contiguous pieces from one caller, published only on the last piece.
+pub const REPLACE: u32 = 20;
+
+// ---- an app's open files, which Storage holds (server.rs `stored`) ----
+
+/// open() of the path: `value` bits OPEN_MAKE, OPEN_EMPTY, OPEN_NEW (fail
+/// if it is there), OPEN_READ, OPEN_WRITE; words [now]. The answer's
+/// `value` 0: the bridge holds the file itself (a system name, or no data
+/// volume), and the requests by path above serve it. 1: Storage has it open,
+/// words [handle low, high, mode, size low, high, mtime, inode low, high];
+/// the handle names the file, whatever becomes of its name, until `HCLOSE`.
+pub const OPEN: u32 = 21;
+pub const OPEN_MAKE: u32 = 1;
+pub const OPEN_EMPTY: u32 = 2;
+pub const OPEN_NEW: u32 = 4;
+pub const OPEN_READ: u32 = 8;
+pub const OPEN_WRITE: u32 = 16;
+// The requests by handle carry no names: words [handle low, high, ...],
+// and `arg` bytes of data at the start of the window.
+/// words [.., offset low, high, how many]: `value` bytes in the window.
+pub const HREAD: u32 = 22;
+/// words [.., offset low, high, now, append]: `value` the count accepted
+/// (a short count is progress: the quota or the volume stopped it), words
+/// [the offset after it low, high, the file's size low, high].
+pub const HWRITE: u32 = 23;
+/// words [.., length low, high, now].
+pub const HRESIZE: u32 = 24;
+/// The answer's words as STAT's.
+pub const HSTAT: u32 = 25;
+pub const HCLOSE: u32 = 26;
+/// HREAD or HWRITE (`value` says which; the words and data as theirs)
+/// handed to Storage and not waited for: the bridge returns at once and
+/// Storage works while the Open Runtime serves its other apps. The answer's
+/// `value` 1: sent (`HTAKE` has the answer); 0: not now, ask again (the
+/// write-back's own request, or an earlier HSEND, is with Storage).
+pub const HSEND: u32 = 27;
+/// The answer to HSEND: `value` 0 while Storage works; 1 with, for a read,
+/// words [how many bytes] in the window, for a write words [the count
+/// accepted, the offset after it low, high, the file's size low, high]. An
+/// error if Storage refused it, or none was asked (a bridge started again
+/// has none: EIO).
+pub const HTAKE: u32 = 28;
 
 // ---- Storage itself, for what is still the Open Runtime's ----
 

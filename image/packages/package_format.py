@@ -6,6 +6,12 @@ A package is a VPK2 record: header[24] | image[size] | signature trailer[80]
 (sign.py). inspect() checks a record's shape; given the pinned keys it also
 checks the publisher signature, as the supervisor does before running it.
 
+The header's code word says how the image lies in memory without the package
+carrying zeros (split_code): bits 12-19 are the code's size, whole 4 KiB pages;
+bits 20-31 the zero bytes left out at the end of its last page; bits 0-11 the
+blank pages the component starts with after its image (its .bss, and .data that
+ends in zeros).
+
 The header's ABI word also names the CPU architecture the image was built for
 (ARCH_ABI): nothing for AArch32, so every 32-bit package is byte for byte what
 it was, and 0x64 in the top byte for AArch64. The word is inside the signed
@@ -61,6 +67,29 @@ TRAILER = 80
 # supervisor.c TOTAL - 1: the most records a catalog may hold (parse).
 MAX_RECORDS = 31
 OWN_STACK = (4, 5, 6, 7, 8, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31)
+
+
+def split_code(word):
+    """(code bytes in memory, blank pages after the image, zero bytes left out
+    at the end of the code) of a header's code word."""
+    return word & 0xFF000, word & 0xFFF, word >> 20
+
+
+def code_word(code, blank=0, padding=0):
+    if code % 4096 or code >= 1 << 20 or not 0 <= blank < 4096 or not 0 <= padding < 4096:
+        raise ValueError("sizes do not fit the header's code word")
+    return code | blank | padding << 20
+
+
+def trim_zeros(image, code):
+    """(image without its zeros, the code word). `image` runs from the code to
+    the end of .bss; its blank tail and the padding of the code's last page go."""
+    kept = max(len(image.rstrip(b"\0")), code)
+    pages = lambda size: (size + 4095) // 4096
+    # In steps of 8 bytes: the supervisor copies what follows from memory that
+    # may be mapped as device memory, where words must stay aligned.
+    padding = min(code - len(image[:code].rstrip(b"\0")), 4095) & ~7
+    return image[:code - padding] + image[code:kept], code_word(code, pages(len(image)) - pages(kept), padding)
 
 
 def package_window(identity):
@@ -151,8 +180,13 @@ def inspect(blob, keys=None, target=None, arch=None):
     ):
         raise ValueError("unsupported package or ABI")
     window = package_window(identity)
-    if not 0 < code <= size <= window or code % 4096 or len(blob) != HEADER + size + TRAILER:
+    code, blank, padding = split_code(code)
+    if (not 0 < code <= size + padding or padding % 8
+            or (size + padding + 4095) // 4096 * 4096 + blank * 4096 > window or len(blob) != HEADER + size + TRAILER):
         raise ValueError("invalid segment sizes")
+    # Both end in a fixed footer, so neither has zeros to leave out.
+    if (blank or padding) and (11 <= identity <= 14 or abi == touch_assets_abi(arch)):
+        raise ValueError("package with a footer cannot leave zeros out")
     if identity == 4 and abi == touch_assets_abi(arch) and size - code < 32:
         raise ValueError("Touch package missing board asset digest")
     image = blob[HEADER : HEADER + size]

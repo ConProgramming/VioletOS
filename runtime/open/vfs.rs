@@ -60,7 +60,7 @@ impl Fs {
         self.create(path, create, truncate, now)
     }
     #[inline]
-    pub fn write_as(&mut self, _: &Who, path: &str, at: u64, append: bool, data: &[u8], now: u32) -> Result<u64, i32> {
+    pub fn write_as(&mut self, _: &Who, path: &str, at: u64, append: bool, data: &[u8], now: u32) -> Result<super::fileops::Written, i32> {
         self.write_at(path, at, append, data, now)
     }
     #[inline]
@@ -134,7 +134,7 @@ mod bridged {
             Files { local: Fs::new(image), twin_dirty: false, settings_dirty: false }
         }
         #[inline]
-        fn note_mutation(&mut self, path: &str) {
+        pub fn note_mutation(&mut self, path: &str) {
             match super::super::twin::classify_twin_path(path) {
                 super::super::twin::TwinPathKind::Tracked => self.twin_dirty = true,
                 super::super::twin::TwinPathKind::Settings => self.settings_dirty = true,
@@ -223,7 +223,7 @@ mod bridged {
             let ok = if !bridged(path) {
                 self.local.replace(path, bytes, now)
             } else {
-                data::create(&Who::RUNTIME, path, true, true, now) && data::write_at(&Who::RUNTIME, path, 0, false, bytes, now).is_ok()
+                data::replace(&Who::RUNTIME, path, bytes, now).is_ok()
             };
             if ok {
                 self.note_mutation(path);
@@ -278,22 +278,16 @@ mod bridged {
                     if st.mode & S_IFMT == S_IFDIR {
                         return Err(EXDEV);
                     }
-                    let bytes = data::read(who, from).ok_or(ENOENT)?;
-                    if !self.local.replace(to, &bytes, st.mtime) {
-                        return Err(ENOENT);
-                    }
-                    data::unlink(who, from, false)
+                    let bytes = data::read(who, from).filter(|v| v.len() as u64 == st.size).ok_or(data::proto::EIO)?;
+                    self.local.publish(to, bytes, st.mtime, || data::unlink(who, from, false))
                 }
                 (false, true) => {
                     let st = self.local.stat(from).ok_or(ENOENT)?;
                     if st.mode & S_IFMT == S_IFDIR {
                         return Err(EXDEV);
                     }
-                    let bytes = self.local.contents(from).ok_or(ENOENT)?.to_vec();
-                    if !data::create(who, to, true, true, st.mtime) {
-                        return Err(ENOENT);
-                    }
-                    data::write_at(who, to, 0, false, &bytes, st.mtime)?;
+                    let bytes = self.local.contents(from).ok_or(ENOENT)?;
+                    data::replace(who, to, bytes, st.mtime)?;
                     self.local.unlink(from, false)
                 }
             };
@@ -310,9 +304,9 @@ mod bridged {
             }
             ok
         }
-        pub fn write_as(&mut self, who: &Who, path: &str, at: u64, append: bool, bytes: &[u8], now: u32) -> Result<u64, i32> {
+        pub fn write_as(&mut self, who: &Who, path: &str, at: u64, append: bool, bytes: &[u8], now: u32) -> Result<super::super::fileops::Written, i32> {
             let res = if bridged(path) { data::write_at(who, path, at, append, bytes, now) } else { self.local.write_at(path, at, append, bytes, now) };
-            if res.is_ok() {
+            if res.as_ref().is_ok_and(|w| w.count > 0) {
                 self.note_mutation(path);
             }
             res

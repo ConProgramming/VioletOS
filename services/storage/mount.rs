@@ -63,6 +63,11 @@ use crate::block::extent::{self, Place};
 use crate::block::Disk;
 use crate::blockdev::BlockDev;
 
+#[path = "credential/mod.rs"]
+pub mod credential;
+#[path = "credential_store.rs"]
+mod credential_store;
+
 #[path = "records.rs"]
 mod records;
 pub use records::{record, parse, RECORD, ROOT_SECTOR};
@@ -204,12 +209,15 @@ pub struct Mount {
     pub vfs: vfs::Vfs<Extent>,
     lent: *mut Disk,
     /// Where /data is this boot and whether it may still be made there
-    /// (`place`); None once refused.
-    place: Option<(Place, bool)>,
+    /// (`place`); empty once refused.
+    place: volume::Later<(Place, bool)>,
     root: Root,
-    preserve_plain_volume: bool,
+    /// Whether an earlier plaintext volume is kept: empty is the build's own
+    /// setting (cfg preserve_plain_volume), so that this starts as zeros.
+    preserve_plain_volume: volume::Later<bool>,
     /// The volume key, once the volume is open.
     key: Option<VolumeKey>,
+    credential: credential_store::StorageVault,
     throttle: Throttle,
 }
 
@@ -263,6 +271,9 @@ pub enum Caller {
 }
 
 pub fn may(who: Caller, r: &proto::Req, data: usize) -> bool {
+    use credential::wire::*;
+    if matches!(r.op, VAULT_WRAP | VAULT_UNWRAP | VAULT_EPOCH | VAULT_REWRAP | VAULT_VALIDATE) { return who == Caller::Runtime; }
+    if r.op == VAULT_LOCK { return who == Caller::Display; }
     let key = matches!(r.op, proto::UNLOCK | proto::SETPIN | proto::USB_ACCESS);
     let apps = r.op == proto::APPS_SEAL || r.op == proto::APPS_CHECK || r.op == proto::DISK_INFO;
     match who {
@@ -283,12 +294,19 @@ fn apps_mac(fs: &super::violetfs::Fs<volume::Stack<Extent>>, generation: u32, di
 
 impl Mount {
     pub const fn new() -> Self {
-        Self::with_plain_volume_policy(cfg!(preserve_plain_volume))
+        Mount { vfs: vfs::Vfs::new(), lent: core::ptr::null_mut(), place: volume::Later::Empty, root: Root::Missing, preserve_plain_volume: volume::Later::Empty, key: None, credential: credential_store::StorageVault::new(), throttle: Throttle::new() }
     }
-    pub const fn with_plain_volume_policy(preserve_plain_volume: bool) -> Self {
-        Mount { vfs: vfs::Vfs::new(), lent: core::ptr::null_mut(), place: None, root: Root::Missing, preserve_plain_volume, key: None, throttle: Throttle::new() }
+    #[cfg(test)]
+    pub const fn with_plain_volume_policy(preserve: bool) -> Self {
+        let mut m = Self::new();
+        m.preserve_plain_volume = volume::Later::Held(preserve);
+        m
+    }
+    fn preserves_plain_volume(&self) -> bool {
+        self.preserve_plain_volume.as_ref().map_or(cfg!(preserve_plain_volume), |p| *p)
     }
     pub fn set_root(&mut self, root: Root) {
+        self.credential.detach();
         self.root = root;
     }
     /// Why /data is not served, for Storage's diagnostic: empty while it is,
@@ -328,7 +346,7 @@ impl Mount {
             Err(why) => self.vfs.refuse(why),
             Ok((p, fresh)) => {
                 d.use_data(p);
-                self.place = Some((p, fresh));
+                self.place = volume::Later::Held((p, fresh));
                 self.vfs.refuse(b"DATA LOCKED");
                 return b"";
             }
@@ -356,6 +374,15 @@ impl Mount {
         let (a, b) = parts[3];
         if !may(who, &r, b - a) {
             return false;
+        }
+        if matches!(r.op, credential::wire::VAULT_WRAP | credential::wire::VAULT_UNWRAP | credential::wire::VAULT_LOCK | credential::wire::VAULT_EPOCH | credential::wire::VAULT_REWRAP | credential::wire::VAULT_VALIDATE) {
+            let badge = match who {
+                Caller::Runtime => credential_store::Badge::Runtime,
+                Caller::Display => credential_store::Badge::Display,
+                Caller::Fingerprint => credential_store::Badge::Fingerprint,
+            };
+            let key = if self.vfs.credential_ready() { self.key.as_ref() } else { None };
+            return credential_store::serve(win, len, self.vfs.epoch, badge, key, &mut self.credential);
         }
         if who == Caller::Fingerprint {
             let path = &win[parts[0].0..parts[0].1];
@@ -409,6 +436,18 @@ impl Mount {
             crypt::wipe(&mut data);
             a
         };
+        // A fresh Display-originated successful unlock independently opens
+        // credential access. Runtime's boot UNLOCK can never do so.
+        if who == Caller::Display && r.op == proto::UNLOCK {
+            let exact = parts[..3].iter().all(|(start,end)| start==end)
+                && ((b - parts[3].0 == proto::ENTROPY && !a.info.pin_set)
+                    || b - parts[3].0 == proto::ENTROPY + 32);
+            if exact && a.info.state == proto::OPEN {
+                let _ = self.credential.display_verified_unlock(credential_store::Badge::Display, self.key.as_ref());
+            } else {
+                let _ = self.credential.display_lock(credential_store::Badge::Display);
+            }
+        }
         // The request's secrets are gone from the window too.
         win[..len].fill(0);
         a.info.encode(&mut win[proto::REPLY..proto::REPLY + proto::KEYINFO]);
@@ -471,14 +510,14 @@ impl Mount {
                 Err(e) => self.refused(e, &mut keyed, root),
             };
         }
-        let Some((p, mut fresh)) = self.place else { return closed(self.vfs.diag()) };
+        let Some(&(p, mut fresh)) = self.place.as_ref() else { return closed(self.vfs.diag()) };
         let mut raw = Extent(at);
         let head = match volume::head(&mut raw) {
             Ok(h) => h,
             Err(why) => return closed(why),
         };
         // Fogona bring-up images used this same volume for saved networks and files.
-        if self.preserve_plain_volume && head == Head::Plain {
+        if self.preserves_plain_volume() && head == Head::Plain {
             return closed(b"DATA NEEDS MIGRATION");
         }
         let params = crypt::params(&mut keyed, root);
@@ -497,7 +536,7 @@ impl Mount {
                 return closed(b"DATA PLACE WRITE");
             }
             fresh = true;
-            self.place = Some((p, true));
+            self.place = volume::Later::Held((p, true));
             if raw.disk().and_then(|d| legacy::erase(d)).is_err() || volume::erase(&mut raw).is_err() {
                 return closed(b"DATA ERASE");
             }
@@ -551,7 +590,7 @@ impl Mount {
             if let Ok(d) = raw.disk() {
                 let _ = write_record(d, p, true);
             }
-            self.place = Some((p, false));
+            self.place = volume::Later::Held((p, false));
         }
         self.key = Some(key);
         let mut a = answer(proto::OPEN, crypt::params(&mut keyed, root).ok(), b"");

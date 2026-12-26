@@ -73,6 +73,7 @@ shipped! {
     loopback = "../../../runtime/open/loopback.rs";
     sockaddr = "../../../runtime/open/sockaddr.rs";
     slots = "../../../runtime/open/slots.rs";
+    small = "../../../runtime/open/small.rs";
     names = "../../../runtime/open/names.rs";
     sntp = "../../../runtime/open/sntp.rs";
     inflate = "../../../runtime/open/inflate.rs";
@@ -106,9 +107,21 @@ pub use arch::signal64;
 pub use arch::vdso64;
 use vma::{Layout, Vma};
 
-/// What update.rs names of data.rs: the file bridge's steps into the boot slot.
+/// The Storage calls used by the shipped Runtime modules. The Open host keeps
+/// /data in memory; the separate file bridge tests exercise real writeback.
 pub mod data {
     pub use crate::filebridge::{bridge::proto, data::update};
+    use std::cell::Cell;
+
+    std::thread_local! { static FAIL_NEXT_SYNC: Cell<bool> = const { Cell::new(false) }; }
+
+    pub fn sync(_: &mut super::Files) -> bool {
+        FAIL_NEXT_SYNC.with(|fail| !fail.replace(false))
+    }
+
+    pub(super) fn fail_next_sync() {
+        FAIL_NEXT_SYNC.with(|fail| fail.set(true));
+    }
 }
 pub mod front;
 pub mod life;
@@ -282,5 +295,26 @@ impl Runtime {
     }
     pub fn now(&self) -> u64 {
         clock::now_ns()
+    }
+}
+
+#[test]
+fn protected_data_erase_requires_durable_sync_and_preserves_other_names() {
+    use crate::world::{Image, World};
+    let mut world = World::boot(Image::new());
+    let fs = &mut world.rt.fs;
+    fs.mkdir("/data/migproof.cache").unwrap();
+    fs.mkdir("/data/migproof.cache/sub").unwrap();
+    for name in ["/data/migproof", "/data/migproof.cache/sub/message", "/data/migproof-other", "/data/.settings"] {
+        fs.writable(name, true, true, 0).unwrap().extend_from_slice(b"fixture");
+    }
+
+    data::fail_next_sync();
+    assert!(!world.rt.erase_protected_data("migproof"));
+    assert!(world.rt.erase_protected_data("migproof"));
+    assert!(world.rt.fs.stat("/data/migproof").is_none());
+    assert!(world.rt.fs.stat("/data/migproof.cache").is_none());
+    for name in ["/data/migproof-other", "/data/.settings"] {
+        assert_eq!(world.rt.fs.contents(name), Some(&b"fixture"[..]));
     }
 }

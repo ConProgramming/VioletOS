@@ -3,6 +3,7 @@
 // and the one new chat a newly paired phone gets. Foundation only, so Tests/OnboardingHost.swift checks all of it.
 // OnboardingView.swift draws it and runs what it decides.
 import Foundation
+import CoreGraphics
 
 // MARK: the choice
 
@@ -117,8 +118,24 @@ enum OnboardingLaunch: Equatable {
 
     /// arguments that drive the app from a script or show made-up screens: setup never stands in their way
     static let automation: Set<String> = ["--preview", "--pair", "--show-code", "--say", "--install", "--uninstall",
-                                          "--write-app", "--unpair", "--unpair-remote", "--emulator", "--emulator-ctl",
+                                          "--write-app", "--unpair", "--unpair-remote", "--emulator", "--preview-only", "--emulator-ctl",
                                           "--headless", "--backend", "--record-mic", "--ring-frames", "--app-icon"]
+
+    static func previewOnly(_ arguments: [String]) -> Bool {
+        arguments.contains("--preview-only")
+    }
+
+    /// Restore the prior normal window when there is one. A direct compact
+    /// launch needs enough room for both the sidebar and the 340-point Preview.
+    static func restoredPreviewFrame(compact: CGRect, previous: CGRect?, visible: CGRect) -> CGRect {
+        var frame = previous ?? CGRect(x: compact.maxX - 1100, y: compact.minY,
+                                       width: 1100, height: compact.height)
+        frame.size.width = min(max(frame.width, 980), visible.width)
+        frame.size.height = min(frame.height, visible.height)
+        frame.origin.x = min(max(frame.minX, visible.minX), visible.maxX - frame.width)
+        frame.origin.y = min(max(frame.minY, visible.minY), visible.maxY - frame.height)
+        return frame
+    }
 
     static func decide(record: OnboardingRecord?, signals: ExistingSignals, arguments: [String], fresh: Bool) -> OnboardingLaunch {
         if fresh { return .show }
@@ -251,6 +268,7 @@ enum ChatGPTState: Equatable {
 struct OnboardingScreen: Equatable {
     var support: LocalSupport
     var chatGPT: ChatGPTState
+    var claude: ChatGPTState = .unavailable
     var antigravity: ChatGPTState = .unavailable
     var cloudProvider: CloudProviderDefault = .codex
     var pick: ModelPath?
@@ -258,21 +276,29 @@ struct OnboardingScreen: Equatable {
 
     enum Primary: Equatable { case go, connect, install, cancel }
 
-    var anyCloudAvailable: Bool { chatGPT != .unavailable || antigravity != .unavailable }
-    var activeCloudState: ChatGPTState { cloudProvider == .antigravity ? antigravity : chatGPT }
+    var anyCloudAvailable: Bool { chatGPT != .unavailable || claude != .unavailable || antigravity != .unavailable }
+    var activeCloudState: ChatGPTState {
+        switch cloudProvider {
+        case .codex: return chatGPT
+        case .claude: return claude
+        case .antigravity: return antigravity
+        }
+    }
+    private var anyWaiting: Bool { chatGPT == .waiting || claude == .waiting || antigravity == .waiting }
 
     func cloudAvailable(_ provider: CloudProviderDefault) -> Bool {
-        provider == .antigravity ? true : chatGPT != .unavailable
+        provider == .codex ? chatGPT != .unavailable : true
     }
 
     func cloudEnabled(_ provider: CloudProviderDefault) -> Bool {
-        cloudAvailable(provider) && chatGPT != .waiting && antigravity != .waiting
+        cloudAvailable(provider) && !anyWaiting
     }
 
     /// Picks the requested cloud provider when available, else whichever cloud provider is installed.
-    static func resolveCloud(_ preferred: CloudProviderDefault, chatGPT: ChatGPTState, antigravity: ChatGPTState) -> CloudProviderDefault {
-        if preferred == .antigravity { return .antigravity }
+    static func resolveCloud(_ preferred: CloudProviderDefault, chatGPT: ChatGPTState, antigravity: ChatGPTState, claude: ChatGPTState = .unavailable) -> CloudProviderDefault {
+        if preferred == .antigravity || preferred == .claude { return preferred }
         if preferred == .codex && chatGPT != .unavailable { return .codex }
+        if claude != .unavailable { return .claude }
         if antigravity != .unavailable { return .antigravity }
         return .codex
     }
@@ -285,12 +311,12 @@ struct OnboardingScreen: Equatable {
     }
 
     /// what can be clicked now: nothing changes while a sign-in is open
-    func enabled(_ path: ModelPath) -> Bool { available(path) && chatGPT != .waiting && antigravity != .waiting }
+    func enabled(_ path: ModelPath) -> Bool { available(path) && !anyWaiting }
 
     /// The choice that stands: the user's while this Mac allows it, else Both where it can be had (chat at once,
     /// private when the download ends), else whatever is left.
-    static func resolve(_ pick: ModelPath?, support: LocalSupport, chatGPT: ChatGPTState, antigravity: ChatGPTState = .unavailable) -> ModelPath? {
-        let screen = OnboardingScreen(support: support, chatGPT: chatGPT, antigravity: antigravity, pick: nil)
+    static func resolve(_ pick: ModelPath?, support: LocalSupport, chatGPT: ChatGPTState, antigravity: ChatGPTState = .unavailable, claude: ChatGPTState = .unavailable) -> ModelPath? {
+        let screen = OnboardingScreen(support: support, chatGPT: chatGPT, claude: claude, antigravity: antigravity, pick: nil)
         if let pick, screen.available(pick) { return pick }
         return [ModelPath.both, .chatGPT, .local].first(where: screen.available)
     }
@@ -313,10 +339,11 @@ struct OnboardingScreen: Equatable {
     }
 
     var primary: Primary {
-        if chatGPT == .waiting || antigravity == .waiting { return .cancel }
+        if anyWaiting { return .cancel }
         guard let pick else { return .go }
         if pick.wantsCloud {
-            if cloudProvider == .antigravity && antigravity == .unavailable { return .install }
+            if (cloudProvider == .antigravity && antigravity == .unavailable)
+                || (cloudProvider == .claude && claude == .unavailable) { return .install }
             return activeCloudState.signedIn ? .go : .connect
         }
         return .go
@@ -326,7 +353,7 @@ struct OnboardingScreen: Equatable {
         switch primary {
         case .go: return "Continue"
         case .connect: return "Connect \(cloudProvider.displayName)"
-        case .install: return "Install Antigravity CLI"
+        case .install: return cloudProvider == .claude ? "Install Claude Code CLI" : "Install Antigravity CLI"
         case .cancel: return "Cancel"
         }
     }
@@ -342,6 +369,9 @@ struct OnboardingScreen: Equatable {
         if chatGPT == .waiting {
             return Message(text: "Finish signing in to ChatGPT in your browser, then come back here.", busy: true)
         }
+        if claude == .waiting {
+            return Message(text: "Finish signing in to Claude Code in your browser, then come back here.", busy: true)
+        }
         if antigravity == .waiting {
             return Message(text: "Finish signing in to Google Antigravity in your browser, then come back here.", busy: true)
         }
@@ -349,6 +379,9 @@ struct OnboardingScreen: Equatable {
             switch activeCloudState {
             case .didNotFinish: return Message(text: "Sign-in didn’t finish. Try again.", problem: true)
             case .unavailable:
+                if cloudProvider == .claude && anyCloudAvailable {
+                    return Message(text: "Requires the Claude Code CLI (claude). Install it, then come back here to connect.")
+                }
                 if cloudProvider == .antigravity && anyCloudAvailable {
                     return Message(text: "Requires the Antigravity CLI (agy), separate from the desktop app. Install it, then come back here to connect.")
                 }
@@ -364,7 +397,7 @@ struct OnboardingScreen: Equatable {
 
     /// A way into the app when the only path left needs something the user may not have now.
     var offersLater: Bool {
-        if chatGPT == .waiting || antigravity == .waiting { return false }
+        if anyWaiting { return false }
         if activeCloudState.signedIn { return false }
         if primary == .install { return true }
         // Continue is already a way in

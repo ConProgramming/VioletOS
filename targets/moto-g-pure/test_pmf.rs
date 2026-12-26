@@ -181,12 +181,14 @@ fn an_ht_access_point_with_wmm_is_joined_as_802_11n() {
     ap.ht = true;
     ap.ht_cap = [0x6f, 0x09, 0x17, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0];
     assert!(!station::ht(&ap));
+    assert_eq!(station::link_mode(&ap), (1, 0, 0), "without HT the link is 802.11a/b/g");
     assert_eq!(station::request(&ap, mac, true, &mut frame), legacy);
     let (bss, sta) = station::firmware_peer(&ap, 5);
     assert_eq!((bss[42], bss[55] & 0x10, sta[13] & 0x10, sta[18]), (0, 0, 0, 0));
     // With WMM: RSN, then HT Capabilities, then WMM's information element.
     ap.wmm = true;
     assert!(station::ht(&ap));
+    assert_eq!(station::link_mode(&ap), (4, 1, 20), "802.11n, one stream, 20 MHz");
     let n = station::request(&ap, mac, true, &mut frame);
     let mut tail = rsn.clone();
     tail.extend_from_slice(&[45, 26]);

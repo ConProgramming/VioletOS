@@ -87,6 +87,16 @@ mod hardware {
     }
     #[no_mangle]
     extern "C" fn station_net_close() {}
+    /// A lease as ip/client.c reports it: 192.168.7.23/24, router and DNS .1, the station's address.
+    #[no_mangle]
+    unsafe extern "C" fn station_net_link(out: *mut u8) -> i32 {
+        if with(|h| h.dhcp) != 1 {
+            return 0;
+        }
+        let net: [u8; 19] = [24, 192, 168, 7, 23, 192, 168, 7, 1, 192, 168, 7, 1, 2, 0, 0, 0, 0, 9];
+        core::ptr::copy_nonoverlapping(net.as_ptr(), out, net.len());
+        1
+    }
     #[no_mangle]
     extern "C" fn station_net_uuid(_: *mut u8) -> i32 {
         0
@@ -563,6 +573,11 @@ fn usb_and_profile_share_the_last_connected_signal_until_disconnect() {
     let profile = r.dispatch(&Message::new(GET, PROFILE, 0));
     assert_eq!((profile.data[0], profile.data[1] as i8), (6, -51));
     assert_eq!(profile.data[12], 1);
+    // The joined link's addresses ride in the same answer, beside the diagnostic it already had.
+    let link = profile.link().expect("the answer of a joined radio with a lease carries its addresses");
+    assert_eq!((link.address, link.prefix, link.router, link.dns), ([192, 168, 7, 23], 24, [192, 168, 7, 1], [192, 168, 7, 1]));
+    assert_eq!((link.station, link.ap, link.mode), ([2, 0, 0, 0, 0, 9], [0; 6], [0; 2]));
+    assert_eq!(profile.arg & PROFILE_SWITCH, PROFILE_SWITCH);
     unsafe {
         (*addr_of_mut!(RESULTS)).clear();
     }

@@ -39,6 +39,8 @@ static mut JOIN_TIME: u64 = 0;
 static mut JOINED_KEYS: (u8, u8) = (0, 0);
 extern "C" {
     fn radio_tls_memory(size: *mut usize) -> *mut u8;
+    // The joined link's addresses (ip/client.c; runtime/protocol.rs PROFILE_LINK).
+    fn station_net_link(out: *mut u8) -> i32;
 }
 /// What join.rs needs from Radio.
 struct RadioEnv;
@@ -317,6 +319,12 @@ pub fn run() -> ! {
                 (GET, PROFILE) | (EXECUTE, PROFILE) if m.op == GET || m.value == connected => {
                     let mut r = Message::result(connected);
                     r.arg = 1;
+                    // The link's addresses for Settings' page (PROFILE_LINK), once there is a lease.
+                    let mut net = [0u8; 19];
+                    if m.op == GET && unsafe { station_net_link(net.as_mut_ptr()) } == 1 {
+                        let ap = joined.get();
+                        r = r.with_link(&net, &ap.map_or([0; 6], |ap| ap.bssid), ap.map_or([0; 2], |ap| { let (generation, streams, mhz) = station::link_mode(&ap); Link::mode_of(generation, streams, mhz) }));
+                    }
                     r
                 }
                 (GET, NETWORK) | (GET, RADIO) | (EXECUTE, RADIO) => {

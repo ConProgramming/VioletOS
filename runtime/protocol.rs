@@ -309,6 +309,69 @@ pub const PROFILE: u32 = 27;
 /// and the last disconnect reason as little-endian u32s. Byte 12 is 1 once
 /// Radio has witnessed a firmware-confirmed group install after authorization.
 pub const PROFILE_SWITCH: u32 = 1 << 8;
+/// GET PROFILE arg flag: the answer also carries the joined link's addresses,
+/// for Settings' page of the network (`Message::with_link`, `Message::link`).
+/// data[13] is the IPv4 prefix length, data[14..18] the phone's address,
+/// data[18..22] the router, data[22..26] the DNS server (each as on the wire),
+/// data[26..32] the Wi-Fi address the phone joined with, and tail[..6] the
+/// access point's. tail[6] and tail[7] are the link's mode (`Link::mode`):
+/// the Wi-Fi generation (LINK_LEGACY for 802.11a/b/g, 4 for 802.11n, 5 for
+/// 802.11ac, 6 for 802.11ax), then the spatial streams in the low four bits
+/// and the channel width in the high four (1: 20 MHz, 2: 40, 3: 80, 4: 160).
+/// A field of zeros is not known. The addresses name the phone and the place
+/// it is in: the Open Runtime gives them to Settings alone
+/// (runtime/open/wifi.rs).
+pub const PROFILE_LINK: u32 = 1 << 9;
+/// `Link::mode[0]` for a link without 802.11n: 802.11a in the 5 GHz band, 802.11b/g in 2.4 GHz.
+pub const LINK_LEGACY: u8 = 1;
+/// PROFILE_LINK's fields.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Link {
+    pub prefix: u8,
+    pub address: [u8; 4],
+    pub router: [u8; 4],
+    pub dns: [u8; 4],
+    pub station: [u8; 6],
+    pub ap: [u8; 6],
+    pub mode: [u8; 2],
+}
+impl Link {
+    /// The link's mode as tail[6] and tail[7] of the answer carry it.
+    pub fn mode_of(generation: u8, streams: u8, mhz: u32) -> [u8; 2] {
+        let width = match mhz { 20 => 1, 40 => 2, 80 => 3, 160 => 4, _ => 0 };
+        [generation, (streams & 15) | width << 4]
+    }
+    /// The spatial streams and the channel width in MHz (0 each when not known).
+    pub fn streams_and_mhz(&self) -> (u8, u32) {
+        (self.mode[1] & 15, [0, 20, 40, 80, 160].get((self.mode[1] >> 4) as usize).copied().unwrap_or(0))
+    }
+}
+impl Message {
+    /// A GET PROFILE answer with the link's addresses: `net` is the prefix
+    /// length, the address, the router, the DNS server and the station's
+    /// address in that order (ip/client.c station_net_link), `ap` the access
+    /// point's address, `mode` the link's (`Link::mode_of`; zeros when not known).
+    pub fn with_link(mut self, net: &[u8; 19], ap: &[u8; 6], mode: [u8; 2]) -> Self {
+        self.arg |= PROFILE_LINK;
+        self.data[13..32].copy_from_slice(net);
+        self.tail[..6].copy_from_slice(ap);
+        self.tail[6..8].copy_from_slice(&mode);
+        self
+    }
+    /// The link's addresses, when a GET PROFILE answer carries them.
+    pub fn link(&self) -> Option<Link> {
+        let d = &self.data;
+        (self.arg & PROFILE_LINK != 0).then(|| Link {
+            prefix: d[13],
+            address: [d[14], d[15], d[16], d[17]],
+            router: [d[18], d[19], d[20], d[21]],
+            dns: [d[22], d[23], d[24], d[25]],
+            station: [d[26], d[27], d[28], d[29], d[30], d[31]],
+            ap: [self.tail[0], self.tail[1], self.tail[2], self.tail[3], self.tail[4], self.tail[5]],
+            mode: [self.tail[6], self.tail[7]],
+        })
+    }
+}
 /// The network is no longer in range (or was not in the last scan).
 pub const JOIN_NOT_FOUND: u32 = 49;
 /// No access point with that name answered association.
@@ -667,6 +730,8 @@ pub const SCREEN_OS_BACK: u32 = 0x5c0f;
 /// trusted.rs CAP_USB: the person's answer, and the passcode, on Display
 /// (INVALID: there is no disk to keep it on).
 pub const SCREEN_USB: u32 = 0x5c10;
+/// Fresh app credential authorization from trusted Display.
+pub const SCREEN_VAULT_QUERY: u32 = 0x5c11;
 /// What Display says a computer on the cable may do, in one word of its
 /// status page: USB_TAG and the USB_* bits. Each bit is a permission, so a
 /// blank page, a word from something else or a Display that has not got there
@@ -779,6 +844,9 @@ pub const EV_AGENT_OPEN: u32 = 1024;
 pub const EV_AGENT_AWAY: u32 = 2048;
 /// Display revoked an active screen-share grant (band indicator tap, lock, sleep, etc.).
 pub const EV_SCREEN_REVOKED: u32 = 4096;
+/// Consent answer belonging to a protected app update, never an ordinary grant.
+pub const EV_CREDENTIAL_MIGRATION: u32 = 1 << 15;
+pub const CAP_CREDENTIAL_MIGRATION: u32 = 1 << 23;
 /// Voice glow state flags in SCREEN_SYNC request tail[4].
 pub const VOICE_ACTIVE: u8 = 1;
 pub const VOICE_MUTED: u8 = 2;

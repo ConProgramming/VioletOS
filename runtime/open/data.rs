@@ -105,12 +105,80 @@ mod edge {
         Reply { status: a.status, epoch: a.epoch, value: a.value, more: a.more }
     }
 
+    /// An app's read or write of an open file, asked of Storage and not
+    /// waited for (`job_send`: the file bridge's HSEND), its Runtime ticket
+    /// while Storage works; its answer and data if another use of the
+    /// window had to wait for it first (`settle`), until `job_take`.
+    static mut JOB: Option<u32> = None;
+    static mut JOB_LANDED: Option<(Reply, alloc::vec::Vec<u8>)> = None;
+    fn job() -> &'static mut Option<u32> {
+        unsafe { &mut *core::ptr::addr_of_mut!(JOB) }
+    }
+    fn job_landed() -> &'static mut Option<(Reply, alloc::vec::Vec<u8>)> {
+        unsafe { &mut *core::ptr::addr_of_mut!(JOB_LANDED) }
+    }
+    fn job_reply(p: &Message) -> (Reply, alloc::vec::Vec<u8>) {
+        let mut len = 0;
+        let r = reply_of(p, &mut len);
+        (r, unsafe { core::slice::from_raw_parts(WINDOW.add(REPLY), len.min(writeback::proto::DATA_MAX)) }.to_vec())
+    }
+    fn settle_job() {
+        let Some(ticket) = job().take() else { return };
+        let p = loop {
+            let p = Message::new(POLL, 0, ticket).call(super::super::sys::SLOT_RUNTIME);
+            if p.op != BUSY {
+                break p;
+            }
+            super::super::sys::pause();
+        };
+        *job_landed() = Some(job_reply(&p));
+    }
+    /// The request handed to Runtime's Storage lane, and this returns:
+    /// `job_take` has its answer. False while an earlier one is not taken.
+    pub fn job_send(r: &Req, path: &[u8], data: &[u8]) -> bool {
+        if job().is_some() || job_landed().is_some() {
+            return false;
+        }
+        settle();
+        let win = unsafe { core::slice::from_raw_parts_mut(WINDOW, writeback::proto::WINDOW) };
+        let Some(n) = writeback::proto::encode(win, r, path, b"", b"", data) else {
+            *job_landed() = Some((Reply { status: -22, epoch: 0, value: 0, more: false }, alloc::vec::Vec::new()));
+            return true;
+        };
+        let p = Message::new(EXECUTE, APPSTORE, VFS).with_arg(n as u32).call(super::super::sys::SLOT_RUNTIME);
+        if p.op == OK {
+            *job() = Some(p.value);
+        } else {
+            *job_landed() = Some(job_reply(&p));
+        }
+        true
+    }
+    /// The answer to `job_send` and its data: None while Storage works;
+    /// EIO if none was asked (a bridge started again has none).
+    pub fn job_take() -> Option<(Reply, alloc::vec::Vec<u8>)> {
+        if let Some(got) = job_landed().take() {
+            return Some(got);
+        }
+        let Some(ticket) = *job() else { return Some((Reply { status: super::super::syscall::EIO, epoch: 0, value: 0, more: false }, alloc::vec::Vec::new())) };
+        let p = Message::new(POLL, 0, ticket).call(super::super::sys::SLOT_RUNTIME);
+        if p.op == BUSY {
+            return None;
+        }
+        *job() = None;
+        Some(job_reply(&p))
+    }
+    /// Is Storage working on `job_send`'s request?
+    pub fn job_busy() -> bool {
+        job().is_some()
+    }
+
     /// Wait for the background write-back's request on its way, if there is
     /// one, and keep its answer for the write-back: the window is free after.
     /// Everything else that uses the window calls this first (appstore.rs,
     /// update.rs, the synchronous requests here).
     pub fn settle() {
         settle_read();
+        settle_job();
         let Some(ticket) = (unsafe { TICKET.take() }) else { return };
         let p = loop {
             let p = Message::new(POLL, 0, ticket).call(super::super::sys::SLOT_RUNTIME);
@@ -150,6 +218,14 @@ mod edge {
             settle();
             let n = unsafe { encode_raw(WINDOW, r, path, data) };
             call_encoded(n, &mut self.0)
+        }
+        fn call_full(&mut self, r: &Req, path: &[u8], path2: &[u8], who: &[u8], data: &[u8]) -> Reply {
+            settle();
+            let win = unsafe { core::slice::from_raw_parts_mut(WINDOW, writeback::proto::WINDOW) };
+            match writeback::proto::encode(win, r, path, path2, who, data) {
+                Some(n) => call_encoded(n, &mut self.0),
+                None => Reply { status: -36, epoch: 0, value: 0, more: false },
+            }
         }
         /// The background pass: hand the request to Runtime and return; the
         /// answer is polled once per pass (`answer`).
@@ -285,6 +361,8 @@ mod edge {
         unsafe {
             LANDED = None;
             *read() = None;
+            *job() = None;
+            core::ptr::write(core::ptr::addr_of_mut!(JOB_LANDED), None);
             // Not dropped: the bytes were on the heap that is forgotten.
             core::ptr::write(core::ptr::addr_of_mut!(READ_LANDED), None);
         }
@@ -369,9 +447,11 @@ pub fn load_counted(fs: &mut Fs) -> (usize, i32) {
     let mut found = Err(0);
     // An error is tried again (Storage may be starting), unless it has no volume.
     for _ in 0..3 {
+        // The bridge holds the system's own names; the apps' files stay
+        // on the volume (services/files/server.rs `stored`).
         #[cfg(any(files_bridge, not(target_os = "none")))]
         {
-            found = saver().load_lazy(fs, &mut Storage(0));
+            found = saver().load_system(fs, &mut Storage(0));
         }
         #[cfg(not(any(files_bridge, not(target_os = "none"))))]
         {
@@ -388,13 +468,79 @@ pub fn load_counted(fs: &mut Fs) -> (usize, i32) {
     (found.unwrap_or(0), found.err().unwrap_or(0))
 }
 
+/// One request to Storage about a file the bridge does not hold (an app's:
+/// writeback.rs `direct`), for the app `who`; the answer's data is copied
+/// to the start of `out` and its length returned with the answer.
+#[cfg(any(files_bridge, not(target_os = "none")))]
+#[allow(clippy::too_many_arguments)]
+pub fn direct(fs: &mut Fs, op: u32, flags: u32, offset: u64, mode: u32, time: u32, path: &[u8], path2: &[u8], who: &[u8], data: &[u8], out: &mut [u8]) -> Result<(writeback::Reply, usize), i32> {
+    let mut port = Storage(0);
+    let a = saver().direct(fs, &mut port, op, flags, offset, mode, time, path, path2, who, data)?;
+    let d = writeback::Port::data(&port);
+    let n = d.len().min(out.len());
+    out[..n].copy_from_slice(&d[..n]);
+    Ok((a, n))
+}
+/// An app's read or write of an open file handed to Storage and not waited
+/// for (the answer: `job_take`). False: not now (the write-back's own
+/// request or an earlier one is on its way, or there is no volume).
+#[cfg(any(files_bridge, not(target_os = "none")))]
+pub fn direct_send(op: u32, flags: u32, offset: u64, mode: u32, time: u32, handle: u64, data: &[u8]) -> bool {
+    if job_busy() {
+        return false;
+    }
+    let Some(r) = saver().direct_req(op, flags, offset, mode, time) else { return false };
+    job_send(&r, &handle.to_le_bytes(), data)
+}
+/// Its answer, once Storage gave it.
+#[cfg(any(files_bridge, not(target_os = "none")))]
+pub fn direct_take() -> Option<(writeback::Reply, Vec<u8>)> {
+    let got = job_take()?;
+    saver().direct_landed(got.0.status);
+    Some(got)
+}
+/// Is the write-back sending a file in pieces just now?
+#[cfg(any(files_bridge, not(target_os = "none")))]
+pub fn staging() -> bool {
+    saver().staging()
+}
+
 /// Stream a chunk of a disk-backed `/data` file directly from Storage (VioletFS).
 #[cfg(any(files_bridge, not(target_os = "none")))]
 pub fn read_chunk(fs: &mut Fs, path: &str, offset: u64, max_len: usize) -> Result<Vec<u8>, i32> {
     saver().read_chunk(fs, &mut Storage(0), path, offset, max_len)
 }
 
-/// Materialize a disk-backed `/data` file into RAM before an in-place write/resize/rename.
+/// Mutate a disk-only file in Storage. The bridge keeps only its current
+/// metadata. A short write is progress, including when quota stops it.
+#[cfg(any(files_bridge, not(target_os = "none")))]
+pub fn write_at(fs: &mut Fs, path: &str, at: u64, append: bool, data: &[u8], now: u32) -> Result<super::fileops::Written, i32> {
+    let Some(size) = fs.remote_size(path).filter(|_| !data.is_empty()) else {
+        return fs.write_at(path, at, append, data, now);
+    };
+    let start = if append { size } else { at };
+    if start.saturating_add(data.len() as u64) > super::vma::FILE_MAX {
+        return Err(super::vma::EFBIG);
+    }
+    let (count, end, size) = saver().write_remote(fs, &mut Storage(0), path, at, append, data, now)?;
+    fs.loaded_remote(path, size, now);
+    Ok(super::fileops::Written { count, end })
+}
+
+#[cfg(any(files_bridge, not(target_os = "none")))]
+pub fn resize(fs: &mut Fs, path: &str, len: u64, now: u32) -> Result<(), i32> {
+    if fs.remote_size(path).is_none() {
+        return fs.resize(path, len, now);
+    }
+    if len > super::vma::FILE_MAX {
+        return Err(super::vma::EFBIG);
+    }
+    saver().resize_remote(fs, &mut Storage(0), path, len, now)?;
+    fs.loaded_remote(path, len, now);
+    Ok(())
+}
+
+/// Materialize a disk-backed `/data` file into RAM before renaming it.
 #[cfg(any(files_bridge, not(target_os = "none")))]
 pub fn materialize(fs: &mut Fs, path: &str) -> Result<(), i32> {
     let Some(size) = fs.remote_size(path) else { return Ok(()) };
@@ -486,6 +632,13 @@ fn result((r, used): writeback::Synced, app: usize, limit: &mut Limiter) -> i32 
         Err(why) => why as i32,
     }
 }
+/// Threads never wait for a read or write of a file here (AArch64 only:
+/// datalink.rs `submit`).
+pub fn files_busy() -> bool {
+    false
+}
+pub fn files_tick(_alive: impl Fn(u32) -> bool) {}
+
 /// A sync waits for its answer: the loop runs the write-back every pass
 /// and wakes soon.
 pub fn wanted() -> bool {
@@ -539,3 +692,8 @@ pub fn after_fault() {
 mod volume;
 #[cfg(all(target_os = "none", not(files_bridge)))]
 pub use volume::{log_rate, unlock, AppWindow};
+
+#[cfg(target_os = "none")]
+pub fn wipe_credential_window() { for b in storage_window() { unsafe { core::ptr::write_volatile(b,0) } } }
+#[cfg(all(target_os = "none", not(files_bridge)))]
+pub use volume::credential_call;
