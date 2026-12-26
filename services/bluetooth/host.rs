@@ -13,6 +13,10 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+#[cfg(any(test, violet_classic_trial))]
+#[path = "classic/trial.rs"]
+mod trial;
+
 /// API clients at once (open file descriptions of /dev/violet/bluetooth).
 pub const CLIENTS: u8 = 8;
 /// Places one app may hold, and places only system clients may take (so
@@ -65,6 +69,8 @@ const INQUIRY: u16 = 0x0401;
 /// Complete, Encryption Change, Hardware Error, Inquiry Result with RSSI,
 /// Key Refresh Complete, LE Meta, Extended Inquiry Result.
 const EVENT_MASK: u64 = 1 | 1 << 1 | 1 << 4 | 1 << 7 | 1 << 15 | 1 << 33 | 1 << 47 | 1 << 61 | 1 << 62;
+#[cfg(any(test, violet_classic_trial))]
+const CLASSIC_EVENTS: u64 = 1 << 2 | 1 << 5 | 1 << 21 | 1 << 22 | 0x3f << 48 | 1 << 58;
 /// LE: Connection Complete, Advertising Report, Connection Update
 /// Complete, Remote Features, Long Term Key Request, Data Length Change.
 const LE_EVENT_MASK: u64 = 0x1f | 1 << 6;
@@ -188,6 +194,8 @@ pub struct Host {
     /// LMP features (Read Local Supported Features), once read.
     pub features: Option<[u8; 8]>,
     pub bonds: Vec<Bond>,
+    #[cfg(any(test, violet_classic_trial))]
+    classic: Option<trial::Trial>,
     local_irk: Option<[u8; 16]>,
     links: Vec<Link>,
     clients: [Option<Api>; CLIENTS as usize],
@@ -254,6 +262,8 @@ impl Host {
             address: Addr::default(),
             features: None,
             bonds: Vec::new(),
+            #[cfg(any(test, violet_classic_trial))]
+            classic: None,
             local_irk: None,
             links: Vec::new(),
             clients: Default::default(),
@@ -297,7 +307,26 @@ impl Host {
     /// Whether the host needs the controller now: a client, or a bonded
     /// HID device to wait for.
     pub fn needed(&self) -> bool {
+        #[cfg(any(test, violet_classic_trial))]
+        if self.classic.is_some() {
+            return true;
+        }
         self.clients.iter().any(|c| c.is_some()) || self.bonds.iter().any(|b| b.hid) || !self.links.is_empty()
+    }
+
+    #[cfg(violet_classic_trial)]
+    pub fn classic_playing(&self) -> bool {
+        self.classic.as_ref().is_some_and(trial::Trial::playing)
+    }
+
+    #[cfg(any(test, violet_classic_trial))]
+    fn classic_step(&mut self, step: impl FnOnce(&mut trial::Trial, &mut Self) -> bool) -> bool {
+        let Some(mut trial) = self.classic.take() else { return false };
+        let handled = step(&mut trial, self);
+        if !trial.ended() {
+            self.classic = Some(trial);
+        }
+        handled
     }
 
     /// The controller is on (again): set it up.
@@ -305,7 +334,11 @@ impl Host {
         self.now = now;
         self.down_quietly();
         self.state = State::Starting;
-        self.command(SET_EVENT_MASK, &EVENT_MASK.to_le_bytes(), NOBODY);
+        #[cfg(any(test, violet_classic_trial))]
+        let event_mask = EVENT_MASK | CLASSIC_EVENTS;
+        #[cfg(not(any(test, violet_classic_trial)))]
+        let event_mask = EVENT_MASK;
+        self.command(SET_EVENT_MASK, &event_mask.to_le_bytes(), NOBODY);
         self.command(LE_SET_EVENT_MASK, &LE_EVENT_MASK.to_le_bytes(), NOBODY);
         self.command(READ_BD_ADDR, &[], NOBODY);
         self.command(READ_FEATURES, &[], NOBODY);
@@ -333,6 +366,8 @@ impl Host {
         self.adv_owner = None;
         self.inquiry = None;
         self.ask = None;
+        #[cfg(any(test, violet_classic_trial))]
+        { self.classic = None; }
     }
 
     // ---- clients ----
@@ -363,6 +398,13 @@ impl Host {
         if self.clients.get(c as usize).map_or(true, |x| x.is_none()) {
             return;
         }
+        #[cfg(any(test, violet_classic_trial))]
+        self.classic_step(|trial, host| {
+            if trial.owner == c {
+                trial.stop(host, "client closed");
+            }
+            false
+        });
         self.clients[c as usize] = None;
         let mine: Vec<u16> = self.links.iter().filter(|l| l.owner == c && l.pair_for.is_none()).map(|l| l.handle).collect();
         for h in mine {
@@ -481,7 +523,14 @@ impl Host {
     pub fn receive(&mut self, p: &[u8], now: u64) {
         self.now = now;
         match p.first() {
-            Some(2) if p.len() >= 5 => self.acl(p),
+            Some(2) if p.len() >= 5 => {
+                #[cfg(any(test, violet_classic_trial))]
+                if self.classic_step(|trial, host| trial.acl(host, p)) {
+                    self.pump();
+                    return;
+                }
+                self.acl(p);
+            }
             Some(4) if p.len() >= 3 && p.len() == 3 + p[2] as usize => self.event(p[1], &p[3..]),
             _ => {}
         }
@@ -489,6 +538,10 @@ impl Host {
     }
 
     fn event(&mut self, code: u8, e: &[u8]) {
+        #[cfg(any(test, violet_classic_trial))]
+        if self.classic_step(|trial, host| trial.event(host, code, e)) {
+            return;
+        }
         if self.trace && !(code == 0x3e && e.first() == Some(&2)) && code != 0x13 {
             self.note(String::from("bluetooth: event ") + &text::hex(&[code]) + " " + &text::hex(&e[..e.len().min(24)]));
         }
@@ -547,6 +600,11 @@ impl Host {
             }
             _ => return,
         };
+        #[cfg(any(test, violet_classic_trial))]
+        self.classic_step(|trial, host| {
+            trial.complete(host, op, status, ret);
+            false
+        });
         match op {
             READ_BD_ADDR if status == 0 && ret.len() >= 6 => {
                 self.address.b.copy_from_slice(&ret[..6]);
@@ -1368,6 +1426,10 @@ impl Host {
     }
     /// The user's answer on the trusted UI for link `link`'s pairing.
     pub fn answer(&mut self, link: u16, yes: bool) {
+        #[cfg(any(test, violet_classic_trial))]
+        if self.classic_step(|trial, host| trial.answer(host, link, yes)) {
+            return;
+        }
         if self.ask.as_ref().is_some_and(|a| a.link == link) && !(yes && self.ask.as_ref().is_some_and(|a| a.method == smp::Method::Passkey)) {
             self.ask = None;
         }
@@ -1824,6 +1886,27 @@ impl Host {
                 });
                 self.line(c, s);
             }
+            #[cfg(any(test, violet_classic_trial))]
+            ("a2dp-test", 1) if system && self.clients[c as usize].as_ref().is_some_and(|a| a.app == b"usb") => {
+                if self.classic.is_some() || self.ask.is_some() || self.inquiry.is_some() {
+                    err(self, "Bluetooth busy");
+                } else if !self.features.is_some_and(|f| f[4] & 0x20 == 0) {
+                    err(self, "Classic controller unavailable");
+                } else if let Some(peer) = Addr::parse(args[0]).filter(|a| a.kind == 0 && a.b != [0; 6]) {
+                    self.classic = Some(trial::Trial::start(self, c, peer));
+                } else {
+                    err(self, "usage: a2dp-test aa:bb:cc:dd:ee:ff/p");
+                }
+            }
+            #[cfg(any(test, violet_classic_trial))]
+            ("a2dp-stop", 0) if system && self.clients[c as usize].as_ref().is_some_and(|a| a.app == b"usb") => {
+                self.classic_step(|trial, host| {
+                    if trial.owner == c {
+                        trial.stop(host, "stopped by user");
+                    }
+                    false
+                });
+            }
             _ => err(self, "unknown command"),
         }
         self.pump();
@@ -1832,6 +1915,11 @@ impl Host {
     /// Time passes: connection, ATT and SMP timeouts.
     pub fn tick(&mut self, now: u64) {
         self.now = now;
+        #[cfg(any(test, violet_classic_trial))]
+        self.classic_step(|trial, host| {
+            trial.poll(host);
+            false
+        });
         if self.connecting.is_none() && self.state == State::Ready {
             if let Some((a, owner, pair, tries)) = self.retry.take() {
                 let mut s = String::from("bluetooth: connecting again to ");

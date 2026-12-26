@@ -92,7 +92,15 @@ const ON_HANDLE: &[u16] = &[
     0x2030, 0x2032,
 ];
 /// Commands the controller answers with Command Status, not Complete.
-const STATUS_STYLE: &[u16] = &[DISCONNECT, 0x041d, 0x2013, 0x2016, 0x2019, 0x2032, CREATE_CONNECTION, EXT_CREATE_CONNECTION];
+const STATUS_STYLE: &[u16] = &[
+    DISCONNECT, 0x041d, 0x2013, 0x2016, 0x2019, 0x2032, CREATE_CONNECTION, EXT_CREATE_CONNECTION,
+    #[cfg(any(test, violet_classic_trial))]
+    0x0405,
+    #[cfg(any(test, violet_classic_trial))]
+    0x0411,
+    #[cfg(any(test, violet_classic_trial))]
+    0x0413,
+];
 /// Legacy advertising: one client's.
 const ADVERTISER: &[u16] = &[ADV_PARAMS, 0x2008, 0x2009, ADV_ENABLE];
 /// Extended advertising commands naming one set (first parameter).
@@ -169,6 +177,8 @@ struct Client {
 struct Link {
     handle: u16,
     owner: u8,
+    #[cfg(any(test, violet_classic_trial))]
+    classic_peer: Option<[u8; 6]>,
     /// ACL packets of this link in the controller's buffers.
     sent: u16,
 }
@@ -189,6 +199,10 @@ pub struct Mux {
     waiting: Vec<(u16, u64, Vec<u8>)>,
     /// Free controller ACL buffers, once known.
     free: Option<u16>,
+    #[cfg(any(test, violet_classic_trial))]
+    classic_peer: Option<(u8, [u8; 6])>,
+    #[cfg(any(test, violet_classic_trial))]
+    shared_acl: bool,
     /// The legacy advertiser; `adv_held` once the controller took one of its commands.
     adv_owner: Option<u8>,
     adv_held: bool,
@@ -237,6 +251,10 @@ impl Mux {
             links: Vec::new(),
             waiting: Vec::new(),
             free: None,
+            #[cfg(any(test, violet_classic_trial))]
+            classic_peer: None,
+            #[cfg(any(test, violet_classic_trial))]
+            shared_acl: false,
             adv_owner: None,
             adv_held: false,
             adv_on: false,
@@ -370,6 +388,36 @@ impl Mux {
             m.answer(c, op, status, if ON_HANDLE.contains(&op) { params.get(..2).unwrap_or(&[]) } else { &[] });
             Ok(())
         };
+        #[cfg(any(test, violet_classic_trial))]
+        match op {
+            0x0c56 if !self.client(c).is_some_and(|cl| cl.system && cl.pid == 0 && cl.app == b"bluetooth") => {
+                return refuse(self, DISALLOWED);
+            }
+            0x0405 => {
+                let host = self.client(c).is_some_and(|cl| cl.system && cl.pid == 0 && cl.app == b"bluetooth");
+                if !host || params.len() != 13 || self.classic_peer.is_some()
+                    || self.links.iter().any(|l| l.classic_peer.is_some())
+                {
+                    return refuse(self, DISALLOWED);
+                }
+                self.classic_peer = Some((c, params[..6].try_into().unwrap()));
+            }
+            0x0408 | 0x040e | 0x040c | 0x042b..=0x0430 | 0x0433 => {
+                let peer = params.get(..6);
+                let owns = if op == 0x0408 {
+                    self.classic_peer.is_some_and(|(owner, addr)| owner == c && peer == Some(&addr[..]))
+                } else {
+                    self.links.iter().any(|l| l.owner == c && l.classic_peer.as_ref().map(|a| &a[..]) == peer && peer.is_some())
+                };
+                if !owns {
+                    return refuse(self, DISALLOWED);
+                }
+            }
+            0x0411 | 0x0413 | 0x1408 if !self.links.iter().any(|l| {
+                l.owner == c && l.classic_peer.is_some() && l.handle == le16(params, 0)
+            }) => return refuse(self, UNKNOWN_CONNECTION),
+            _ => {}
+        }
         let fam = family(op);
         let switch = fam != 0 && self.family != 0 && fam != self.family;
         if switch && !self.family_idle() {
@@ -534,6 +582,31 @@ impl Mux {
 
     /// Sends waiting ACL while the controller has buffers.
     fn flush(&mut self) {
+        #[cfg(any(test, violet_classic_trial))]
+        {
+            // A dual-mode controller can report separate LE and BR/EDR
+            // buffers. The trial keeps at most one BR/EDR fragment in flight
+            // on a separate pool. When LE reports zero, both use its
+            // ordinary shared credit counter.
+            while let Some(at) = self.acl.iter().position(|(_, p)| {
+                let h = le16(p, 1) & 0xfff;
+                self.links.iter().any(|l| l.handle == h && if self.shared_acl || l.classic_peer.is_none() {
+                    self.free.unwrap_or(0) > 0
+                } else {
+                    l.sent == 0
+                })
+            }) {
+                let (_, p) = self.acl.remove(at);
+                let h = le16(&p, 1) & 0xfff;
+                let l = self.links.iter_mut().find(|l| l.handle == h).unwrap();
+                if self.shared_acl || l.classic_peer.is_none() {
+                    self.free = self.free.map(|free| free - 1);
+                }
+                l.sent += 1;
+                self.out.push(p);
+            }
+        }
+        #[cfg(not(any(test, violet_classic_trial)))]
         while let (Some(free @ 1..), Some((_, p))) = (self.free, self.acl.first()) {
             let handle = le16(p, 1) & 0xfff;
             let (_, p) = self.acl.remove(0);
@@ -557,6 +630,11 @@ impl Mux {
         self.acl.retain(|q| q.0 != c);
         if let Some(f) = self.flight.as_mut().filter(|f| f.0 == c) {
             f.0 = NOBODY;
+        }
+        #[cfg(any(test, violet_classic_trial))]
+        if let Some((_, addr)) = self.classic_peer.filter(|(owner, _)| *owner == c) {
+            self.classic_peer = None;
+            self.internal(0x0408, &addr, now);
         }
         for i in 0..self.links.len() {
             if self.links[i].owner == c {
@@ -627,6 +705,13 @@ impl Mux {
         self.stale.clear();
         self.waiting.clear();
         self.free = None;
+        #[cfg(any(test, violet_classic_trial))]
+        {
+            if let Some((c, _)) = self.classic_peer.take() {
+                self.deliver(c, event(0x10, &[0]));
+            }
+            self.shared_acl = false;
+        }
         self.adv_owner = None;
         self.adv_held = false;
         self.adv_on = false;
@@ -791,12 +876,53 @@ impl Mux {
                 if e[0] == 0 {
                     if let Some(i) = self.links.iter().position(|l| l.handle == h) {
                         let l = self.links.remove(i);
-                        self.free = self.free.map(|f| f + l.sent);
+                        #[cfg(any(test, violet_classic_trial))]
+                        if self.shared_acl || l.classic_peer.is_none() {
+                            self.free = self.free.map(|f| f + l.sent);
+                        }
+                        #[cfg(not(any(test, violet_classic_trial)))]
+                        { self.free = self.free.map(|f| f + l.sent); }
                         self.acl.retain(|q| le16(&q.1, 1) & 0xfff != h);
                     }
                     self.waiting.retain(|w| w.0 != h);
                 }
             }
+            #[cfg(any(test, violet_classic_trial))]
+            0x03 if e.len() == 11 => {
+                let h = le16(e, 1) & 0xfff;
+                let peer: [u8; 6] = e[3..9].try_into().unwrap();
+                let owner = self.classic_peer.filter(|(_, expected)| *expected == peer);
+                if let Some((c, _)) = owner {
+                    self.classic_peer = None;
+                    if e[0] == 0 {
+                        if self.owner(h).is_some() {
+                            return;
+                        }
+                        if e[9] == 1 {
+                            self.links.push(Link { handle: h, owner: c, sent: 0, classic_peer: Some(peer) });
+                        } else {
+                            self.let_go(h, now);
+                        }
+                    }
+                    self.deliver(c, p.to_vec());
+                } else if e[0] == 0 && self.owner(h).is_none() {
+                    self.let_go(h, now);
+                }
+            }
+            #[cfg(any(test, violet_classic_trial))]
+            0x16 | 0x17 | 0x31..=0x35 | 0x3b if e.len() >= 6 => {
+                if let Some(link) = self.links.iter().find(|l| l.classic_peer.as_ref().is_some_and(|a| a == &e[..6])) {
+                    self.deliver(link.owner, p.to_vec());
+                }
+            }
+            #[cfg(any(test, violet_classic_trial))]
+            0x36 if e.len() == 7 => {
+                if let Some(link) = self.links.iter().find(|l| l.classic_peer.as_ref().is_some_and(|a| a == &e[1..])) {
+                    self.deliver(link.owner, p.to_vec());
+                }
+            }
+            #[cfg(any(test, violet_classic_trial))]
+            0x18 => {} // Temporary trial keys stay in the controller.
             // Number Of Completed Packets: each owner hears of its own links, one event each.
             0x13 if !e.is_empty() && e.len() >= 1 + 4 * e[0] as usize => {
                 for k in 0..e[0] as usize {
@@ -805,7 +931,12 @@ impl Mux {
                     if let Some(l) = self.links.iter_mut().find(|l| l.handle == h) {
                         let n = n.min(l.sent);
                         l.sent -= n;
-                        self.free = self.free.map(|f| f + n);
+                        #[cfg(any(test, violet_classic_trial))]
+                        if self.shared_acl || l.classic_peer.is_none() {
+                            self.free = self.free.map(|f| f + n);
+                        }
+                        #[cfg(not(any(test, violet_classic_trial)))]
+                        { self.free = self.free.map(|f| f + n); }
                         let o = l.owner;
                         let mut b = Vec::from([1]);
                         b.extend_from_slice(entry);
@@ -816,6 +947,8 @@ impl Mux {
             }
             // Encryption Change, Read Remote Version Complete, Key Refresh: status, handle.
             0x08 | 0x0c | 0x30 if e.len() >= 3 => self.to_owner(le16(e, 1), p),
+            #[cfg(any(test, violet_classic_trial))]
+            0x06 | 0x59 if e.len() >= 3 => self.to_owner(le16(e, 1), p),
             // Authenticated Payload Timeout Expired: handle.
             0x57 if e.len() >= 2 => self.to_owner(le16(e, 0), p),
             // Hardware Error, Data Buffer Overflow: everybody's problem.
@@ -850,7 +983,11 @@ impl Mux {
                     NOBODY
                 };
                 if status == 0 {
-                    self.links.push(Link { handle: h, owner, sent: 0 });
+                    self.links.push(Link {
+                        handle: h, owner, sent: 0,
+                        #[cfg(any(test, violet_classic_trial))]
+                        classic_peer: None,
+                    });
                     if owner == PENDING {
                         self.waiting.push((h, now + COMMAND_MS, p.to_vec()));
                     } else if owner as usize >= CLIENTS {
@@ -898,6 +1035,16 @@ impl Mux {
         let params = &cmd[4..];
         let ok = status == 0;
         match op {
+            #[cfg(any(test, violet_classic_trial))]
+            0x0405 if !ok => {
+                if self.classic_peer.is_some_and(|(owner, _)| owner == c) {
+                    self.classic_peer = None;
+                }
+            }
+            #[cfg(any(test, violet_classic_trial))]
+            0x0408 if ok && self.classic_peer.is_some_and(|(owner, addr)| owner == c && params == addr) => {
+                self.classic_peer = None;
+            }
             CREATE_CONNECTION | EXT_CREATE_CONNECTION if self.initiator == Some(c) => {
                 if ok {
                     self.init_live = true;
@@ -982,6 +1129,8 @@ impl Mux {
                 self.restarted(now);
             }
             LE_READ_BUFFER_SIZE if ret.len() >= 3 => {
+                #[cfg(any(test, violet_classic_trial))]
+                { self.shared_acl = ret[2] == 0; }
                 if ret[2] == 0 {
                     self.internal(READ_BUFFER_SIZE, &[], now);
                 } else if self.free.is_none() {

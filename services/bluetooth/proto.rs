@@ -68,6 +68,8 @@ pub const DATA_OPEN: u32 = 1;
 pub const AGAIN: u32 = 1;
 pub const WANT_STORE: u32 = 2;
 pub const SAVE_STORE: u32 = 4;
+#[cfg(violet_classic_trial)]
+pub const CLASSIC_PLAYING: u32 = 8;
 pub const LOG: u8 = 1;
 pub const INPUT: u8 = 2;
 /// An InputEvent on the wire: timestamp_us, kind, code, x, y, value.

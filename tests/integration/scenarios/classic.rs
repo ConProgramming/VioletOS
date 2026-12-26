@@ -10,6 +10,217 @@ use crate::classic::hfp::{Gateway, HandsFree};
 use crate::classic::l2cap::{Event as L2, Signalling, PSM_AVDTP, PSM_RFCOMM};
 use crate::classic::rfcomm::{self, Event as Rf};
 use crate::classic::sbc::{self, Config, Encoder, Mode};
+use crate::open::bluetooth::bt::host::Host;
+use crate::open::bluetooth::{PairPrompt, PromptAct};
+use crate::open::hcimux::Mux;
+
+const CLASSIC_PEER: [u8; 6] = [1, 2, 3, 4, 5, 6];
+
+struct ClassicController {
+    mux: Mux,
+    host: Host,
+    hci: u8,
+    usb: u8,
+    now: u64,
+}
+
+impl ClassicController {
+    fn new() -> Self {
+        let mut mux = Mux::new(0);
+        let hci = mux.open(0, b"bluetooth", true).unwrap();
+        let mut host = Host::new();
+        let usb = host.open(true, b"usb").unwrap();
+        host.feed(&[1; 64]);
+        host.up(0);
+        let mut c = Self { mux, host, hci, usb, now: 0 };
+        for _ in 0..32 {
+            c.pump();
+            let Some(p) = c.mux.out.first() else { break };
+            let op = u16::from_le_bytes([p[1], p[2]]);
+            let data: &[u8] = match op {
+                0x1003 => &[0; 8],
+                0x1009 => &[7, 8, 9, 10, 11, 12],
+                0x2002 => &[251, 0, 4],
+                _ => &[],
+            };
+            c.command(op, data);
+        }
+        assert_eq!(c.host.state, crate::open::bluetooth::bt::host::State::Ready);
+        c
+    }
+
+    fn pump(&mut self) {
+        self.mux.poll(self.now);
+        while let Some(p) = self.mux.take(self.hci) {
+            self.host.receive(&p, self.now);
+        }
+        while let Some(p) = self.host.out.pop_front() {
+            self.mux.write(self.hci, &p, self.now).unwrap();
+        }
+    }
+
+    fn inject(&mut self, code: u8, data: &[u8]) {
+        self.mux.receive(&[&[4, code, data.len() as u8], data].concat(), self.now);
+        self.pump();
+    }
+
+    fn command(&mut self, op: u16, data: &[u8]) -> Vec<u8> {
+        self.pump();
+        assert!(!self.mux.out.is_empty(), "missing controller command {op:04x}");
+        let p = self.mux.out.remove(0);
+        let [lo, hi] = op.to_le_bytes();
+        assert_eq!(&p[..3], &[1, lo, hi], "{p:02x?}");
+        if matches!(op, 0x0405 | 0x0406 | 0x0411 | 0x0413) {
+            self.inject(0x0f, &[0, 1, lo, hi]);
+        } else {
+            self.inject(0x0e, &[&[1, lo, hi, 0], data].concat());
+        }
+        p[4..].to_vec()
+    }
+
+    fn request_pairing(&mut self) {
+        let other = self.mux.open(42, b"settings", true).unwrap();
+        self.mux.write(other, &[&[1, 5, 4, 13], &[0; 13][..]].concat(), self.now).unwrap();
+        assert_eq!(self.mux.take(other).unwrap(), [4, 0x0f, 4, 0x0c, 1, 5, 4]);
+        self.mux.close(other, self.now);
+        self.host.line_in(self.usb, "a2dp-test 06:05:04:03:02:01/p", self.now);
+        self.command(0x1005, &[64, 0, 0, 2, 0, 0, 0]);
+        assert_eq!(self.command(0x0c56, &[]), [1]);
+        assert_eq!(self.command(0x0405, &[])[..6], CLASSIC_PEER);
+        self.inject(0x03, &[&[0, 0x42, 0], &CLASSIC_PEER[..], &[1, 0]].concat());
+        assert_eq!(self.command(0x0411, &[]), [0x42, 0]);
+        self.inject(0x17, &CLASSIC_PEER);
+        self.command(0x040c, &CLASSIC_PEER);
+        self.inject(0x31, &CLASSIC_PEER);
+        self.command(0x042b, &CLASSIC_PEER);
+        self.inject(0x33, &[&CLASSIC_PEER[..], &[0; 4]].concat());
+        assert!(self.mux.out.is_empty(), "controller can pair before approval");
+    }
+
+    fn confirm(&mut self, allow: bool) {
+        let mut prompt = PairPrompt::default();
+        assert!(matches!(prompt.step(&mut self.host, 42, false, false), PromptAct::Show { pid: 42, .. }));
+        assert!(!prompt.answer(&mut self.host, 43, true));
+        assert!(prompt.answer(&mut self.host, 42, allow));
+        assert_eq!(self.command(if allow { 0x042c } else { 0x042d }, &CLASSIC_PEER), CLASSIC_PEER);
+    }
+
+    fn key_size(&mut self, len: u8) {
+        self.inject(0x06, &[0, 0x42, 0]);
+        assert_eq!(self.command(0x0413, &[]), [0x42, 0, 1]);
+        self.inject(0x08, &[0, 0x42, 0, 1]);
+        assert_eq!(self.command(0x1408, &[0x42, 0, len]), [0x42, 0]);
+    }
+
+    fn peer_pdu(&mut self, cid: u16, data: &[u8]) {
+        let size = (data.len() as u16).to_le_bytes();
+        let acl_size = (data.len() as u16 + 4).to_le_bytes();
+        let p = [&[2, 0x42, 0x20], &acl_size[..], &size[..], &cid.to_le_bytes()[..], data].concat();
+        self.mux.receive(&p, self.now);
+        self.pump();
+    }
+}
+
+#[test]
+fn classic_trial_denial_and_short_key_do_not_open_media() {
+    for approve in [false, true] {
+        let mut c = ClassicController::new();
+        c.request_pairing();
+        c.confirm(approve);
+        if approve {
+            c.key_size(15);
+        }
+        c.command(0x0406, &[]);
+        c.inject(0x05, &[0, 0x42, 0, 0x13]);
+        assert!(c.mux.out.is_empty());
+    }
+}
+
+#[test]
+fn classic_trial_streams_stereo_after_approval_and_encryption() {
+    let mut c = ClassicController::new();
+    c.request_pairing();
+    c.confirm(true);
+    c.key_size(16);
+    let mut l2 = Signalling::new(&[PSM_AVDTP]);
+    let mut sink = Session::new(vec![Endpoint {
+        seid: 3, sink: true, caps: SbcCaps::ALL, state: State::Idle, config: None, peer: 0,
+    }]);
+    let (mut signal, mut media) = (None, None);
+    let (mut rx, mut peaks) = (Vec::new(), [[0.0f32; 2]; 2]);
+    let (mut frames, mut sample) = (0, 0);
+    let mut stopped = false;
+    for now in (0..4000).step_by(2) {
+        c.now = now;
+        c.host.tick(now);
+        c.pump();
+        while !c.mux.out.is_empty() {
+            let p = c.mux.out.remove(0);
+            if p[0] == 1 {
+                assert_eq!(&p[..3], &[1, 6, 4]);
+                c.inject(0x0f, &[0, 1, 6, 4]);
+                c.inject(0x05, &[0, 0x42, 0, 0x13]);
+                stopped = true;
+                break;
+            }
+            assert_eq!(p[0], 2);
+            assert!(p.len() <= 69);
+            assert_eq!(rx.is_empty(), p[2] & 0x30 == 0);
+            rx.extend_from_slice(&p[5..]);
+            c.inject(0x13, &[1, 0x42, 0, 1, 0]);
+            let length = u16::from_le_bytes([rx[0], rx[1]]) as usize;
+            if rx.len() < length + 4 {
+                continue;
+            }
+            assert_eq!(rx.len(), length + 4);
+            let cid = u16::from_le_bytes([rx[2], rx[3]]);
+            if cid == 1 {
+                for e in l2.receive(&rx[4..]) {
+                    if let L2::Open { local, .. } = e {
+                        if signal.is_none() {
+                            signal = Some(local);
+                        } else {
+                            assert!(media.replace(local).is_none());
+                        }
+                    }
+                }
+                for data in std::mem::take(&mut l2.out) {
+                    c.peer_pdu(1, &data);
+                }
+            } else if Some(cid) == signal {
+                sink.receive(&rx[4..]);
+                for data in std::mem::take(&mut sink.out) {
+                    c.peer_pdu(l2.remote_of(cid).unwrap(), &data);
+                }
+            } else {
+                assert_eq!(Some(cid), media);
+                let (_, ts, packet_frames) = avdtp::media_frames(&rx[4..]).unwrap();
+                assert_eq!(ts, 0x01010101 + sample);
+                for f in packet_frames {
+                    assert_eq!(f.cfg.channels(), 2);
+                    let first_half = usize::from(sample > f.cfg.rate + 1024);
+                    if sample + 1024 < f.cfg.rate || first_half == 1 {
+                        let mut decoder = sbc::Decoder::new(f.cfg.subbands);
+                        for pair in decoder.decode(&f).chunks_exact(2) {
+                            for (peak, &value) in peaks[first_half].iter_mut().zip(pair) {
+                                *peak = peak.max(value.abs());
+                            }
+                        }
+                    }
+                    sample += (f.cfg.subbands * f.cfg.blocks) as u32;
+                    frames += 1;
+                }
+            }
+            rx.clear();
+        }
+        if stopped {
+            break;
+        }
+    }
+    assert!(stopped && frames > 600, "stopped={stopped}, frames={frames}");
+    assert!(peaks[0][0] > 500.0 && peaks[0][0] > 4.0 * peaks[0][1], "{peaks:?}");
+    assert!(peaks[1][1] > 500.0 && peaks[1][1] > 4.0 * peaks[1][0], "{peaks:?}");
+}
 
 /// Two signalling channels exchange C-frames until both are quiet.
 fn exchange(a: &mut Signalling, b: &mut Signalling) -> (Vec<L2>, Vec<L2>) {
@@ -125,6 +336,14 @@ fn a2dp_sets_up_a_stream_and_carries_sbc() {
     let (seq, ts, _) = avdtp::media_frames(&packet).unwrap();
     assert_eq!((seq, ts), (2, 512));
     phone.close_media(1);
+    assert!(phone.media_packet(&pcm).is_none());
+    phone.receive(&[0x90, avdtp::SUSPEND, 1 << 2]);
+    assert!(phone.open_media(1, u16::MAX, clock()));
+    phone.receive(&[0xa0, avdtp::START, 1 << 2]);
+    let (packet, samples) = phone.media_packet(&vec![0; 16 * frame_samples]).unwrap();
+    assert_eq!(samples, 15 * frame_samples);
+    assert_eq!(avdtp::media_frames(&packet).unwrap().2.len(), 15);
+    assert_eq!(phone.receive(&[0xb0, avdtp::CLOSE, 1 << 2]), [Av::Closed { seid: 1 }]);
     assert!(phone.media_packet(&pcm).is_none());
     phone.out.clear();
     // A command in the wrong state is rejected; a second configuration of a busy endpoint too.

@@ -430,6 +430,10 @@ impl<B: Board> Server<B> {
                 if self.store.save.is_some() {
                     v |= SAVE_STORE;
                 }
+                #[cfg(violet_classic_trial)]
+                if self.svc.host.classic_playing() {
+                    v |= CLASSIC_PLAYING;
+                }
                 with_words(answer(Ok(v)).with_arg(n), &self.status())
             }
             STORE_GIVE => {

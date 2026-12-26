@@ -2555,6 +2555,10 @@ impl Runtime {
     /// otherwise or when touch arrives by interrupt, 50 ms idle.
     /// Every millisecond for a second after a USB install block.
     fn poll_interval(&self, busy: bool) -> u64 {
+        #[cfg(violet_classic_trial)]
+        if btlink::classic_playing() {
+            return 1_000_000;
+        }
         // A USB install in progress: its next block within the millisecond.
         if self.usb_install_ns != 0 && self.last_poll.wrapping_sub(self.usb_install_ns) < 1_000_000_000 {
             return 1_000_000;

@@ -119,10 +119,17 @@ struct State {
     status: [u32; 3],
     /// The service asked for the next pass; when the last tick was.
     again: bool,
+    #[cfg(violet_classic_trial)]
+    classic_playing: bool,
     ticked_ns: u64,
     data: bool,
 }
-const FRESH: State = State { hci: [None; HANDLES], bt: [None; HANDLES], epoch: 0, status: [0; 3], again: true, ticked_ns: 0, data: false };
+const FRESH: State = State {
+    hci: [None; HANDLES], bt: [None; HANDLES], epoch: 0, status: [0; 3], again: true,
+    #[cfg(violet_classic_trial)]
+    classic_playing: false,
+    ticked_ns: 0, data: false,
+};
 #[cfg(target_os = "none")]
 struct Shared(core::cell::UnsafeCell<State>);
 #[cfg(target_os = "none")]
@@ -299,6 +306,11 @@ pub mod btlink {
     use super::{call, get, live, opened, put, stale, state, Bonds};
     use alloc::vec::Vec;
 
+    #[cfg(violet_classic_trial)]
+    pub fn classic_playing() -> bool {
+        state().classic_playing
+    }
+
     /// /data is read (mod.rs at boot, or `open_data` after the passcode).
     pub fn data_ready() {
         state().data = true;
@@ -400,11 +412,15 @@ pub mod btlink {
         let r = call(request(TICK, 0, (data_open as u32) * DATA_OPEN, 0));
         let Ok(v) = result(&r) else {
             state().again = true;
+            #[cfg(violet_classic_trial)]
+            { state().classic_playing = false; }
             return Vec::new();
         };
         let st = state();
         st.status = [word(&r, 0), word(&r, 1), word(&r, 2)];
         st.again = v & AGAIN != 0;
+        #[cfg(violet_classic_trial)]
+        { st.classic_playing = v & CLASSIC_PLAYING != 0; }
         let mut events = Vec::new();
         let records = get(r.arg as usize);
         let mut at = 0;
